@@ -68,7 +68,20 @@ jobs:
           test -n "$RELEASE_KEYSTORE_BASE64"
           test -n "$RELEASE_STORE_PASSWORD"
           keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
-          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          python3 - "$keystore" <<'PY'
+          import base64, hashlib, os, pathlib, sys
+          raw = os.environ['RELEASE_KEYSTORE_BASE64']
+          compact = ''.join(raw.split())
+          invalid = sum(ch not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=' for ch in compact)
+          print(f'Keystore secret diagnostics: chars={len(compact)}, invalid_chars={invalid}, sha256={hashlib.sha256(compact.encode()).hexdigest()}')
+          if invalid:
+              raise SystemExit('Keystore secret contains non-base64 characters')
+          try:
+              decoded = base64.b64decode(compact, validate=True)
+          except Exception as exc:
+              raise SystemExit(f'Keystore secret base64 validation failed: {type(exc).__name__}')
+          pathlib.Path(sys.argv[1]).write_bytes(decoded)
+          PY
           chmod 600 "$keystore"
           keytool -list -keystore "$keystore" -storetype JKS \
             -storepass:env RELEASE_STORE_PASSWORD \
