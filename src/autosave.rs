@@ -22,7 +22,7 @@
 //!   original path/cloud metadata, marks it dirty, and adopts the recovery file
 //!   until the user saves or cleanly closes it.
 //! - **Studio Settings parity:** wired to `Studio["Auto-Recovery Enabled"]`
-//!   (default `true`) and `Studio["Auto-Recovery Interval (Minutes)"]` (default `5`),
+//!   (default `true`) and `Studio["Auto-Recovery Interval (Minutes)"]` (default `1` on Android, `5` elsewhere),
 //!   plus `File > Open Auto Saves`.
 
 use std::collections::HashSet;

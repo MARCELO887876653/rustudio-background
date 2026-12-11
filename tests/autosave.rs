@@ -207,7 +207,8 @@ fn studio_settings_auto_recovery_rows_are_wired_and_clamped() {
     assert!(studio_settings::has_effect(&studio_settings::DEFS[idx_en]));
     assert!(studio_settings::has_effect(&studio_settings::DEFS[idx_int]));
     assert!(studio_settings::auto_recovery_enabled());
-    assert_eq!(studio_settings::auto_recovery_interval_minutes(), 5);
+    let expected = if cfg!(target_os = "android") { 1 } else { 5 };
+    assert_eq!(studio_settings::auto_recovery_interval_minutes(), expected);
 }
 
 #[test]

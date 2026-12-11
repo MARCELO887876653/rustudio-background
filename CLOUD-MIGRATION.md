@@ -23,3 +23,18 @@ signing process needs a separately authorized secure setup.
 
 The branch is named background to avoid automatic main-branch CI on pushes.
 Preserve upstream license and attribution. Keep the repository private.
+
+## V19 preparation (before V18 patch recovery)
+- Android's default Auto-Recovery interval is now one minute instead of five.
+  An explicitly saved setting still takes precedence. This does not publish
+  or overwrite the user's original place. Upstream suspend-save is unchanged.
+- Candidate session duration helper: tools/migration/v19_session_policy.rs.
+  Choices: 1, 4 (default), 8 hours; warning within 5 minutes of expiration.
+  This is NOT connected to the runtime yet. Integrate only after restoring
+  V18's Grant and permission UI; require explicit local approval to renew.
+  Retain document/token binding, lock/revoke checks and local-only scope.
+- Confirm actual relay disconnect reasons separately; session duration is
+  not the same as the cloud relay or connector transport lifetime.
+- After migration, test dirty revision recovery while minimized, process
+  termination and restore, repeated save failures, and document switching.
+  No claim of successful physical tests or final APK until performed.

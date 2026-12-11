@@ -160,6 +160,13 @@ pub enum Val {
 
 impl Def {
     pub fn default_val(&self) -> Val {
+        // Mobile processes can be reclaimed without a clean exit.
+        // Saved user preferences still override this platform default.
+        if cfg!(target_os = "android")
+            && (self.class, self.prop) == ("Studio", "Auto-Recovery Interval (Minutes)")
+        {
+            return Val::Num(1.0);
+        }
         match self.dflt {
             Dflt::B(b) => Val::Bool(b),
             Dflt::N(n) => Val::Num(n),
@@ -469,9 +476,10 @@ pub fn auto_recovery_enabled() -> bool {
 }
 
 /// Studio Settings > Auto-Recovery > Auto-Recovery Interval (Minutes),
-/// clamped to 1..=1440 minutes (default 5).
+/// Clamped to 1..=1440 minutes (default 1 on Android, 5 elsewhere).
 pub fn auto_recovery_interval_minutes() -> u32 {
-    studio("Auto-Recovery Interval (Minutes)", 5.0)
+    let default = if cfg!(target_os = "android") { 1.0 } else { 5.0 };
+    studio("Auto-Recovery Interval (Minutes)", default)
         .round()
         .clamp(1.0, 1440.0) as u32
 }
