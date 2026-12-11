@@ -34,6 +34,48 @@ fn mobile_secret_path(user: &str) -> std::path::PathBuf {
     base.join("rustudio").join("secrets").join(safe)
 }
 
+#[cfg(target_os = "android")]
+type VaultBridge = fn(&str, &str) -> Option<String>;
+
+#[cfg(target_os = "android")]
+static VAULT: std::sync::OnceLock<(VaultBridge, VaultBridge)> = std::sync::OnceLock::new();
+
+/// Set once by the native Android host before account storage is used.
+#[cfg(target_os = "android")]
+pub fn install_android_vault(seal: VaultBridge, open: VaultBridge) {
+    let _ = VAULT.set((seal, open));
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+fn vault_error() -> Error {
+    Error::new("Android private vault unavailable; existing entry retained")
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+fn vault_call(name: &str, value: &str, decrypt: bool) -> Result<String> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(Error::new("Invalid private vault entry name"));
+    }
+    let (seal, open) = VAULT.get().ok_or_else(vault_error)?;
+    let call = if decrypt { open } else { seal };
+    call(name, value).ok_or_else(vault_error)
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+static VAULT_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(any(target_os = "android", test))]
+#[path = "vault_file.rs"]
+mod vault_file;
+
+#[cfg(all(not(test), target_os = "android"))]
+fn write_sealed(user: &str, secret: &[u8]) -> Result<()> {
+    use base64::Engine;
+    let sealed = vault_call(user, &base64::engine::general_purpose::STANDARD.encode(secret), false)?;
+    vault_file::replace(&mobile_secret_path(user), sealed.as_bytes())?;
+    Ok(())
+}
+
 /// The secret stored for `user` under service `rustudio`, if any. Raw
 /// bytes, so Windows (which stores a password as UTF-16) fits twice as much.
 #[cfg(all(not(test), not(any(target_os = "ios", target_os = "android"))))]
@@ -59,7 +101,7 @@ pub(crate) fn delete(user: &str) -> Result<()> {
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), target_os = "ios"))]
 pub(crate) fn load(user: &str) -> Result<Option<Vec<u8>>> {
     let p = mobile_secret_path(user);
     match std::fs::read(&p) {
@@ -69,7 +111,7 @@ pub(crate) fn load(user: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
-#[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(test), target_os = "ios"))]
 pub(crate) fn save(user: &str, secret: &[u8]) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let p = mobile_secret_path(user);
@@ -81,8 +123,46 @@ pub(crate) fn save(user: &str, secret: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(not(test), target_os = "android"))]
+pub(crate) fn load(user: &str) -> Result<Option<Vec<u8>>> {
+    use base64::Engine;
+    let _guard = VAULT_IO.lock().unwrap_or_else(|e| e.into_inner());
+    // Validate names before touching filesystem.
+    if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return Err(Error::new("Invalid private vault entry name"));
+    }
+    let bytes = match std::fs::read(mobile_secret_path(user)) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if bytes.starts_with(b"vault-v1:") {
+        let encoded = std::str::from_utf8(&bytes).map_err(|_| vault_error())?;
+        let plain = vault_call(user, encoded, true)?;
+        let data = plain.strip_prefix("ok:").ok_or_else(vault_error)?;
+        return base64::engine::general_purpose::STANDARD.decode(data)
+            .map(Some).map_err(|_| vault_error());
+    }
+    // Legacy plaintext: only return after an atomic successful migration.
+    write_sealed(user, &bytes)?;
+    Ok(Some(bytes))
+}
+
+#[cfg(all(not(test), target_os = "android"))]
+pub(crate) fn save(user: &str, secret: &[u8]) -> Result<()> {
+    let _guard = VAULT_IO.lock().unwrap_or_else(|e| e.into_inner());
+    write_sealed(user, secret)
+}
+
 #[cfg(all(not(test), any(target_os = "ios", target_os = "android")))]
 pub(crate) fn delete(user: &str) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let _guard = {
+        if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(Error::new("Invalid private vault entry name"));
+        }
+        VAULT_IO.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let p = mobile_secret_path(user);
     match std::fs::remove_file(&p) {
         Ok(()) => Ok(()),

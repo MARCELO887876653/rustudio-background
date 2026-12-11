@@ -84,6 +84,7 @@ pub unsafe fn init(
     });
     SMALLEST_WIDTH_DP_BITS.store(0, Ordering::Relaxed);
     drop(prev);
+    rustudio_account::store::install_android_vault(vault_seal, vault_open);
 }
 
 pub fn files_dir() -> Option<PathBuf> {
@@ -336,6 +337,14 @@ fn call_string_arg(method: &str, arg: &str) -> Option<String> {
         if clear_exc(env) { return None; }
         take_jstring(env, obj as jstring)
     }).flatten()
+}
+
+fn vault_seal(name: &str, value: &str) -> Option<String> {
+    call_string_arg("sealVaultEntry", &format!("{name}:{value}"))
+}
+
+fn vault_open(name: &str, value: &str) -> Option<String> {
+    call_string_arg("openVaultEntry", &format!("{name}:{value}"))
 }
 
 pub fn encrypt_mcp_token(token: &str) -> Option<String> {

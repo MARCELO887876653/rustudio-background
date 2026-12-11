@@ -604,6 +604,68 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private static final String VAULT_KEY_ALIAS = "rustudio.private.vault.v19";
+    private static final String VAULT_PREFIX = "vault-v1:";
+
+    // Private account store only; never registered as an MCP tool.
+    // AAD binds a ciphertext to its own entry name.
+    public synchronized String sealVaultEntry(String request) {
+        try {
+            int split = request.indexOf(':');
+            if (split <= 0) return null;
+            String name = request.substring(0, split);
+            byte[] plain = android.util.Base64.decode(request.substring(split + 1), android.util.Base64.NO_WRAP);
+            java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (!store.containsAlias(VAULT_KEY_ALIAS)) {
+                javax.crypto.KeyGenerator gen = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                    VAULT_KEY_ALIAS, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                    | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256).build());
+                gen.generateKey();
+            }
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, store.getKey(VAULT_KEY_ALIAS, null));
+            cipher.updateAAD(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return VAULT_PREFIX + android.util.Base64.encodeToString(cipher.getIV(), android.util.Base64.NO_WRAP)
+                + ":" + android.util.Base64.encodeToString(cipher.doFinal(plain), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            Log.w(TAG, "Private vault encryption unavailable");
+            return null;
+        }
+    }
+
+    public synchronized String openVaultEntry(String request) {
+        try {
+            int split = request.indexOf(':');
+            if (split <= 0) return null;
+            String name = request.substring(0, split);
+            String encoded = request.substring(split + 1);
+            if (!encoded.startsWith(VAULT_PREFIX)) return null;
+            String[] fields = encoded.substring(VAULT_PREFIX.length()).split(":", -1);
+            if (fields.length != 2) return null;
+            byte[] iv = android.util.Base64.decode(fields[0], android.util.Base64.NO_WRAP);
+            byte[] data = android.util.Base64.decode(fields[1], android.util.Base64.NO_WRAP);
+            if (iv.length != 12 || data.length < 16) return null;
+            java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            java.security.Key key = store.getKey(VAULT_KEY_ALIAS, null);
+            if (key == null) return null;
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+            cipher.updateAAD(name.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            // Nonempty prefix preserves the representation of an empty secret.
+            return "ok:" + android.util.Base64.encodeToString(cipher.doFinal(data), android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            Log.w(TAG, "Private vault decryption unavailable");
+            return null;
+        }
+    }
+
     public boolean isBackgroundMcpEnvironmentReady() {
         android.app.KeyguardManager keyguard =
             (android.app.KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);

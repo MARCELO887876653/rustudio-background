@@ -6,6 +6,7 @@ on:
     paths:
       - src/mcp/background_session.rs
       - src/mcp/checkpoints.rs
+      - crates/rustudio-account/src/vault_file.rs
       - .github/workflows/v19-policy.yml
 permissions:
   contents: read
@@ -26,3 +27,7 @@ jobs:
         run: |
           rustc --edition 2021 --test src/mcp/checkpoints.rs -o /tmp/v19-checkpoint-tests
           /tmp/v19-checkpoint-tests
+      - name: Test atomic vault persistence with synthetic data
+        run: |
+          rustc --edition 2021 --test crates/rustudio-account/src/vault_file.rs -o /tmp/v19-vault-tests
+          /tmp/v19-vault-tests
