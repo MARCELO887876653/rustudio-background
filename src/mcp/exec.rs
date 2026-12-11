@@ -65,6 +65,10 @@ impl Editor {
     pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
             "session_info" => Ok(self.mcp_session_info().into()),
+            "recovery_status" => {
+                let doc = &self.game.doc;
+                Ok(ToolResult::json(&self.autosave.mcp_recovery_status(doc.id, doc.revision)).into())
+            }
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
@@ -94,6 +98,7 @@ impl Editor {
             "inspect_pixel" => self.mcp_inspect_pixel(a),
             "run_luau" => self.mcp_run_luau(a),
             "set_properties" => self.mcp_writable().and_then(|_| self.mcp_set_properties(a)).map(Into::into),
+            "bulk_set_properties" => self.mcp_writable().and_then(|_| self.mcp_bulk_set_properties(a)).map(Into::into),
             "set_source" => self.mcp_writable().and_then(|_| self.mcp_set_source(a)).map(Into::into),
             "create_instance" => self.mcp_writable().and_then(|_| self.mcp_create(a)).map(Into::into),
             "clone_instance" => self.mcp_writable().and_then(|_| self.mcp_clone(a)).map(Into::into),
@@ -745,6 +750,70 @@ impl Editor {
             self.game.doc.rename(r, name);
         }
         Ok(ToolResult::text(format!("Set {n} value(s){} on {}", if rename.is_some() { " and renamed it" } else { "" }, tree::path(&self.game.doc, r))))
+    }
+
+    /// Reconstructed local bulk editing: validate the entire batch before
+    /// committing one history entry. Existing MCP group/confirmation gates apply.
+    fn mcp_bulk_set_properties(&mut self, a: &J) -> R<ToolResult> {
+        if self.mcp_is_live() || self.game.doc.cloud.is_some() {
+            return Err("Bulk editing is restricted to local places.".into());
+        }
+        let edits = Self::mcp_plan_bulk_properties(&self.game.doc, a)?;
+        let values = edits.len();
+        let dry_run = match a.get("dry_run") {
+            None => true,
+            Some(v) => v.as_bool().ok_or("dry_run must be a boolean")?,
+        };
+        if !dry_run {
+            self.game.doc.set_props("Bulk properties (MCP)", edits, None);
+        }
+        Ok(ToolResult::json(&json!({
+            "dry_run": dry_run, "validated_values": values,
+            "applied": !dry_run
+        })))
+    }
+
+    fn mcp_plan_bulk_properties(
+        doc: &rustudio_core::doc::Document, a: &J,
+    ) -> R<Vec<(Ref, rbx_dom_weak::Ustr, Variant)>> {
+        let rows = a.get("edits").and_then(J::as_array).ok_or("edits must be an array")?;
+        if rows.is_empty() || rows.len() > 256 {
+            return Err("edits must contain 1 to 256 entries".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut plan = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let path = req(row, "path")?;
+            let r = tree::resolve(doc, path)?;
+            if !seen.insert(r) {
+                return Err(format!("Duplicate instance at edits[{index}]"));
+            }
+            let class = doc.class_of(r).ok_or("instance disappeared")?;
+            if !rustudio_core::doc::is_a(class.as_str(), "BasePart") {
+                return Err(format!("edits[{index}] must reference a BasePart"));
+            }
+            let props = row.get("properties").and_then(J::as_object)
+                .ok_or("properties must be an object")?;
+            if props.is_empty() || props.len() > 12 {
+                return Err("properties must contain 1 to 12 entries".into());
+            }
+            for (name, value) in props {
+                // Initial migration deliberately limits bulk writes to common
+                // geometry and material fields; no code, links or parenting.
+                if !matches!(name.as_str(), "Color" | "Material" | "Transparency"
+                    | "Reflectance" | "Anchored" | "CanCollide" | "CanTouch"
+                    | "CanQuery" | "CastShadow" | "Size" | "Position" | "Orientation")
+                    || value.is_object()
+                {
+                    return Err(format!("Unsupported bulk property: {name}"));
+                }
+                let (resolved, value) = rustudio_core::project_values::resolve(
+                    class.as_str(), name, value,
+                )?;
+                plan.push((r, ustr(&resolved), value));
+            }
+        }
+        Ok(plan)
     }
 
     /// An open script tab shows the new Source.
@@ -2157,6 +2226,51 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn bulk_properties_validate_all_and_share_one_undo_step() {
+        use rbx_dom_weak::{InstanceBuilder, types::Variant};
+        use rustudio_core::doc::Document;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let a = doc.insert(ws, InstanceBuilder::new("Part").with_name("BulkA")
+            .with_property("Anchored", Variant::Bool(false)));
+        let b = doc.insert(ws, InstanceBuilder::new("Part").with_name("BulkB")
+            .with_property("Anchored", Variant::Bool(false)));
+        let valid = json!({"edits":[
+            {"path":"Workspace.BulkA","properties":{"Anchored":true}},
+            {"path":"Workspace.BulkB","properties":{"Anchored":true}}
+        ]});
+        let before = doc.undo_len();
+        let plan = super::Editor::mcp_plan_bulk_properties(&doc, &valid).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(doc.prop(a, "Anchored"), Some(Variant::Bool(false)));
+        assert_eq!(doc.undo_len(), before);
+        for bad in [
+            json!({"edits":[{"path":"Workspace.BulkA","properties":{"Anchored":true}},
+                            {"path":"Workspace.Missing","properties":{"Anchored":true}}]}),
+            json!({"edits":[{"path":"Workspace.BulkA","properties":{"Anchored":true}},
+                            {"path":"Workspace.BulkA","properties":{"Anchored":false}}]}),
+            json!({"edits":[{"path":"Workspace.BulkA","properties":{"Source":"return 1"}}]}),
+            json!({"edits":[{"path":"Workspace.BulkA","properties":{"Anchored":"not a bool"}}]}),
+        ] {
+            assert!(super::Editor::mcp_plan_bulk_properties(&doc, &bad).is_err());
+        }
+        assert_eq!(doc.undo_len(), before);
+        doc.set_props("Bulk test", plan, None);
+        assert_eq!(doc.undo_len(), before + 1);
+        for r in [a, b] {
+            assert_eq!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        }
+        doc.undo().unwrap();
+        for r in [a, b] {
+            assert_eq!(doc.prop(r, "Anchored"), Some(Variant::Bool(false)));
+        }
+        doc.redo().unwrap();
+        for r in [a, b] {
+            assert_eq!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
+        }
+    }
 
     #[test]
     fn base64_matches_the_standard() {

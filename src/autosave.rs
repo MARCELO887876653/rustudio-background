@@ -254,6 +254,23 @@ impl AutoSaveState {
         }
     }
 
+    /// Read-only MCP diagnostics for the current document. Never expose file
+    /// paths, stored project contents, or unrelated recovery entries.
+    pub(crate) fn mcp_recovery_status(&self, doc_id: u64, revision: u64) -> serde_json::Value {
+        let current = self.tracked_doc_id == Some(doc_id);
+        let committed_revision = self.last_autosaved_rev.filter(|_| current);
+        serde_json::json!({
+            "enabled": self.enabled && crate::studio_settings::auto_recovery_enabled(),
+            "write_in_progress": self.is_saving(),
+            "current_revision": revision,
+            "committed_revision": committed_revision,
+            "current_revision_recovered": committed_revision == Some(revision),
+            "last_saved_unix": self.last_autosave_unix.filter(|_| current),
+            "write_error": self.last_error.is_some(),
+            "interval_seconds": autosave_interval().as_secs()
+        })
+    }
+
     /// Short, unobtrusive status text for the status bar, if any.
     pub fn status_badge(&self) -> Option<&'static str> {
         if !self.enabled {
@@ -2124,6 +2141,23 @@ mod tests {
             .with_property("Anchored", Variant::Bool(true));
         doc.insert(ws, builder);
         doc
+    }
+
+    #[test]
+    fn mcp_recovery_status_never_reports_another_documents_revision() {
+        let mut state = AutoSaveState::disabled();
+        let initial = state.mcp_recovery_status(11, 5);
+        assert_eq!(initial["current_revision_recovered"], false);
+        assert!(initial["committed_revision"].is_null());
+        state.tracked_doc_id = Some(11);
+        state.last_autosaved_rev = Some(5);
+        state.last_autosave_unix = Some(100);
+        assert_eq!(state.mcp_recovery_status(11, 5)["current_revision_recovered"], true);
+        assert_eq!(state.mcp_recovery_status(11, 6)["current_revision_recovered"], false);
+        let other = state.mcp_recovery_status(12, 5);
+        assert_eq!(other["current_revision_recovered"], false);
+        assert!(other["committed_revision"].is_null());
+        assert!(other["last_saved_unix"].is_null());
     }
 
     #[test]

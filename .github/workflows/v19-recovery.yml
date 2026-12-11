@@ -21,3 +21,7 @@ jobs:
         run: cargo test --locked --lib autosave::tests
       - name: Test recovery integration
         run: cargo test --locked --test autosave
+      - name: Test reconstructed bulk property planning and undo
+        run: cargo test --locked --lib mcp::exec::tests::bulk_properties_validate_all_and_share_one_undo_step
+      - name: Test MCP schema consistency
+        run: cargo test --locked --lib mcp::tools::tests::every_schema_parses_and_names_are_unique
