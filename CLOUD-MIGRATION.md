@@ -68,3 +68,8 @@ Preserve upstream license and attribution. Keep the repository private.
 - Added manual targeted recovery CI; smoke-test run 48771269263 passed the
   separate session-policy and shell-syntax checks. No physical Android
   validation or full V18 migration yet.
+
+## V18 update compatibility gate
+- Original V18 APK located in Android Downloads; SHA-256 matched the recorded release. No source patch found in the searched phone directories.
+- `bash tools/migration/verify-v18-upgrade.sh ORIGINAL_V18.apk CANDIDATE.apk` verifies the known baseline hash, actual APK signatures/certificate digests, package ID, increased versionCode, ARM64 libraries and 16 KiB zip alignment using Android SDK Build Tools. A different certificate or unchanged version is rejected. The gate does not establish feature parity or data retention.
+- On the phone, shell syntax and rejection of identical candidate / wrong baseline were tested. Android SDK verification tools are absent there; full verification must run with the SDK against a real signed candidate. The original integrated V18 patch remains required. Do not distribute the diagnostic APK as an update.
