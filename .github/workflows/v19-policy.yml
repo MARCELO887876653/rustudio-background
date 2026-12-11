@@ -31,3 +31,5 @@ jobs:
         run: |
           rustc --edition 2021 --test crates/rustudio-account/src/vault_file.rs -o /tmp/v19-vault-tests
           /tmp/v19-vault-tests
+      - name: Test isolated QA manifest
+        run: python3 tools/android/test-v19-qa-manifest.py

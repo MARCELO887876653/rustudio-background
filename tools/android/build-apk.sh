@@ -18,6 +18,7 @@ ABIS=("arm64-v8a")
 OUT_SUFFIX="arm64-v8a"
 PROFILE="release"
 LOCKED="--locked"
+ISOLATED_QA=0
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -41,6 +42,9 @@ while [ "$#" -gt 0 ]; do
             shift
             PROFILE="${1:?missing profile name}"
             ;;
+        --isolated-v19-qa)
+            ISOLATED_QA=1
+            ;;
         --unlocked)
             LOCKED=""
             ;;
@@ -51,6 +55,10 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$ISOLATED_QA" = 1 ]; then
+    OUT_SUFFIX="$OUT_SUFFIX-v19-qa"
+fi
 
 # Locate Android SDK / NDK / build-tools / platform.
 SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Android/Sdk}}"
@@ -170,6 +178,9 @@ sed \
     -e "s/@VERSION_CODE@/$VERSION_CODE/g" \
     -e "s/@VERSION_NAME@/$VERSION/g" \
     "$ROOT/tools/android/AndroidManifest.xml" > "$STAGE/AndroidManifest.xml"
+if [ "$ISOLATED_QA" = 1 ]; then
+    python3 "$ROOT/tools/android/prepare-v19-qa-manifest.py" "$STAGE/AndroidManifest.xml"
+fi
 
 # 3. Stage launcher icons from existing assets/icons/.
 mkdir -p \
@@ -240,6 +251,13 @@ KEYSTORE="${ANDROID_KEYSTORE:-$OUT/debug.keystore}"
 KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 KEY_PASS="${ANDROID_KEY_PASS:-android}"
+# Isolated QA must never use the production signing material.
+if [ "$ISOLATED_QA" = 1 ]; then
+    KEYSTORE="$OUT/v19-qa-debug.keystore"
+    KS_PASS=android
+    KEY_ALIAS=androiddebugkey
+    KEY_PASS=android
+fi
 
 if [ ! -f "$KEYSTORE" ]; then
     echo "==> Generating debug keystore at $KEYSTORE"

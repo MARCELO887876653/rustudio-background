@@ -1,6 +1,11 @@
 name: V19 diagnostic Android APK (not a release)
 on:
   workflow_dispatch:
+    inputs:
+      isolated_qa:
+        description: "Separate V19 QA package (keeps V18 installed)"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -34,12 +39,33 @@ jobs:
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
       - name: Build diagnostic APK with temporary debug key
         run: |
-          bash tools/android/build-apk.sh --arm64
+          if [ "${{ inputs.isolated_qa }}" = "true" ]; then
+            bash tools/android/build-apk.sh --arm64 --isolated-v19-qa
+          else
+            bash tools/android/build-apk.sh --arm64
+          fi
       - name: Verify diagnostic APK
         run: |
           set -euo pipefail
-          apk=$(find target/android -maxdepth 1 -name 'rustudio-*-arm64-v8a.apk' -print -quit)
+          if [ "${{ inputs.isolated_qa }}" = "true" ]; then
+            apk=$(find target/android -maxdepth 1 -name 'rustudio-*-arm64-v8a-v19-qa.apk' -print -quit)
+            expected_package=io.github.rippelz.rustudio.v19qa
+            artifact_name=RuStudio-V19-QA-arm64.apk
+          else
+            apk=$(find target/android -maxdepth 1 -name 'rustudio-*-arm64-v8a.apk' -print -quit)
+            expected_package=io.github.rippelz.rustudio
+            artifact_name=RuStudio-cloud-diagnostic-NOT-V19-release.apk
+          fi
           test -n "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" > /tmp/apk-badging
+          grep -F "package: name='$expected_package'" /tmp/apk-badging
+          if [ "${{ inputs.isolated_qa }}" = "true" ]; then
+            grep -F "application-label:'RuStudio V19 QA'" /tmp/apk-badging
+            if grep -F "android.permission.REQUEST_INSTALL_PACKAGES" /tmp/apk-badging; then
+              echo 'QA package unexpectedly requests installer permission' >&2
+              exit 1
+            fi
+          fi
           unzip -Z1 "$apk" > /tmp/apk-entries
           grep -Fx 'classes.dex' /tmp/apk-entries
           grep -Fx 'assets/resources/api-dump.json' /tmp/apk-entries
@@ -48,12 +74,16 @@ jobs:
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
           mkdir -p diagnostic-dist
-          cp "$apk" diagnostic-dist/RuStudio-cloud-diagnostic-NOT-V19-release.apk
+          cp "$apk" "diagnostic-dist/$artifact_name"
           (cd diagnostic-dist && sha256sum *.apk > SHA256SUMS)
-          printf '%s\n' 'Debug signed. Not compatible with the installed V18 signing key.' 'Original V18 patch and runtime no-timer integration are missing. Do not install over V18 or uninstall V18.' > diagnostic-dist/README.txt
+          if [ "${{ inputs.isolated_qa }}" = "true" ]; then
+            printf '%s\n' 'Isolated QA package with independent Android data and Keystore.' 'Debug signed; not the V18 upgrade. Keep V18 installed. Use a disposable local test place and do not enter real account credentials.' 'Runtime behavior still needs testing.' > diagnostic-dist/README.txt
+          else
+            printf '%s\n' 'Debug signed. Not compatible with the installed V18 signing key.' 'Exact V18 parity is unverified. Do not install over V18 or uninstall V18.' > diagnostic-dist/README.txt
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: diagnostic-only-arm64-NOT-V19-release
+          name: ${{ inputs.isolated_qa && 'isolated-v19-qa-arm64' || 'diagnostic-only-arm64-NOT-V19-release' }}
           path: diagnostic-dist/
           retention-days: 7
           if-no-files-found: error
