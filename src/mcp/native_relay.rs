@@ -190,6 +190,8 @@ fn relay_worker(
                         reason: format!("register failed: {e}"),
                     };
                     st.repaint();
+                    // Never hold the shared UI/transport mutex while waiting.
+                    drop(st);
                     if wait_backoff(&rx, attempt) {
                         return;
                     }
@@ -220,7 +222,6 @@ fn relay_worker(
         // sockets (NAT timeout, Wi-Fi <-> cellular switch, iOS/Android suspend)
         // don't stay stuck in `Connected` while the relay returns 503/timeout.
         let mut ping_deadline: Option<Instant> = Some(Instant::now() + keepalive.ping_timeout);
-        let mut reconnect_now = false;
         let mut disconnect_reason = String::new();
 
         'connected: loop {
@@ -248,7 +249,7 @@ fn relay_worker(
                         let ping = json!({ "type": "ping" }).to_string();
                         if let Err(e) = ws.send(Message::Text(ping.into())) {
                             log::info!(target: "rustudio::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
-                            reconnect_now = true;
+                            disconnect_reason = "resume probe send failed".to_string();
                             break 'connected;
                         }
                     }
@@ -301,7 +302,6 @@ fn relay_worker(
                 log::warn!(target: "rustudio::mcp", "relay keepalive timeout, reconnecting (sid={sid_tag})");
                 disconnect_reason = "keepalive timeout".to_string();
                 let _ = ws.close(None);
-                reconnect_now = true;
                 break 'connected;
             }
 
@@ -341,11 +341,6 @@ fn relay_worker(
                     break 'connected;
                 }
             }
-        }
-
-        if reconnect_now {
-            attempt = 0;
-            continue;
         }
 
         let is_fatal = {

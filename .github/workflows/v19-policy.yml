@@ -1,0 +1,23 @@
+name: V19 policy smoke tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [background]
+    paths:
+      - tools/migration/v19_session_policy.rs
+      - .github/workflows/v19-policy.yml
+permissions:
+  contents: read
+jobs:
+  session-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and run isolated policy tests
+        run: |
+          rustc --edition 2021 --test tools/migration/v19_session_policy.rs -o /tmp/v19-policy-tests
+          /tmp/v19-policy-tests
+      - name: Check Android packaging shell syntax
+        run: bash -n tools/android/build-apk.sh

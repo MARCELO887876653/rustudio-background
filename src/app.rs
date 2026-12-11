@@ -516,6 +516,8 @@ pub struct RustudioApp {
     egui_ctx: Option<egui::Context>,
     last_hidden_tick: Instant,
     last_mcp_bg_tick: Instant,
+    #[cfg(target_os = "android")]
+    last_hidden_autosave_tick: Instant,
     #[cfg(any(target_os = "ios", target_os = "android"))]
     touch_scroll: crate::touch_scroll::TouchScroll,
     /// Last `rustudio_engine::theme::rev()` applied to `egui_ctx`.
@@ -1114,6 +1116,8 @@ impl RustudioApp {
             egui_ctx: None,
             last_hidden_tick: Instant::now(),
             last_mcp_bg_tick: Instant::now(),
+            #[cfg(target_os = "android")]
+            last_hidden_autosave_tick: Instant::now(),
             #[cfg(any(target_os = "ios", target_os = "android"))]
             touch_scroll: Default::default(),
             applied_theme_rev: theme::rev(),
@@ -5370,6 +5374,8 @@ impl RustudioApp {
         self.ed.last_frame = now;
         self.last_hidden_tick = now;
         self.last_mcp_bg_tick = now;
+        #[cfg(target_os = "android")]
+        { self.last_hidden_autosave_tick = now; }
         self.ed.fps_counter.reset();
         self.ed.mcp.on_resumed();
         self.ed.on_app_resumed(suspended_for);
@@ -5403,7 +5409,38 @@ impl RustudioApp {
         let plugins = self.tick_plugins_between_frames(now);
         let sim = if hidden { self.hidden_tick(now) } else { None };
         let mcp = if hidden { self.tick_mcp_between_frames(now) } else { None };
-        [plugins, sim, mcp].into_iter().flatten().min()
+        #[cfg(target_os = "android")]
+        let recovery = if hidden { self.tick_hidden_autosave(now) } else { None };
+        #[cfg(not(target_os = "android"))]
+        let recovery: Option<Instant> = None;
+        [plugins, sim, mcp, recovery].into_iter().flatten().min()
+    }
+
+    /// CPU-only recovery for local edits made after Android suspends the UI.
+    /// Existing autosave_tick keeps its dirty-revision, Play and live guards.
+    #[cfg(target_os = "android")]
+    fn tick_hidden_autosave(&mut self, now: Instant) -> Option<Instant> {
+        if !self.ed.app_suspended || !self.ed.mcp.is_background_active()
+            || !self.ed.autosave.enabled
+            || rustudio_core::rustudio_settings::performance_value("background") == "pause"
+        {
+            return None;
+        }
+        let ctx = self.egui_ctx.clone()?;
+        let interval = std::time::Duration::from_secs(5);
+        if now >= self.last_hidden_autosave_tick + interval {
+            self.last_hidden_autosave_tick = now;
+            // A snapshot clones the DOM. Defer under memory pressure or
+            // unknown available RAM rather than risking an Android LMK kill.
+            if self.ed.autosave.is_saving()
+                || (!rustudio_core::platform::low_memory()
+                    && rustudio_core::platform::memory_stats_mb()
+                        .is_some_and(|(_, available)| available >= 1024))
+            {
+                self.ed.autosave_tick(&ctx);
+            }
+        }
+        Some(self.last_hidden_autosave_tick + interval)
     }
 
     fn tick_mcp_between_frames(&mut self, now: Instant) -> Option<Instant> {

@@ -42,3 +42,17 @@ Preserve upstream license and attribution. Keep the repository private.
 - After migration, test dirty revision recovery while minimized, process
   termination and restore, repeated save failures, and document switching.
   No claim of successful physical tests or final APK until performed.
+
+## Stability round
+- Native relay: release shared mutex before register-failure backoff;
+  failed resume probes and keepalive timeouts now use the existing retry
+  path and display Reconnecting rather than stale Connected. Local listener
+  status is still reported separately in the tooltip. Authentication unchanged.
+- Android hidden recovery: CPU-only periodic autosave tick every five seconds
+  while MCP is active and the app is suspended. New snapshots are deferred
+  when RAM is unknown or below 1024 MiB or the OS reports low memory.
+  The existing revision checks and one-minute default determine actual saves.
+  No new background grants, cloud saves, or renderer calls are introduced.
+- Manual and path-filtered lightweight policy CI; no automatic APK builds.
+- Reconcile overlapping files with the original V18 patch before release.
+  Full compilation, relay integration tests and physical recovery tests pending.

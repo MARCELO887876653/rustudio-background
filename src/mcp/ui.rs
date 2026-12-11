@@ -180,7 +180,7 @@ impl Editor {
                 }
                 super::web_transport::WebState::Reconnecting { attempt, reason } => {
                     if let Some(p) = local_port {
-                        (STUDIO_GREEN, "Listening", format!("127.0.0.1:{p} · relay reconnecting (#{attempt})"))
+                        (theme::warn(), "Reconnecting", format!("Local 127.0.0.1:{p} · relay reconnecting (#{attempt}): {reason}"))
                     } else {
                         (theme::warn(), "Reconnecting", format!("Reconnecting (#{attempt}): {reason}"))
                     }
