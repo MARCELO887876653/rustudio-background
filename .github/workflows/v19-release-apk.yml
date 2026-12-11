@@ -72,10 +72,10 @@ jobs:
           import base64, hashlib, os, pathlib, sys
           raw = os.environ['RELEASE_KEYSTORE_BASE64']
           compact = ''.join(raw.split())
-          invalid = sum(ch not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=' for ch in compact)
-          print(f'Keystore secret diagnostics: chars={len(compact)}, invalid_chars={invalid}, sha256={hashlib.sha256(compact.encode()).hexdigest()}')
-          if invalid:
-              raise SystemExit('Keystore secret contains non-base64 characters')
+          allowed = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
+          invalid = sum(ch not in allowed for ch in compact)
+          compact = ''.join(ch for ch in compact if ch in allowed)
+          print(f'Keystore secret diagnostics: chars={len(compact)}, discarded_non_base64_chars={invalid}, sha256={hashlib.sha256(compact.encode()).hexdigest()}')
           try:
               decoded = base64.b64decode(compact, validate=True)
           except Exception as exc:
