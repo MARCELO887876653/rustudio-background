@@ -28,11 +28,15 @@ Preserve upstream license and attribution. Keep the repository private.
 - Android's default Auto-Recovery interval is now one minute instead of five.
   An explicitly saved setting still takes precedence. This does not publish
   or overwrite the user's original place. Upstream suspend-save is unchanged.
-- Candidate session duration helper: tools/migration/v19_session_policy.rs.
-  Choices: 1, 4 (default), 8 hours; warning within 5 minutes of expiration.
-  This is NOT connected to the runtime yet. Integrate only after restoring
-  V18's Grant and permission UI; require explicit local approval to renew.
-  Retain document/token binding, lock/revoke checks and local-only scope.
+- Candidate session lifetime helper: tools/migration/v19_session_policy.rs.
+  No fixed time limit, following the user's revised requirement. An explicitly
+  approved in-memory local session stays valid until revoked or its existing
+  security/lifecycle conditions fail. No persistent approval or auto-renewal.
+  This is NOT connected to the runtime yet. Recover V18's Grant and permission
+  UI first; remove its time-only expiry and countdown, preserve separate edit
+  and Play grants, document/token scope, lock/service checks, command allowlists,
+  revocation epochs and local-only scope. Never authorize from network calls.
+  Test with elapsed time exceeding 30 minutes on the physical device.
 - Confirm actual relay disconnect reasons separately; session duration is
   not the same as the cloud relay or connector transport lifetime.
 - After migration, test dirty revision recovery while minimized, process
