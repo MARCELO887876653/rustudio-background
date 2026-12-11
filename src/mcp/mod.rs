@@ -820,6 +820,9 @@ impl crate::app::Editor {
             self.mcp.remote_view = None;
             self.mcp.background_play_keys.clear();
             self.mcp.background_play_active = false;
+            if let Some(play) = self.game.play.as_mut() {
+                play.game.input.chat.clear();
+            }
             self.mcp.cached_preview = None;
             if self.app_suspended {
                 self.harness.run.input.actions.clear();
@@ -845,6 +848,9 @@ impl crate::app::Editor {
             self.mcp.background_play_active = false;
             self.mcp.background_play_keys.clear();
             self.harness.run.input.actions.clear();
+            if let Some(play) = self.game.play.as_mut() {
+                play.game.input.chat.clear();
+            }
         }
         #[cfg(target_os = "android")]
         {
@@ -1010,13 +1016,14 @@ impl crate::app::Editor {
         let def = tools::find(&job.tool).ok_or_else(|| format!("Unknown tool {}", job.tool))?;
         let s = &self.mcp.settings;
         let off = |g: Group| format!("The \"{}\" tool group is off in this rustudio window (top bar > MCP > Allowed tools).", g.label());
-        if !s.groups.allows(def.group) {
-            return Err(off(def.group));
-        }
         let live = self.mcp_is_live();
         let target = job.args.get("target").and_then(|t| t.as_str()).unwrap_or("edit");
-        // Luau on a Play side is Play's; in the edit DataModel it is an edit.
+        // Luau on a Play side belongs to the Play group; edit-mode Luau
+        // remains an Edit operation and retains its existing group gate.
         let luau_play = def.name == "run_luau" && target != "edit";
+        if !luau_play && !s.groups.allows(def.group) {
+            return Err(off(def.group));
+        }
         if luau_play && !s.groups.play {
             return Err(off(Group::Play));
         }

@@ -129,7 +129,7 @@ pub struct Flash {
 pub struct GameState {
     pub input: PlayInput,
     // Viewport-side capture, retained between frames (not sent to the worker).
-    world_mouse: WorldMouseButtons,
+    pub(crate) world_mouse: WorldMouseButtons,
     pub(crate) last_pointer: Option<Pointer>,
     hover_detector: Option<(Ref, bool)>,
     /// Whether the cursor is over something clickable (hand cursor).

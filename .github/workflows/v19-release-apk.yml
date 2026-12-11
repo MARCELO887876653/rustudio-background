@@ -1,4 +1,4 @@
-name: RuStudio V19 definitive signed release
+name: RuStudio V20 Playtest signed release
 
 on:
   workflow_dispatch:
@@ -10,6 +10,9 @@ on:
       - 'Cargo.lock'
       - 'tools/android/**'
       - 'crates/rustudio-android/**'
+      - 'crates/rustudio-player/**'
+      - 'crates/rustudio-engine/**'
+      - 'crates/rustudio-core/**'
       - 'src/**'
       - 'assets/**'
       - 'api-dump.json'
@@ -19,11 +22,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: rustudio-v19-definitive-release
+  group: rustudio-v20-playtest-release
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004017"
+  ANDROID_VERSION_CODE: "1004018"
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -43,6 +46,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test local background-session permissions and revocation
+        run: |
+          set -euo pipefail
+          rustc --edition 2021 --test src/mcp/background_session.rs -o "$RUNNER_TEMP/playtest-policy-tests"
+          "$RUNNER_TEMP/playtest-policy-tests"
+
+      - name: Test Play viewport right-click event mapping
+        run: cargo test -p rustudio-player --lib run_harness::tests::normalized_world_button_emits_secondary_press_and_release
+
+      - name: Test MCP Play GUI and chat tool schemas
+        run: cargo test -p rustudio --lib mcp::tools::tests::every_schema_parses_and_names_are_unique
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -59,7 +74,7 @@ jobs:
             "ndk;27.3.13750724"
           echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
 
-      - name: Restore and validate V19 release keystore
+      - name: Restore and validate the existing V19 release keystore
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
@@ -88,7 +103,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V19 ARM64 release APK
+      - name: Build V20 Playtest ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -104,7 +119,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004017"
+          test "$version_code" = "1004018"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -118,16 +133,16 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V19-Release-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V19-Release-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V20-Playtest-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V20-Playtest-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V19-Release-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V20-Playtest-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v19-release-arm64
+          name: rustudio-v20-playtest-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error

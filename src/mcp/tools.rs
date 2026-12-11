@@ -131,7 +131,7 @@ pub static TOOLS: &[ToolDef] = &[
             "include_shader_probe": {"type": "boolean", "description": "Also capture WGSL @group(3) shading terms and overdraw count when supported (default true)"}}"#, []),
     // ---- edit
     tool!("run_luau", Edit, true, false,
-        "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (needs no Play; on a live Team Create place its writes reach the server and need the live group); \"server\" / \"client\" run in the Play DataModels (Play group). The chunk may yield (task.wait); it is waited for up to `timeout` seconds.",
+        "Runs Luau like the Command Bar and returns the chunk's return values (as JSON; Instances as full names) and the Output printed while it ran. target \"edit\" (default) runs in the edit DataModel (Edit group; on live Team Create its writes need the Live group); \"server\" / \"client\" run in the Play DataModels (Play group). Android background: Play targets require the separate local Play Luau opt-in, are limited to 16 KiB per call and 30 seconds; edit target is foreground-only. The chunk may yield (task.wait).",
         r#"{"code": {"type": "string"}, "target": {"enum": ["edit", "server", "client"]}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 600, "description": "Seconds, default 15"}}"#, ["code"]),
     tool!("set_properties", Edit, true, true,
         "Sets properties, attributes and tags of one instance as one undo step. Values are project-file JSON (Rojo): true, 4, \"Neon\", [1, 2, 3], [r, g, b] (0-1, or 0-255 when a part's Color has a component above 1), {\"Vector3\": [1,2,3]} for an explicit type. Name renames. Attributes: {name: value or null to remove}. Everything is checked before anything changes.",
@@ -189,8 +189,17 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends bounded input to a local Playtest. Foreground: key/hold, click [x,y], normalized world_click [u,v], type, wheel or move. Android background: movement keys require their own opt-in; wheel, relative mouse motion and normalized world_click require a separate pointer opt-in. Arbitrary clicks and text are never accepted in background. Bounded to 128 foreground / 16 background steps, 30-second action window and 10-second key holds.",
+        "Sends bounded input to a local Playtest. Foreground: key/hold, pixel click, normalized world_click [u,v] (optional button left/right), type, wheel or relative mouse move. Android background: WASD/arrows/Space need the movement opt-in; hotbar, interaction and chat keys plus typing into a focused TextBox need the separate GUI/tool/chat opt-in; normalized world clicks/right-click (a primary click also serves as a one-finger tap), wheel and mouse-look need the pointer opt-in. Absolute window clicks stay foreground-only; multi-touch gestures are not exposed yet. Bounded to 128 foreground / 16 background steps, 30-second action window and 10-second key holds.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
+    tool!("play_gui_click", Play, true, false,
+        "Fires a bounded mouse click (left/right) or one-finger touch tap on one GuiButton in the running Play client, by its DataModel path (for example Players.PlayerName.PlayerGui.ScreenGui.StartButton). Mouse dispatches InputBegan/Ended and MouseButton signals; touch dispatches InputBegan/Ended, TouchTap and Activated. Android background requires the separate Local Playtest GUI/tool/chat opt-in.",
+        r#"{"path": {"type": "string", "description": "GuiButton path in the Play Client DataModel"}, "input": {"enum": ["mouse", "touch"], "default": "mouse"}, "button": {"enum": ["left", "right"], "default": "left"}}"#, ["path"]),
+    tool!("play_gui_text", Play, true, false,
+        "Writes up to 512 bytes into one TextBox in the running Play client, updating Text, CursorPosition and SelectionStart through the engine TextBox event path. Optional focus (default true) and submit (default false) dispatch Focused/FocusLost. Android background requires the separate Local Playtest GUI/tool/chat opt-in.",
+        r#"{"path": {"type": "string", "description": "TextBox path in the Play Client DataModel"}, "text": {"type": "string", "maxLength": 512}, "focus": {"type": "boolean", "default": true}, "submit": {"type": "boolean", "default": false}}"#, ["path", "text"]),
+    tool!("play_chat", Play, true, false,
+        "Queues a 1–512 byte chat message through the Play client's normal TextChatService / Player.Chatted pipeline, preserving game channel and server command handling. Android background requires the separate Local Playtest GUI/tool/chat opt-in.",
+        r#"{"message": {"type": "string", "minLength": 1, "maxLength": 512}}"#, ["message"]),
     tool!("set_camera", Play, true, false,
         "Moves the editor camera (edit mode or the server view): position [x, y, z], yaw and pitch in degrees, optional vertical fov.",
         r#"{"position": {"type": "array", "items": {"type": "number"}}, "yaw": {"type": "number"}, "pitch": {"type": "number"}, "fov": {"type": "number"}}"#, ["position"]),
@@ -297,9 +306,14 @@ pub fn list() -> Vec<J> {
             if !t.required.is_empty() {
                 schema["required"] = json!(t.required);
             }
+            let group_label = if t.name == "run_luau" {
+                "edit/play"
+            } else {
+                t.group.key()
+            };
             json!({
                 "name": t.name,
-                "description": format!("[{}] {}", t.group.key(), t.description),
+                "description": format!("[{}] {}", group_label, t.description),
                 "inputSchema": schema,
                 "annotations": {
                     "readOnlyHint": !t.write,
@@ -343,5 +357,14 @@ mod tests {
             .filter(|t| t.group == Group::Read)
             .all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
+        for name in ["play_gui_click", "play_gui_text", "play_chat"] {
+            assert!(
+                find(name).is_some_and(|t| t.group == Group::Play && t.write && !t.doc_write),
+                "{name} must be a Play-only mutation"
+            );
+        }
+        let gui_click = find("play_gui_click").unwrap();
+        let click_props: J = serde_json::from_str(gui_click.props).unwrap();
+        assert_eq!(click_props["input"]["enum"], json!(["mouse", "touch"]));
     }
 }

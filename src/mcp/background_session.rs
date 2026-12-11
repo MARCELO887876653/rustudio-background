@@ -8,6 +8,8 @@ pub struct BackgroundPermissions {
     pub experimental_remote_preview: bool,
     pub local_play_input_authorized: bool,
     pub local_play_pointer_authorized: bool,
+    pub local_play_gui_authorized: bool,
+    pub local_play_luau_authorized: bool,
     pub private_recovery_export: bool,
 }
 
@@ -83,8 +85,14 @@ pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions
                 permissions.experimental_remote_preview
             }
             "send_input" => {
-                permissions.local_play_input_authorized || permissions.local_play_pointer_authorized
+                permissions.local_play_input_authorized
+                    || permissions.local_play_pointer_authorized
+                    || permissions.local_play_gui_authorized
             }
+            "play_gui_click" | "play_gui_text" | "play_chat" => {
+                permissions.local_play_gui_authorized
+            }
+            "run_luau" => permissions.local_play_luau_authorized,
             _ => false,
         };
     }
@@ -136,6 +144,8 @@ mod tests {
                 experimental_remote_preview: true,
                 local_play_input_authorized: false,
                 local_play_pointer_authorized: false,
+                local_play_gui_authorized: false,
+                local_play_luau_authorized: false,
                 private_recovery_export: false,
             },
         }
@@ -215,6 +225,19 @@ mod tests {
         play_pointer.local_play_pointer_authorized = true;
         assert!(allows_tool("send_input", true, play_pointer));
         assert!(!allows_tool("send_input", false, play_pointer));
+        let mut play_gui = ctx.permissions;
+        play_gui.local_play_gui_authorized = true;
+        assert!(allows_tool("send_input", true, play_gui));
+        for name in ["play_gui_click", "play_gui_text", "play_chat"] {
+            assert!(allows_tool(name, true, play_gui), "{name} needs the GUI opt-in");
+            assert!(!allows_tool(name, false, play_gui));
+        }
+        assert!(!allows_tool("run_luau", true, play_gui));
+        let mut play_luau = ctx.permissions;
+        play_luau.local_play_luau_authorized = true;
+        assert!(allows_tool("run_luau", true, play_luau));
+        assert!(!allows_tool("run_luau", false, play_luau));
+        assert!(!allows_tool("play_chat", true, play_luau));
         assert!(allows_tool("stop", true, ctx.permissions));
         assert!(allows_tool("screenshot", true, ctx.permissions));
         assert!(allows_tool("viewport_preview", true, ctx.permissions));
@@ -252,6 +275,23 @@ mod tests {
         assert!(grant.validate(&ctx));
         ctx.permissions.local_play_pointer_authorized = true;
         assert!(!grant.validate(&ctx));
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn changing_play_gui_or_luau_permission_revokes_existing_grant() {
+        let mut ctx = context();
+        ctx.play_document_id = Some(42);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        ctx.permissions.local_play_gui_authorized = true;
+        assert!(!grant.validate(&ctx));
+
+        let mut ctx = context();
+        ctx.play_document_id = Some(42);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        ctx.permissions.local_play_luau_authorized = true;
         assert!(!grant.validate(&ctx));
     }
 

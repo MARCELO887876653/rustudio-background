@@ -6082,7 +6082,9 @@ impl Game {
     }
 
     /// Hidden Play step with separately authorized, bounded input events.
-    /// Callers must filter to movement keys, viewport clicks, wheel and relative motion.
+    /// The Android MCP adapter has already checked each opt-in and bounded
+    /// the event batch. This bridge converts those events into the same
+    /// pointer, world-button, camera and wheel state used by the visible view.
     pub fn play_tick_hidden_with_events(
         &mut self,
         dt: f32,
@@ -6094,8 +6096,8 @@ impl Game {
             let game = &mut session.game;
             game.input.pointer = None;
             game.input.clicks.clear();
+            game.input.ray_clicks.clear();
             game.input.buttons.clear();
-            game.input.chat.clear();
             game.input.slots.clear();
             game.input.slot_moves.clear();
             game.input.drop_tool = false;
@@ -6111,12 +6113,97 @@ impl Game {
             session.wheel.clear();
             session.wheel_processed = false;
         }
+
         self.phys.clear();
         self.phys.ingest_events(events);
+
+        let mut pointer_position = None;
+        let mut pointer_buttons = Vec::new();
+        let mut mouse_delta = glam::Vec2::ZERO;
+        let mut wheel = Vec::new();
+        for event in events {
+            match event {
+                egui::Event::PointerMoved(pos) => pointer_position = Some(*pos),
+                egui::Event::PointerButton { pos, button, pressed, .. }
+                    if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Secondary) =>
+                {
+                    pointer_position = Some(*pos);
+                    pointer_buttons.push((*pos, *button, *pressed));
+                }
+                egui::Event::MouseMoved(delta) => {
+                    mouse_delta += glam::Vec2::new(delta.x, delta.y);
+                }
+                egui::Event::MouseWheel { delta, .. } if delta.y.is_finite() => {
+                    wheel.push(delta.y.clamp(-20.0, 20.0));
+                }
+                _ => {}
+            }
+        }
+
+        let viewport = self.viewport_rect;
+        let locked = self.lock_center_held();
+        if pointer_position.is_none() && (mouse_delta != glam::Vec2::ZERO || !wheel.is_empty()) {
+            pointer_position = Some(viewport.center());
+        }
+        let pointer_position =
+            rustudio_engine::mouse_lock::game_pointer(locked, viewport, pointer_position);
+        let make_pointer = |pos: egui::Pos2| {
+            if !viewport.is_positive() || (!locked && !viewport.contains(pos)) {
+                return None;
+            }
+            let ray = self.cam.ray(viewport, pos);
+            Some(game::Pointer {
+                origin: ray.origin,
+                dir: ray.dir,
+                hit: None,
+                click: None,
+                xy: self.view_xy(pos),
+                view: self.script_view_size(),
+                side: Side::Client,
+            })
+        };
+        let raw_pointer = pointer_position.and_then(make_pointer);
+        let pointer_events: Vec<(Option<game::Pointer>, u8, bool, bool)> = pointer_buttons
+            .into_iter()
+            .map(|(pos, button, pressed)| {
+                let button_id = if button == egui::PointerButton::Primary { 1 } else { 2 };
+                (make_pointer(pos), button_id, pressed, viewport.contains(pos) || locked)
+            })
+            .collect();
+
+        let threaded = self.play_thread.is_some();
+        let mut click_candidates = Vec::new();
+        if let Some(session) = self.play.as_mut() {
+            let game = &mut session.game;
+            game.input.pointer = raw_pointer;
+            for (pointer, button, pressed, in_view) in pointer_events {
+                let was_held = game.world_mouse.is_held(button);
+                if game.world_mouse.event(button, pressed, in_view) {
+                    game.input.buttons.push((button, pressed));
+                }
+                if !pressed && was_held && in_view {
+                    if let Some(pointer) = pointer {
+                        click_candidates.push((pointer, button));
+                    }
+                }
+            }
+            if threaded {
+                game.input.ray_clicks.extend(click_candidates.iter().copied());
+            }
+            session.mouse_delta += mouse_delta
+                * rustudio_core::rustudio_settings::play_mouse_sensitivity();
+            session.mouse_moved |= mouse_delta != glam::Vec2::ZERO;
+            session.wheel.extend(wheel);
+            if raw_pointer.is_some() || mouse_delta != glam::Vec2::ZERO || !click_candidates.is_empty() {
+                game.last_activity = session.time;
+                game.input_active = true;
+            }
+        }
+
         let keyboard = PlayKeyboard {
             focused: true,
             blocked: false,
-            textbox: false,
+            textbox: self.gui.focus.is_some(),
             modifiers: egui::Modifiers::NONE,
             shift_tapped: false,
             perf_stats_toggle: false,
@@ -6124,9 +6211,22 @@ impl Game {
             shift: false,
             background_input: true,
         };
-        if self.play_thread.is_some() {
+        if threaded {
             self.threaded_step(keyboard, dt, host);
         } else {
+            let pointer = raw_pointer.map(|pointer| self.resolve_play_pointer(pointer));
+            let clicks: Vec<_> = click_candidates
+                .into_iter()
+                .filter_map(|(pointer, button)| {
+                    self.resolve_play_pointer(pointer)
+                        .click
+                        .map(|(r, at)| (r, at, button))
+                })
+                .collect();
+            if let Some(session) = self.play.as_mut() {
+                session.game.input.pointer = pointer;
+                session.game.input.clicks.extend(clicks);
+            }
             self.step_play(dt, host, &keyboard, false);
         }
         self.phys.clear();

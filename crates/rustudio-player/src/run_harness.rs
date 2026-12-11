@@ -612,6 +612,8 @@ pub enum HarnessAction {
     Click(f32, f32),
     /// A click at normalized coordinates inside the 3D game viewport.
     WorldClick(f32, f32),
+    /// A normalized viewport click with an explicit mouse button.
+    WorldButton(f32, f32, egui::PointerButton),
     Key(egui::Key, egui::Modifiers),
     /// A key held down (true) or let go (false): `--key [MOD+]NAME@S:HOLD`.
     KeyState(egui::Key, egui::Modifiers, bool),
@@ -934,6 +936,22 @@ impl HarnessInput {
                         }
                     }
                 }
+                HarnessAction::WorldButton(u, v, button) => {
+                    if let Some(target) = world_click_position(vp, u, v) {
+                        let p = if locked { held_at } else { target };
+                        if !locked {
+                            raw.events.push(egui::Event::PointerMoved(p));
+                        }
+                        for pressed in [true, false] {
+                            raw.events.push(egui::Event::PointerButton {
+                                pos: p,
+                                button,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                }
                 HarnessAction::Click(x, y) => {
                     let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
                     if !locked {
@@ -1154,8 +1172,8 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_show_core_gui, world_click_position};
-    use egui::{pos2, vec2, Rect};
+    use super::{resolve_show_core_gui, world_click_position, HarnessAction, HarnessInput};
+    use egui::{pos2, vec2, Event, PointerButton, RawInput, Rect};
 
     #[test]
     fn normalized_world_click_maps_inside_viewport_and_rejects_invalid_coordinates() {
@@ -1171,6 +1189,25 @@ mod tests {
             world_click_position(Rect::from_min_size(pos2(0.0, 0.0), vec2(0.5, 10.0)), 0.5, 0.5),
             None
         );
+    }
+
+    #[test]
+    fn normalized_world_button_emits_secondary_press_and_release() {
+        let viewport = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        let mut input = HarnessInput::default();
+        input.actions.push((
+            0.0,
+            HarnessAction::WorldButton(0.5, 0.5, PointerButton::Secondary),
+        ));
+        let mut raw = RawInput::default();
+        input.inject(viewport, 1.0, false, Some(0.0), &mut raw, |_, _| {});
+        let buttons: Vec<_> = raw.events.iter().filter_map(|event| match event {
+            Event::PointerButton { pos, button, pressed, .. } => Some((*pos, *button, *pressed)),
+            _ => None,
+        }).collect();
+        assert_eq!(buttons.len(), 2);
+        assert_eq!(buttons[0], (pos2(300.0, 150.0), PointerButton::Secondary, true));
+        assert_eq!(buttons[1], (pos2(300.0, 150.0), PointerButton::Secondary, false));
     }
 
     #[test]

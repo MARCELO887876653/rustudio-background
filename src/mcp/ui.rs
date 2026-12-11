@@ -918,7 +918,7 @@ impl Editor {
         #[cfg(target_os = "android")]
         {
             section_heading(ui, "Local Background Session");
-            ui.label("Approve in Edit for local reads and bounded edits, or during a running local Playtest for status and Output. Optional capabilities below are separate opt-ins. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            ui.label("Approve in Edit for local reads and bounded edits, or during a running local Playtest. Play input, GUI/chat interaction and client/server Luau are separate opt-ins. Luau runs with Command Bar privileges inside the local Play DataModel. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, service stop or revocation.");
             let mut permission_changed = false;
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_checkpoint,
@@ -939,6 +939,14 @@ impl Editor {
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_pointer_authorized,
                 "Local Playtest viewport pointer, wheel and normalized world clicks",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.local_play_gui_authorized,
+                "Local Playtest GUI, tool, hotbar and chat interaction (targeted clicks/text/chat)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.local_play_luau_authorized,
+                "Local Playtest client/server Luau execution (16 KiB per call; max 30 seconds)",
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_recovery_export,

@@ -33,6 +33,28 @@ fn is_background_movement_key(key: egui::Key) -> bool {
     )
 }
 
+#[cfg(target_os = "android")]
+fn is_background_interaction_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::B | egui::Key::C | egui::Key::E | egui::Key::F
+            | egui::Key::G | egui::Key::H | egui::Key::I | egui::Key::J
+            | egui::Key::K | egui::Key::L | egui::Key::M | egui::Key::N
+            | egui::Key::O | egui::Key::P | egui::Key::Q | egui::Key::R
+            | egui::Key::T | egui::Key::U | egui::Key::V | egui::Key::X
+            | egui::Key::Y | egui::Key::Z
+            | egui::Key::Num0 | egui::Key::Num1 | egui::Key::Num2
+            | egui::Key::Num3 | egui::Key::Num4 | egui::Key::Num5
+            | egui::Key::Num6 | egui::Key::Num7 | egui::Key::Num8
+            | egui::Key::Num9 | egui::Key::Enter | egui::Key::Tab
+            | egui::Key::Escape | egui::Key::Backspace | egui::Key::Delete
+            | egui::Key::Slash | egui::Key::Period | egui::Key::Comma
+            | egui::Key::Minus | egui::Key::Equals | egui::Key::Semicolon
+            | egui::Key::Quote | egui::Key::OpenBracket | egui::Key::CloseBracket
+            | egui::Key::Backslash | egui::Key::Backtick
+    )
+}
+
 /// Resolved property values, and a new Name when one was given.
 type Props = (Vec<(String, Variant)>, Option<String>);
 
@@ -207,6 +229,9 @@ impl Editor {
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
+            "play_gui_click" => self.mcp_play_gui_click(a).map(Into::into),
+            "play_gui_text" => self.mcp_play_gui_text(a).map(Into::into),
+            "play_chat" => self.mcp_play_chat(a).map(Into::into),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
@@ -691,7 +716,26 @@ impl Editor {
     fn mcp_run_luau(&mut self, a: &J) -> R<Step> {
         let code = req(a, "code")?.to_string();
         let target = s(a, "target").unwrap_or("edit");
-        let timeout = Duration::from_secs_f64(num(a, "timeout").unwrap_or(15.0).clamp(0.1, 600.0));
+        #[cfg(target_os = "android")]
+        if self.app_suspended {
+            if target == "edit" {
+                return Err("Background Playtest Luau is limited to the running client or server; edit-mode execution requires the foreground.".into());
+            }
+            if !matches!(target, "client" | "server") {
+                return Err("Background Playtest Luau target must be client or server.".into());
+            }
+            if code.len() > 16 * 1024 {
+                return Err("Background Playtest Luau is limited to 16 KiB per call.".into());
+            }
+            if !self.mcp.background_permissions.local_play_luau_authorized {
+                return Err("Play client/server Luau requires its separate Local Background Session opt-in.".into());
+            }
+        }
+        #[cfg(target_os = "android")]
+        let timeout_limit = if self.app_suspended { 30.0 } else { 600.0 };
+        #[cfg(not(target_os = "android"))]
+        let timeout_limit = 600.0;
+        let timeout = Duration::from_secs_f64(num(a, "timeout").unwrap_or(15.0).clamp(0.1, timeout_limit));
         let id = self.mcp.next_eval_id();
         let out_from = self.mcp.output.next;
         let side = match target {
@@ -1160,8 +1204,10 @@ impl Editor {
 
     #[cfg(target_os = "android")]
     pub(crate) fn mcp_background_play_input(&mut self) -> Option<Vec<egui::Event>> {
-        let key_allowed = self.mcp.background_permissions.local_play_input_authorized;
+        let movement_allowed = self.mcp.background_permissions.local_play_input_authorized;
+        let gui_allowed = self.mcp.background_permissions.local_play_gui_authorized;
         let pointer_allowed = self.mcp.background_permissions.local_play_pointer_authorized;
+        let key_allowed = movement_allowed || gui_allowed;
         if !self.app_suspended
             || self.game.play.is_none()
             || rustudio_core::platform::low_memory()
@@ -1200,7 +1246,9 @@ impl Editor {
             let (_, action) = self.harness.run.input.actions.remove(i);
             match action {
                 H::KeyState(key, mods, true)
-                    if key_allowed && mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                    if mods == egui::Modifiers::NONE
+                        && ((movement_allowed && is_background_movement_key(key))
+                            || (gui_allowed && is_background_interaction_key(key))) =>
                 {
                     if !self.mcp.background_play_keys.contains(&key) {
                         self.mcp.background_play_keys.push(key);
@@ -1210,9 +1258,14 @@ impl Editor {
                     self.mcp.background_play_keys.retain(|held| *held != key);
                 }
                 H::Key(key, mods)
-                    if key_allowed && mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                    if mods == egui::Modifiers::NONE
+                        && ((movement_allowed && is_background_movement_key(key))
+                            || (gui_allowed && is_background_interaction_key(key))) =>
                 {
                     taps.push(key);
+                }
+                H::Text(text) if gui_allowed => {
+                    events.push(egui::Event::Text(text));
                 }
                 H::WorldClick(u, v) if pointer_allowed => {
                     if let Some(target) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
@@ -1226,6 +1279,24 @@ impl Editor {
                             events.push(egui::Event::PointerButton {
                                 pos,
                                 button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                }
+                H::WorldButton(u, v, button) if pointer_allowed => {
+                    if let Some(target) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
+                        let pos = if self.game.lock_center_held() && viewport.is_positive() {
+                            viewport.center()
+                        } else {
+                            target
+                        };
+                        events.push(egui::Event::PointerMoved(pos));
+                        for pressed in [true, false] {
+                            events.push(egui::Event::PointerButton {
+                                pos,
+                                button,
                                 pressed,
                                 modifiers: egui::Modifiers::NONE,
                             });
@@ -1384,6 +1455,198 @@ impl Editor {
         })
     }
 
+    /// A targeted click on a GuiButton in the local Play client's PlayerGui.
+    /// The explicit background GUI permission is checked by the MCP gate.
+    fn mcp_play_gui_click(&mut self, a: &J) -> R<ToolResult> {
+        if !self.game.is_playing() || !self.game.play_sides().contains(&Side::Client) {
+            return Err("GUI clicks require a running Play session with a client; Run mode has no client GUI.".into());
+        }
+        let path = req(a, "path")?;
+        let input = s(a, "input").unwrap_or("mouse");
+        let (button, touch) = match input {
+            "mouse" => {
+                let button = match s(a, "button").unwrap_or("left") {
+                    "left" | "primary" => 1_u8,
+                    "right" | "secondary" => 2_u8,
+                    other => return Err(format!("button must be left or right (not {other:?})")),
+                };
+                (button, false)
+            }
+            "touch" => {
+                if matches!(s(a, "button"), Some("right" | "secondary")) {
+                    return Err("touch is a one-finger tap and has no right mouse button.".into());
+                }
+                (1, true)
+            }
+            other => return Err(format!("input must be mouse or touch (not {other:?})")),
+        };
+        let (r, gui_service, class, resolved_path) = self.game.with_play_side(Side::Client, |rt, _, _| -> R<_> {
+            let world = rt.world_mut().ok_or("The Play client world is unavailable")?;
+            let d = world.d();
+            let r = tree::resolve(d, path)?;
+            let class = d.class_of(r).map(|class| class.to_string()).ok_or("The target GUI instance no longer exists")?;
+            if !rustudio_core::doc::is_a(&class, "GuiButton") {
+                return Err(format!("{} is a {class}, not a GuiButton", tree::path(d, r)));
+            }
+            if matches!(d.prop(r, "Visible"), Some(Variant::Bool(false)))
+                || matches!(d.prop(r, "Active"), Some(Variant::Bool(false)))
+            {
+                return Err(format!("{} is hidden or inactive", tree::path(d, r)));
+            }
+            let mut parent = d.dom.get_by_ref(r).map(|i| i.parent());
+            let mut in_player_gui = false;
+            while let Some(p) = parent {
+                let Some(inst) = d.dom.get_by_ref(p) else { break };
+                if inst.name == "PlayerGui" {
+                    in_player_gui = true;
+                    break;
+                }
+                parent = Some(inst.parent());
+            }
+            if !in_player_gui {
+                return Err("Target must be inside the Play client's PlayerGui.".into());
+            }
+            let gui_service = d.find_child(d.dom.root_ref(), "GuiService");
+            Ok((r, gui_service, class, tree::path(d, r)))
+        }).ok_or("The Play client runtime is unavailable")??;
+
+        use rustudio_engine::gui::{GuiArg, GuiEvent};
+        let mut events = vec![GuiEvent::GuiStateChanged(r)];
+        if touch {
+            let touch_down = GuiArg::Touch { id: 1, state: 0, x: 0.0, y: 0.0 };
+            let touch_up = GuiArg::Touch { id: 1, state: 2, x: 0.0, y: 0.0 };
+            events.push(GuiEvent::Fire(r, "InputBegan", vec![touch_down]));
+            events.push(GuiEvent::Fire(r, "InputEnded", vec![touch_up.clone()]));
+            events.push(GuiEvent::Fire(
+                r,
+                "TouchTap",
+                vec![GuiArg::TouchPositions(vec![[0.0, 0.0]])],
+            ));
+            events.push(GuiEvent::Fire(r, "Activated", vec![touch_up, GuiArg::Num(1.0)]));
+        } else {
+            let input_down = GuiArg::Input { button, began: true, x: 0.0, y: 0.0 };
+            let input_up = GuiArg::Input { button, began: false, x: 0.0, y: 0.0 };
+            let (down_name, up_name, click_name) = if button == 1 {
+                ("MouseButton1Down", "MouseButton1Up", "MouseButton1Click")
+            } else {
+                ("MouseButton2Down", "MouseButton2Up", "MouseButton2Click")
+            };
+            events.extend([
+                GuiEvent::Fire(r, "InputBegan", vec![input_down]),
+                GuiEvent::Fire(r, down_name, vec![GuiArg::Num(0.0), GuiArg::Num(0.0)]),
+                GuiEvent::Fire(r, "InputEnded", vec![input_up.clone()]),
+                GuiEvent::Fire(r, up_name, vec![GuiArg::Num(0.0), GuiArg::Num(0.0)]),
+                GuiEvent::Fire(r, click_name, vec![]),
+            ]);
+            if button == 1 {
+                events.push(GuiEvent::Fire(r, "Activated", vec![input_up, GuiArg::Num(1.0)]));
+            }
+        }
+        events.push(GuiEvent::GuiStateChanged(r));
+        self.game.with_play_side(Side::Client, |rt, _, _| {
+            rustudio_player::play::game::fire_gui_events(rt, events, gui_service);
+        }).ok_or("The Play client runtime stopped before the GUI click was delivered")?;
+        Ok(ToolResult::json(&json!({
+            "clicked": resolved_path,
+            "class": class,
+            "input": input,
+            "button": if touch { "tap" } else if button == 1 { "left" } else { "right" },
+            "delivered": true
+        })))
+    }
+
+    /// Edits one TextBox in the local Play client's PlayerGui.
+    fn mcp_play_gui_text(&mut self, a: &J) -> R<ToolResult> {
+        if !self.game.is_playing() || !self.game.play_sides().contains(&Side::Client) {
+            return Err("TextBox input requires a running Play session with a client.".into());
+        }
+        let path = req(a, "path")?;
+        let text = req(a, "text")?;
+        if text.len() > 512 || text.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+            return Err("text is limited to 512 bytes of printable text (newline and tab are allowed).".into());
+        }
+        let (r, gui_service, class, resolved_path) = self.game.with_play_side(Side::Client, |rt, _, _| -> R<_> {
+            let world = rt.world_mut().ok_or("The Play client world is unavailable")?;
+            let d = world.d();
+            let r = tree::resolve(d, path)?;
+            let class = d.class_of(r).map(|class| class.to_string()).ok_or("The target GUI instance no longer exists")?;
+            if !rustudio_core::doc::is_a(&class, "TextBox") {
+                return Err(format!("{} is a {class}, not a TextBox", tree::path(d, r)));
+            }
+            if matches!(d.prop(r, "Visible"), Some(Variant::Bool(false)))
+                || matches!(d.prop(r, "TextEditable"), Some(Variant::Bool(false)))
+            {
+                return Err(format!("{} is hidden or not editable", tree::path(d, r)));
+            }
+            let mut parent = d.dom.get_by_ref(r).map(|i| i.parent());
+            let mut in_player_gui = false;
+            while let Some(p) = parent {
+                let Some(inst) = d.dom.get_by_ref(p) else { break };
+                if inst.name == "PlayerGui" {
+                    in_player_gui = true;
+                    break;
+                }
+                parent = Some(inst.parent());
+            }
+            if !in_player_gui {
+                return Err("Target must be inside the Play client's PlayerGui.".into());
+            }
+            let gui_service = d.find_child(d.dom.root_ref(), "GuiService");
+            Ok((r, gui_service, class, tree::path(d, r)))
+        }).ok_or("The Play client runtime is unavailable")??;
+
+        use rustudio_engine::gui::{GuiArg, GuiEvent};
+        let mut events = Vec::new();
+        if flag(a, "focus", true) {
+            events.push(GuiEvent::Fire(r, "Focused", vec![]));
+        }
+        events.push(GuiEvent::TextBoxUpdate {
+            r,
+            text: Some(text.to_string()),
+            cursor: Some(text.chars().count().saturating_add(1).min(i32::MAX as usize) as i32),
+            selection: Some(-1),
+        });
+        if flag(a, "submit", false) {
+            events.push(GuiEvent::Fire(r, "FocusLost", vec![GuiArg::Bool(true)]));
+        }
+        self.game.with_play_side(Side::Client, |rt, _, _| {
+            rustudio_player::play::game::fire_gui_events(rt, events, gui_service);
+        }).ok_or("The Play client runtime stopped before the TextBox update was delivered")?;
+        Ok(ToolResult::json(&json!({
+            "updated": resolved_path,
+            "class": class,
+            "bytes": text.len(),
+            "submitted": flag(a, "submit", false),
+            "delivered": true
+        })))
+    }
+
+    /// Queues chat for the next Play simulation tick, which runs the native
+    /// TextChatService/Player.Chatted pipeline and server command handlers.
+    fn mcp_play_chat(&mut self, a: &J) -> R<ToolResult> {
+        if !self.game.is_playing() || !self.game.play_sides().contains(&Side::Client) {
+            return Err("Chat requires a running Play session with a client.".into());
+        }
+        let message = req(a, "message")?;
+        if message.trim().is_empty()
+            || message.len() > 512
+            || message.chars().any(|c| c.is_control() && c != '\t')
+        {
+            return Err("message must contain 1 to 512 bytes of printable text.".into());
+        }
+        let session = self.game.play.as_mut().ok_or("Play stopped")?;
+        session.game.input.chat.push(message.to_string());
+        #[cfg(target_os = "android")]
+        if self.app_suspended {
+            self.mcp.background_play_active = true;
+        }
+        Ok(ToolResult::json(&json!({
+            "queued": true,
+            "bytes": message.len(),
+            "pipeline": "Play client TextChatService / Player.Chatted"
+        })))
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
         use crate::app::HarnessAction as H;
@@ -1421,10 +1684,14 @@ impl Editor {
                 let (key, mods) = rustudio_player::run_harness::parse_harness_key(k)
                     .ok_or_else(|| bad(&format!("{k:?} isn't a supported key name")))?;
                 #[cfg(target_os = "android")]
-                if background && (!self.mcp.background_permissions.local_play_input_authorized
-                    || mods != egui::Modifiers::NONE || !is_background_movement_key(key))
-                {
-                    return Err(bad("movement keys require their separate opt-in and must be W/A/S/D, arrows or Space without modifiers"));
+                if background {
+                    let movement = self.mcp.background_permissions.local_play_input_authorized
+                        && is_background_movement_key(key);
+                    let interaction = self.mcp.background_permissions.local_play_gui_authorized
+                        && is_background_interaction_key(key);
+                    if mods != egui::Modifiers::NONE || (!movement && !interaction) {
+                        return Err(bad("W/A/S/D, arrows and Space require the movement opt-in; hotbar, interaction and chat keys require the separate GUI/tool/chat opt-in; modifiers are not accepted in background"));
+                    }
                 }
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
@@ -1466,11 +1733,20 @@ impl Editor {
                 if rustudio_player::run_harness::world_click_position(self.game.viewport_rect, u, v).is_none() {
                     return Err(bad("world_click requires a visible game viewport and normalized coordinates from 0 to 1"));
                 }
-                out.push((at, H::WorldClick(u, v)));
+                let button = match s(st, "button").unwrap_or("left") {
+                    "left" | "primary" => egui::PointerButton::Primary,
+                    "right" | "secondary" => egui::PointerButton::Secondary,
+                    other => return Err(bad(&format!("button must be left or right (not {other:?})"))),
+                };
+                if button == egui::PointerButton::Primary {
+                    out.push((at, H::WorldClick(u, v)));
+                } else {
+                    out.push((at, H::WorldButton(u, v, button)));
+                }
             } else if let Some(t) = s(st, "type") {
                 #[cfg(target_os = "android")]
-                if background {
-                    return Err(bad("background Playtest does not support text input"));
+                if background && !self.mcp.background_permissions.local_play_gui_authorized {
+                    return Err(bad("typing into a focused Play GUI requires the separate GUI/tool/chat opt-in"));
                 }
                 if t.len() > 512 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                     return Err(bad("type is limited to 512 bytes and printable text"));
