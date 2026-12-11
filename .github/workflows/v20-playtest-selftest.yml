@@ -35,6 +35,41 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ inputs.target_ref }}
+      - name: Add QA-only right-click assertion to the Play harness
+        run: |
+          python3 - <<'PY'
+          p = "src/selftest.rs"
+          with open(p, encoding="utf-8") as f:
+              s = f.read()
+          replacements = [
+              (
+                  'button.ClickDetector.MouseHoverEnter:Connect(function(player) print("hover " .. player.Name) end)\n',
+                  'button.ClickDetector.MouseHoverEnter:Connect(function(player) print("hover " .. player.Name) end)\nbutton.ClickDetector.RightMouseClick:Connect(function(player) print("right clicked by " .. player.Name) end)\n',
+              ),
+              (
+                  '                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));\n',
+                  '                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));\n                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 2));\n',
+              ),
+              (
+                  '                    "clicked by Player",\n                    "hover Player",\n',
+                  '                    "clicked by Player",\n                    "right clicked by Player",\n                    "hover Player",\n',
+              ),
+              (
+                  'in Play: ClickDetector MouseClick + MouseHoverEnter with the player,',
+                  'in Play: ClickDetector MouseClick + RightMouseClick + MouseHoverEnter with the player,',
+              ),
+          ]
+          for old, new in replacements:
+              if s.count(old) != 1:
+                  raise SystemExit(f"Expected exactly one occurrence, got {s.count(old)}: {old[:90]!r}")
+              s = s.replace(old, new, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Applied 4 QA-only right-click assertions to src/selftest.rs")
+          PY
+          git diff --check
+          git diff -- src/selftest.rs > artifacts/qa-selftest.patch
+          grep -q 'RightMouseClick' artifacts/qa-selftest.patch
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
