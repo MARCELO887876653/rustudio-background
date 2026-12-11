@@ -69,7 +69,6 @@ pub fn allows_tool(name: &str, playing: bool) -> bool {
             "session_info"
                 | "play_status"
                 | "read_output"
-                | "send_input"
                 | "stop"
                 | "screenshot"
                 | "viewport_preview"
@@ -88,8 +87,6 @@ pub fn allows_tool(name: &str, playing: bool) -> bool {
             | "read_output"
             | "checkpoint_list"
             | "checkpoint_create"
-            | "checkpoint_restore"
-            | "insert_model"
             | "create_instance"
             | "clone_instance"
             | "move_instance"
@@ -131,8 +128,6 @@ mod tests {
         for name in [
             "checkpoint_list",
             "checkpoint_create",
-            "checkpoint_restore",
-            "insert_model",
             "create_instance",
             "clone_instance",
             "move_instance",
@@ -152,6 +147,8 @@ mod tests {
             "play",
             "open_place",
             "send_input",
+            "checkpoint_restore",
+            "insert_model",
             "ui_action",
             "upload_asset",
             "unknown",
@@ -168,7 +165,7 @@ mod tests {
         assert!(grant.validate(&ctx));
         assert!(allows_tool("read_output", true));
         assert!(allows_tool("play_status", true));
-        assert!(allows_tool("send_input", true));
+        assert!(!allows_tool("send_input", true));
         assert!(allows_tool("stop", true));
         assert!(allows_tool("screenshot", true));
         assert!(allows_tool("viewport_preview", true));
