@@ -45,7 +45,7 @@ Still missing or not proven:
 - Background Playtest movement keys, relative mouse motion, wheel and normalized
   world_click are reconstructed behind separate in-memory opt-ins. Arbitrary
   pixel clicks and text remain disabled; physical Samsung testing is pending.
-- Full Cargo/ARM64 build and Android runtime tests for the latest source.
+- Targeted Cargo regression suite (31 tests) and isolated Android ARM64 diagnostic build passed on commit f9546ca; physical Android runtime tests remain pending.
 - A production APK signed by the exact V18 private key and a real in-place
   upgrade/data-retention test.
 
@@ -181,3 +181,26 @@ Preserve upstream license and attribution. Keep the repository private.
 - Reconstructed bounded relative mouse motion, wheel and normalized world_click coordinates mapped to the last known game viewport. Background arbitrary pixel clicks and text remain rejected.
 - Hidden Play now consumes only the approved key/pointer/wheel events; stale pointer, GUI, touch and text state is cleared before each hidden step.
 - CI adds viewport-coordinate boundary tests. Physical Samsung runtime testing remains pending.
+
+
+## Latest V19 validation — f9546ca (Samsung/Termux + GitHub Actions)
+- Policy workflow 48827924233: 13/13 tests passed.
+- Recovery workflow 48827930592: all 10 targeted test steps passed (31 tests,
+  zero failures), including normalized Play viewport clicks, bulk property
+  planning/Undo, MCP schema consistency and bounded native preview.
+- Diagnostic ARM64 APK workflow 48827937862: build and package checks passed,
+  V3 signature verification passed, 16 KiB ZIP alignment passed, artifact
+  16545348504 uploaded.
+- QA APK copied to Download/RuStudio-V19-QA-f9546ca.apk; SHA-256
+  14e3431619178949df94981aa82d70307f5e37f05c8cac74710dc94bc8b7074d.
+  Separate package io.github.rippelz.rustudio.v19qa, versionCode 1004016.
+  Not installed; original V18 package remains present.
+- No desktop/PC used.
+
+Release status remains blocked by both the missing original 25-change V18
+source patch and the unavailable V18 private signing key. GitHub repository
+Secrets and variables are empty. The public V18 certificate is not a private
+key. Physical Samsung runtime/upgrade/data-retention validation remains
+pending. Live GPU/world capture while suspended is not implemented; background
+preview remains cached. The QA APK is not a V18 update and must not be installed
+over V18.

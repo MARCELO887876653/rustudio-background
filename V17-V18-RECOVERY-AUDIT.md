@@ -125,3 +125,61 @@ Do not uninstall V18, clear its app data, or install the isolated QA APK over
 it. A production update still needs a verified V18 private keystore and a
 recovered/reconciled V17/V18 source patch, followed by signature/package/version
 checks and a real in-place upgrade test.
+
+
+## Latest V19 validation — commit f9546cab011f15eb5dbb872bdff18bf164aacb3b
+
+All work in this round was performed from the authorized Samsung SM-A155M
+through Termux and GitHub Actions. No computer was used.
+
+GitHub Actions, all completed successfully on the exact commit:
+- Policy smoke tests, run 48827924233: 11 session-policy tests and 2
+  synthetic vault-persistence tests passed (13/13).
+- Recovery regressions, run 48827930592: 10 targeted test steps passed,
+  covering 31 tests total: autosave generation (8), recovery integration (6),
+  private checkpoint integrity (4), recovered export/legacy recovery (3),
+  staged visual import guards (4), remote Explorer expiry/revision binding (2),
+  normalized Play viewport click mapping (1), bulk property planning/Undo (1),
+  MCP schema consistency (1), and native preview bounds (1). Zero failures.
+- ARM64 diagnostic APK, run 48827937862: build, package checks, V3 signature
+  verification, 16 KiB ZIP alignment and artifact upload passed.
+
+Verified diagnostic artifact:
+- Artifact: isolated-v19-qa-arm64 (ID 16545348504).
+- Package: io.github.rippelz.rustudio.v19qa, label RuStudio V19 QA.
+- Version: 0.10.4 / versionCode 1004016.
+- APK size: 34,856,063 bytes.
+- APK SHA-256:
+  14e3431619178949df94981aa82d70307f5e37f05c8cac74710dc94bc8b7074d.
+- V3 signature verified; V1/V2 are not present in this isolated debug package.
+- zipalign -c -P 16 4 passed; local ZIP integrity check passed.
+- Downloaded on the Samsung to
+  Download/RuStudio-V19-QA-f9546ca.apk.
+- The isolated QA package was not installed. The original
+  io.github.rippelz.rustudio package remains present; V18 data was not
+  uninstalled, cleared or overwritten.
+
+Additional source-recovery check:
+- Both remote heads (background and v19-manual-migration) were searched;
+  neither contains v18-integrated.patch or another integrated V18 patch.
+- No new V18 source patch or private signing key was recovered.
+
+## Definitive V18 release blockers
+
+There are two independent source/release blockers, not just the keystore:
+1. The original 25-change v18-integrated.patch is unavailable in the phone
+   storage and the inspected GitHub branches. Reconstructed code is not proof
+   of exact V18 parity.
+2. The original V18 private signing key is not available or verified.
+   Repository Secrets and variables are empty. The V18 APK's public
+   certificate fingerprint cannot recreate its private key.
+
+Physical Samsung runtime validation is also still outstanding for background
+Play input, staged visual import, remote Explorer selection, checkpoint
+tamper rejection, Android Keystore crypto and data retention. Experimental
+live world capture/live GPU preview while suspended remains unimplemented;
+the current background preview is deliberately cached, not live.
+
+The downloaded V19 QA APK is diagnostic-only and cannot update V18. Do not
+install it over V18, uninstall V18, or clear V18 data. No keystore password
+was requested or placed in chat or repository files.
