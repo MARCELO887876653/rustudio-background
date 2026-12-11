@@ -34,7 +34,7 @@ Reconstructed in this branch (not proof of parity with the missing 25-change pat
 
 Still missing or not proven:
 - Reconciliation against the original 25-change V18 source patch.
-- Any V18-specific background input/Playtest behavior not present in upstream.
+- V18-specific Playtest behavior beyond the bounded background input path, including its original lifecycle and runtime semantics.
 - Live GPU rendering or live screenshot capture while Android is suspended.
 - Full Cargo/ARM64 build and Android runtime tests for the latest source.
 - A production APK signed by the exact V18 private key and a real in-place
@@ -127,7 +127,7 @@ Preserve upstream license and attribution. Keep the repository private.
 - Rust parsing and 53 unique tool definitions verified. Preview regression test added to manual workspace CI; not yet executed locally. Full runtime and release signing remain blocked.
 
 ## Manual reconstruction round 4 — scoped Android background session and import review
-- Wired in-memory, no fixed duration background authorization to Android permissions UI and MCP dispatch. Explicit local approval, authenticated transport, local edit document, visible service and unlocked interactive device required; invalid context revokes approval. Suspended edit mode now permits a strict allowlist of local reads, checkpoint operations, script-free model import, bounded edits and Undo/Redo. Play mode remains separately bound to its DataModel and permits status/Output reads, stop and revision-bound cached previews only. Existing tool-group checks remain; approved local grant is the explicit background consent. No arbitrary Luau, input, cloud writes or live GPU readbacks.
+- Wired in-memory, no fixed duration background authorization to Android permissions UI and MCP dispatch. Explicit local approval, authenticated transport, local edit document, visible service and unlocked interactive device required; invalid context revokes approval. Suspended edit mode now permits a strict allowlist of local reads, checkpoint operations, script-free model import, bounded edits and Undo/Redo. Play mode remains separately bound to its DataModel and permits status/Output reads, bounded send_input, stop and revision-bound cached previews only. Input is capped at 128 steps, a 30-second action window, 10-second key holds, 512-byte text and 512 queued actions. Existing tool-group checks remain; approved local grant is the explicit background consent. No arbitrary Luau, cloud writes or live GPU readbacks.
 - Added model import preview, script count and explicit script opt-in parameter, 64 MiB file cap, regular file and extension validation, mobile RAM check. Background import is limited to script-free models; script-bearing models still require foreground review. These are design decisions, not measured mobile performance improvements.
 - Seven standalone scope tests and three checkpoint storage tests passed on Termux; Rust parsing and diff checks passed. Full Android JNI/build/runtime verification, background screenshot/Playtest, encrypted credential migration, original feature parity and release signature still pending.
 
@@ -137,7 +137,7 @@ Preserve upstream license and attribution. Keep the repository private.
 - Rust syntax and isolated scope tests pass. Full ARM64 build requested as a diagnostic only, not an installable V18 upgrade.
 
 ## Manual reconstruction round 6 — separate local Playtest observation
-- Background approval now binds to both the saved edit document and current Play DataModel; start/stop or replacement revokes approval. Explicit local approval while playing permits status and Output reads only. No remote input or arbitrary script evaluation was enabled while suspended. Upstream already implements a CPU-only hidden simulation tick; added a memory-pressure delay on Android. Eight isolated session tests passed; Android runtime and live background GPU rendering remain unverified.
+- Background approval now binds to both the saved edit document and current Play DataModel; start/stop or replacement revokes approval. Explicit local approval while playing permits status/Output reads, bounded input, stop and revision-bound cached preview only. Arbitrary script evaluation remains disabled while suspended. Upstream already implements a CPU-only hidden simulation tick; added a memory-pressure delay on Android. Eight isolated session tests passed; Android runtime and live background GPU rendering remain unverified.
 - Original V18 source/patch and private signing material remain unavailable on the phone. The V18 APK and its public certificate fingerprint are verified, but the private key is not recoverable from an APK. This branch cannot be declared V18-equivalent.
 
 ## Manual reconstruction round 7 — Android private credential vault

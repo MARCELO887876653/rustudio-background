@@ -1176,39 +1176,75 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_send_input(&mut self, a: &J) -> R<Step> {
         use crate::app::HarnessAction as H;
+        const MAX_STEPS: usize = 128;
+        const MAX_QUEUED_ACTIONS: usize = 512;
+        const MAX_AT_SECONDS: f64 = 20.0;
+        const MAX_HOLD_SECONDS: f64 = 10.0;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
+        if steps.is_empty() || steps.len() > MAX_STEPS {
+            return Err(format!("steps must contain 1 to {MAX_STEPS} actions"));
+        }
         let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
+        if !now.is_finite() {
+            return Err("The Play input clock is invalid.".into());
+        }
         let mut out = Vec::new();
         let mut until = now;
         for (i, st) in steps.iter().enumerate() {
-            let at = now + num(st, "at").unwrap_or(0.0).max(0.0) as f32;
             let bad = |what: &str| format!("Nothing was sent. step {}: {what}", i + 1);
+            let delay = num(st, "at").unwrap_or(0.0);
+            if !delay.is_finite() || !(0.0..=MAX_AT_SECONDS).contains(&delay) {
+                return Err(bad("at must be between 0 and 20 seconds"));
+            }
+            let at = now + delay as f32;
             if let Some(k) = s(st, "key") {
-                let (key, mods) = rustudio_player::run_harness::parse_harness_key(k).ok_or_else(|| bad(&format!("{k:?} isn't a key name (egui names: A, Space, Enter, ArrowUp, F1, ctrl+a…)")))?;
+                let (key, mods) = rustudio_player::run_harness::parse_harness_key(k)
+                    .ok_or_else(|| bad(&format!("{k:?} isn't a supported key name")))?;
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
+                        if !h.is_finite() || h > MAX_HOLD_SECONDS || delay + h > MAX_AT_SECONDS + MAX_HOLD_SECONDS {
+                            return Err(bad("hold must be at most 10 seconds and the complete action window at most 30 seconds"));
+                        }
                         out.push((at, H::KeyState(key, mods, true)));
                         out.push((at + h as f32, H::KeyState(key, mods, false)));
                         until = until.max(at + h as f32);
                     }
+                    Some(h) if !h.is_finite() || h < 0.0 => {
+                        return Err(bad("hold cannot be negative or non-finite"));
+                    }
                     _ => out.push((at, H::Key(key, mods))),
                 }
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
-                let v: Vec<f32> = xy.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-                let [x, y] = v[..] else { return Err(bad("click: [x, y]")) };
-                out.push((at, H::Click(x, y)));
+                let v: Vec<f64> = xy.iter().filter_map(|x| x.as_f64()).collect();
+                let [x, y] = v[..] else { return Err(bad("click must be [x, y]")) };
+                if !x.is_finite() || !y.is_finite() || x.abs() > 8192.0 || y.abs() > 8192.0 {
+                    return Err(bad("click coordinates must be finite and within +/-8192 pixels"));
+                }
+                out.push((at, H::Click(x as f32, y as f32)));
             } else if let Some(t) = s(st, "type") {
+                if t.len() > 512 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                    return Err(bad("type is limited to 512 bytes and printable text"));
+                }
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {
+                if !n.is_finite() || n.abs() > 20.0 {
+                    return Err(bad("wheel must be within +/-20 notches"));
+                }
                 out.push((at, H::Wheel(n as f32, None)));
             } else if let Some(m) = st.get("move").and_then(|c| c.as_array()) {
-                let v: Vec<f32> = m.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-                let [dx, dy] = v[..] else { return Err(bad("move: [dx, dy]")) };
-                out.push((at, H::MouseMotion(dx, dy)));
+                let v: Vec<f64> = m.iter().filter_map(|x| x.as_f64()).collect();
+                let [dx, dy] = v[..] else { return Err(bad("move must be [dx, dy]")) };
+                if !dx.is_finite() || !dy.is_finite() || dx.abs() > 2048.0 || dy.abs() > 2048.0 {
+                    return Err(bad("move deltas must be finite and within +/-2048 pixels"));
+                }
+                out.push((at, H::MouseMotion(dx as f32, dy as f32)));
             } else {
                 return Err(bad("each step needs key, click, type, wheel or move"));
             }
             until = until.max(at);
+        }
+        if self.harness.run.input.actions.len().saturating_add(out.len()) > MAX_QUEUED_ACTIONS {
+            return Err("The Play input queue is full; let the current actions finish first.".into());
         }
         self.harness.run.input.actions.extend(out);
         Ok(Step::Wait(Op::Input { until: until + 0.1 }, Duration::from_secs_f32(until - now + 30.0)))

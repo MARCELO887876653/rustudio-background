@@ -59,9 +59,9 @@ impl SessionGrant {
     }
 }
 
-// Keep background scope explicit: no arbitrary scripts, input, cloud writes
-// or live rendering. Script-free model import and revision-bound cached previews
-// are allowed only inside an explicitly approved local edit session.
+// Keep background scope explicit: no arbitrary scripts, edit-mode input,
+// cloud writes or live rendering. Bounded input is allowed only in the separately
+// approved Play DataModel; cached previews remain revision-bound.
 pub fn allows_tool(name: &str, playing: bool) -> bool {
     if playing {
         return matches!(
@@ -69,6 +69,7 @@ pub fn allows_tool(name: &str, playing: bool) -> bool {
             "session_info"
                 | "play_status"
                 | "read_output"
+                | "send_input"
                 | "stop"
                 | "screenshot"
                 | "viewport_preview"
@@ -167,13 +168,13 @@ mod tests {
         assert!(grant.validate(&ctx));
         assert!(allows_tool("read_output", true));
         assert!(allows_tool("play_status", true));
+        assert!(allows_tool("send_input", true));
         assert!(allows_tool("stop", true));
         assert!(allows_tool("screenshot", true));
         assert!(allows_tool("viewport_preview", true));
         assert!(allows_tool("cached_viewport_preview", true));
         assert!(!allows_tool("bulk_set_properties", true));
         assert!(!allows_tool("run_luau", true));
-        assert!(!allows_tool("send_input", true));
         assert!(!allows_tool("play", true));
         assert!(!allows_tool("undo", true));
         for name in [

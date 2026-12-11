@@ -180,7 +180,7 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: {\"key\": \"W\", \"hold\": 0.5} (egui key names: A-Z, Num0-9, Space, Enter, Escape, Tab, ArrowUp…, F1…), {\"click\": [x, y]} (3D view pixels), {\"type\": \"text\"}, {\"wheel\": notches}, {\"move\": [dx, dy]} (raw mouse motion), with optional \"at\" seconds from now. Waits until the last step has happened.",
+        "Sends keyboard and mouse input to the window as a person would (in Play the game gets it). Each step: key/hold, click [x,y], type, wheel or move, with optional at seconds from now. Bounded to 128 steps, a 30-second action window, 10-second key holds, 512-byte text, and a 512-action pending queue. In approved Android background Play sessions, send_input is allowed only for the bound Play DataModel.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
     tool!("set_camera", Play, true, false,
         "Moves the editor camera (edit mode or the server view): position [x, y, z], yaw and pitch in degrees, optional vertical fov.",
