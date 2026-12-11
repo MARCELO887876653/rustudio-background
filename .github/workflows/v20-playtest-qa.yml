@@ -1,0 +1,49 @@
+name: RuStudio V20 Playtest full QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Git ref to test
+        required: true
+        default: v19-manual-migration
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-v20-playtest-full-qa
+  cancel-in-progress: false
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  windows-full-suite:
+    name: Full workspace tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run complete workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
+
+  macos-full-suite:
+    name: Full workspace tests (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run complete workspace test suite
+        run: cargo test --workspace --locked --no-fail-fast
