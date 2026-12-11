@@ -56,3 +56,15 @@ Preserve upstream license and attribution. Keep the repository private.
 - Manual and path-filtered lightweight policy CI; no automatic APK builds.
 - Reconcile overlapping files with the original V18 patch before release.
   Full compilation, relay integration tests and physical recovery tests pending.
+
+## Recovery integrity round
+- Each autosave uses a fresh data/metadata generation. Only a successfully
+  committed replacement retires the previous generation. A failed worker or
+  failed metadata write cleans up the new pair, not the old committed pair.
+- Mobile suspend processes the completed worker result before deciding
+  whether the latest revision still requires a synchronous snapshot.
+- Added an actual filesystem-failure regression test for a blocked metadata
+  destination and a successful retry. It requires the full workspace build.
+- Added manual targeted recovery CI; smoke-test run 48771269263 passed the
+  separate session-policy and shell-syntax checks. No physical Android
+  validation or full V18 migration yet.

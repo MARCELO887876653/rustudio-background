@@ -357,6 +357,18 @@ impl AutoSaveState {
         }
     }
 
+    /// Only retire the previous generation after its replacement is committed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn replace_committed_entry(&mut self, meta: RecoveryMeta) {
+        if let Some(previous) = self.active_entry.replace(meta) {
+            if self.active_entry.as_ref().is_some_and(|current|
+                current.id != previous.id && current.file_name != previous.file_name)
+            {
+                remove_entry_files(&self.root, &previous);
+            }
+        }
+    }
+
     fn clear_active_files(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -459,7 +471,16 @@ impl Editor {
                 }
             }
             if disconnected {
-                self.autosave.in_flight = None;
+                if let Some(mut job) = self.autosave.in_flight.take() {
+                    if let Some(handle) = job.handle.take() {
+                        let _ = handle.join();
+                    }
+                    self.autosave.cancelled_entries.remove(&job.entry_id);
+                    // Only this incomplete generation is discarded.
+                    let _ = std::fs::remove_file(&job.data_path);
+                    let _ = std::fs::remove_file(&job.meta_path);
+                }
+                self.autosave.last_error = Some("Auto-Recovery worker disconnected".into());
                 self.autosave.dirty_since = Some(Instant::now());
             }
             if let Some(outcome) = finished {
@@ -468,49 +489,7 @@ impl Editor {
                         let _ = handle.join();
                     }
                 }
-                let cancelled = self.autosave.cancelled_entries.remove(&outcome.meta.id);
-                let still_relevant = !cancelled
-                    && !self.start.visible
-                    && outcome.doc_id == edit_doc_id
-                    && edit_doc_dirty;
-                match outcome.result {
-                    Ok(()) if still_relevant => {
-                        self.autosave.tracked_doc_id = Some(outcome.doc_id);
-                        self.autosave.last_autosaved_rev = Some(outcome.revision);
-                        self.autosave.last_autosave_at = Some(Instant::now());
-                        self.autosave.last_autosave_unix = Some(outcome.meta.saved_at_unix);
-                        self.autosave.last_error = None;
-                        self.autosave.dirty_since = None;
-                        self.autosave.active_entry = Some(outcome.meta.clone());
-                        log::info!(
-                            target: "rustudio::autosave",
-                            "Auto-saved '{}' ({} bytes, {} instances) to {}",
-                            outcome.meta.title,
-                            outcome.meta.byte_size,
-                            outcome.meta.instance_count,
-                            outcome.data_path.display()
-                        );
-                        if self.autosave.browser_open {
-                            self.autosave.refresh_browser();
-                        }
-                    }
-                    Ok(()) => {
-                        // Document was saved, closed, or switched while the worker
-                        // was serializing: immediately remove the stale output.
-                        let _ = std::fs::remove_file(&outcome.data_path);
-                        let _ = std::fs::remove_file(&outcome.meta_path);
-                    }
-                    Err(err) => {
-                        let _ = std::fs::remove_file(&outcome.data_path);
-                        let _ = std::fs::remove_file(&outcome.meta_path);
-                        if still_relevant {
-                            log::warn!(target: "rustudio::autosave", "Auto-save failed: {err}");
-                            self.warn(format!("Auto-Recovery save failed: {err}"));
-                            self.autosave.last_error = Some(err);
-                            self.autosave.dirty_since = Some(Instant::now());
-                        }
-                    }
-                }
+                self.apply_autosave_outcome(outcome, edit_doc_id, edit_doc_dirty);
             }
 
             if !self.autosave.enabled {
@@ -590,6 +569,53 @@ impl Editor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn apply_autosave_outcome(&mut self, outcome: JobOutcome, edit_doc_id: u64, edit_doc_dirty: bool) {
+        let cancelled = self.autosave.cancelled_entries.remove(&outcome.meta.id);
+        let still_relevant = !cancelled
+            && !self.start.visible
+            && outcome.doc_id == edit_doc_id
+            && edit_doc_dirty;
+        match outcome.result {
+            Ok(()) if still_relevant => {
+                self.autosave.tracked_doc_id = Some(outcome.doc_id);
+                self.autosave.last_autosaved_rev = Some(outcome.revision);
+                self.autosave.last_autosave_at = Some(Instant::now());
+                self.autosave.last_autosave_unix = Some(outcome.meta.saved_at_unix);
+                self.autosave.last_error = None;
+                self.autosave.dirty_since = None;
+                self.autosave.replace_committed_entry(outcome.meta.clone());
+                log::info!(
+                    target: "rustudio::autosave",
+                    "Auto-saved '{}' ({} bytes, {} instances) to {}",
+                    outcome.meta.title,
+                    outcome.meta.byte_size,
+                    outcome.meta.instance_count,
+                    outcome.data_path.display()
+                );
+                if self.autosave.browser_open {
+                    self.autosave.refresh_browser();
+                }
+            }
+            Ok(()) => {
+                // Document was saved, closed, or switched while the worker
+                // was serializing: immediately remove the stale output.
+                let _ = std::fs::remove_file(&outcome.data_path);
+                let _ = std::fs::remove_file(&outcome.meta_path);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&outcome.data_path);
+                let _ = std::fs::remove_file(&outcome.meta_path);
+                if still_relevant {
+                    log::warn!(target: "rustudio::autosave", "Auto-save failed: {err}");
+                    self.warn(format!("Auto-Recovery save failed: {err}"));
+                    self.autosave.last_error = Some(err);
+                    self.autosave.dirty_since = Some(Instant::now());
+                }
+            }
+        }
+    }
+
     /// Triggers an immediate background Auto-Recovery snapshot of the open
     /// document (used both by the periodic timer and the "Auto-Save Now" button).
     pub fn trigger_autosave_now(&mut self) {
@@ -623,27 +649,41 @@ impl Editor {
         }
         let doc_id = self.game.doc.id;
         let doc_rev = self.game.doc.revision;
+        if let Some(mut job) = self.autosave.in_flight.take() {
+            if let Some(handle) = job.handle.take() {
+                let _ = handle.join();
+            }
+            match job.rx.try_recv() {
+                Ok(outcome) => self.apply_autosave_outcome(outcome, doc_id, true),
+                Err(_) => {
+                    self.autosave.cancelled_entries.remove(&job.entry_id);
+                    let _ = std::fs::remove_file(&job.data_path);
+                    let _ = std::fs::remove_file(&job.meta_path);
+                }
+            }
+        }
         if self.autosave.tracked_doc_id == Some(doc_id)
             && self.autosave.last_autosaved_rev == Some(doc_rev)
         {
             return;
         }
-        if let Some(mut job) = self.autosave.in_flight.take() {
-            if let Some(handle) = job.handle.take() {
-                let _ = handle.join();
-            }
-        }
         let Some((dom, roots, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
             return;
         };
-        if let Ok(updated_meta) = write_autosave_snapshot(&dom, &roots, meta, &data_path, &m_path) {
-            self.autosave.tracked_doc_id = Some(doc_id);
-            self.autosave.last_autosaved_rev = Some(doc_rev);
-            self.autosave.last_autosave_at = Some(Instant::now());
-            self.autosave.last_autosave_unix = Some(updated_meta.saved_at_unix);
-            self.autosave.dirty_since = None;
-            self.autosave.active_entry = Some(updated_meta);
-        }
+        let (meta, result) = match write_autosave_snapshot(
+            &dom, &roots, meta.clone(), &data_path, &m_path,
+        ) {
+            Ok(updated) => (updated, Ok(())),
+            Err(err) => (meta, Err(err)),
+        };
+        self.apply_autosave_outcome(JobOutcome {
+            doc_id,
+            revision: doc_rev,
+            meta,
+            data_path,
+            meta_path: m_path,
+            result,
+        }, doc_id, true);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -660,24 +700,13 @@ impl Editor {
             DocKind::Model => "rbxm",
         };
 
-        // Reuse the active recovery file for this editing session when possible
-        // so disk usage stays bounded to one file per active session.
-        let (id, file_name) = match &self.autosave.active_entry {
-            Some(prev)
-                if self.autosave.tracked_doc_id == Some(doc.id)
-                    && prev.kind == kind_str(doc.kind)
-                    && is_safe_file_name(&prev.file_name) =>
-            {
-                (prev.id.clone(), prev.file_name.clone())
-            }
-            _ => {
-                let id = format!("p{pid}-d{}-t{now_unix}", doc.id);
-                let stem = sanitize_title_stem(&doc.title);
-                let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-                let file_name = format!("{stem}_AutoRecovery_{stamp}_d{}.{ext}", doc.id);
-                (id, file_name)
-            }
-        };
+        // Every write owns a fresh data/metadata pair. Failed writes cannot
+        // delete or overwrite the last valid generation.
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("p{pid}-d{}-t{now_unix}-s{seq}", doc.id);
+        let stem = sanitize_title_stem(&doc.title);
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let file_name = format!("{stem}_AutoRecovery_{stamp}_p{pid}_d{}_s{seq}.{ext}", doc.id);
 
         let instance_count = dom.descendants().count();
         let meta = RecoveryMeta {
@@ -1718,8 +1747,8 @@ pub fn write_autosave_snapshot(
     meta.byte_size = bytes.len() as u64;
     meta.saved_at_unix = now_unix_secs();
 
-    // Commit the data file FIRST, then the metadata sidecar, so a power failure
-    // never leaves metadata referencing a missing/unwritten recovery file.
+    // Runtime callers use a fresh generation. Commit data first, then metadata.
+    // The previous committed pair stays intact until both writes succeed.
     atomic_write_file(data_path, &bytes)?;
     let meta_bytes = serde_json::to_vec_pretty(&meta)
         .map_err(|e| format!("serialize metadata: {e}"))?;
@@ -2133,6 +2162,68 @@ mod tests {
         let ws = recovered.workspace().expect("workspace");
         assert!(recovered.find_named(ws, "AutosavedTower").is_some());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_new_generation_preserves_last_committed_recovery() {
+        let dir = temp_dir("generation_failure");
+        let doc = sample_doc_with_part("PreviousPart");
+        let (dom, roots) = doc.save_snapshot();
+        let first = RecoveryMeta {
+            version: META_VERSION,
+            id: "generation-one".into(),
+            pid: std::process::id(),
+            file_name: "generation-one.rbxl".into(),
+            title: doc.title.clone(),
+            kind: "place".into(),
+            original_path: doc.path.clone(),
+            cloud: None,
+            project_file: None,
+            saved_at_unix: now_unix_secs(),
+            revision: doc.revision,
+            instance_count: dom.descendants().count(),
+            byte_size: 0,
+            dismissed: false,
+        };
+        let first_data = dir.join(&first.file_name);
+        let first_meta = meta_path(&dir, &first.id);
+        let first = write_autosave_snapshot(&dom, &roots, first, &first_data, &first_meta).unwrap();
+        let original_data = std::fs::read(&first_data).unwrap();
+        let original_meta = std::fs::read(&first_meta).unwrap();
+        let mut state = AutoSaveState::with_dir(dir.clone(), true);
+        state.replace_committed_entry(first.clone());
+
+        let mut second = first.clone();
+        second.id = "generation-two".into();
+        second.file_name = "generation-two.rbxl".into();
+        let second_data = dir.join(&second.file_name);
+        let second_meta = meta_path(&dir, &second.id);
+        // An existing directory at the destination causes a real metadata
+        // rename failure after the data file has been written.
+        std::fs::create_dir(&second_meta).unwrap();
+        assert!(write_autosave_snapshot(
+            &dom, &roots, second.clone(), &second_data, &second_meta
+        ).is_err());
+        // Same cleanup as the failure branch in apply_autosave_outcome.
+        let _ = std::fs::remove_file(&second_data);
+        let _ = std::fs::remove_file(&second_meta);
+        assert_eq!(std::fs::read(&first_data).unwrap(), original_data);
+        assert_eq!(std::fs::read(&first_meta).unwrap(), original_meta);
+        assert_eq!(state.active_entry.as_ref().unwrap().id, first.id);
+        assert!(Document::open(&first_data).is_ok());
+
+        // Retry succeeds; only now may the previous generation be retired.
+        std::fs::remove_dir(&second_meta).unwrap();
+        let second = write_autosave_snapshot(
+            &dom, &roots, second, &second_data, &second_meta
+        ).unwrap();
+        state.replace_committed_entry(second.clone());
+        assert!(!first_data.exists());
+        assert!(!first_meta.exists());
+        assert!(second_data.is_file() && second_meta.is_file());
+        assert_eq!(state.active_entry.as_ref().unwrap().id, second.id);
+        assert!(Document::open(&second_data).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
