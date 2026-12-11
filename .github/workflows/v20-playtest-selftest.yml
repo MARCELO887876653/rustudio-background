@@ -21,6 +21,7 @@ env:
   CARGO_INCREMENTAL: 0
   RUSTUDIO_NO_AUDIO: 1
   RUSTUDIO_NO_UPDATE_CHECK: 1
+  RUSTUDIO_VISIBLE_TESTS: 1
   WGPU_BACKEND: gl
   LIBGL_ALWAYS_SOFTWARE: 1
   XDG_RUNTIME_DIR: /tmp
@@ -29,7 +30,7 @@ jobs:
   play-runtime-selftest:
     name: Interactive Play runtime self-test (Xvfb)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
         with:
@@ -46,12 +47,25 @@ jobs:
             libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev \
             libgl1-mesa-dev libgl1-mesa-dri libegl1-mesa-dev \
             libvulkan1 mesa-vulkan-drivers xvfb xauth
-      - name: Run Rustudio editor self-test including Play sessions
+      - name: Build Rustudio once (separate from runtime timeout)
         run: |
           mkdir -p artifacts
           set -o pipefail
-          timeout 25m xvfb-run -a -s "-screen 0 1265x867x24" \
-            cargo run --locked -- --demo --self-test artifacts/v20-playtest-selftest.json \
+          timeout 40m cargo build --locked --bin rustudio 2>&1 | tee artifacts/build.log
+      - name: Install Roblox Studio content for real Play scripts
+        run: |
+          set +e
+          timeout 20m ./target/debug/rustudio --install-studio-content 2>&1 | tee artifacts/studio-content-install.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::Studio content installer exited $status; runtime self-test will record the resulting limitations."
+          fi
+          exit 0
+      - name: Run Rustudio editor self-test including Play sessions
+        run: |
+          set -o pipefail
+          timeout 35m xvfb-run -a -s "-screen 0 1265x867x24" \
+            ./target/debug/rustudio --demo --self-test artifacts/v20-playtest-selftest.json \
             2>&1 | tee artifacts/v20-playtest-selftest.log
       - name: Require every self-test step to pass
         run: |
