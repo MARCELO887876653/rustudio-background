@@ -438,9 +438,17 @@ impl Editor {
     /// cleans up when a document becomes clean, and schedules periodic
     /// background snapshots while editing.
     pub fn autosave_tick(&mut self, ctx: &egui::Context) {
+        self.autosave_tick_with_snapshot_permission(ctx, true);
+    }
+
+    /// Finish pending writes even if new snapshots are temporarily disallowed.
+    /// Android background memory pressure must not turn polling into a DOM clone.
+    pub(crate) fn autosave_tick_with_snapshot_permission(
+        &mut self, ctx: &egui::Context, allow_new_snapshot: bool,
+    ) {
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = ctx;
+            let _ = (ctx, allow_new_snapshot);
             return;
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -492,7 +500,7 @@ impl Editor {
                 self.apply_autosave_outcome(outcome, edit_doc_id, edit_doc_dirty);
             }
 
-            if !self.autosave.enabled {
+            if !self.autosave.enabled || !allow_new_snapshot {
                 return;
             }
 

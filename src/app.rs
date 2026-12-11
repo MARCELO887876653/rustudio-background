@@ -5420,10 +5420,13 @@ impl RustudioApp {
     /// Existing autosave_tick keeps its dirty-revision, Play and live guards.
     #[cfg(target_os = "android")]
     fn tick_hidden_autosave(&mut self, now: Instant) -> Option<Instant> {
-        if !self.ed.app_suspended || !self.ed.mcp.is_background_active()
-            || !self.ed.autosave.enabled
-            || rustudio_core::rustudio_settings::performance_value("background") == "pause"
-        {
+        if !self.ed.app_suspended {
+            return None;
+        }
+        let new_work_enabled = self.ed.mcp.is_background_active()
+            && self.ed.autosave.enabled
+            && rustudio_core::rustudio_settings::performance_value("background") != "pause";
+        if !new_work_enabled && !self.ed.autosave.is_saving() {
             return None;
         }
         let ctx = self.egui_ctx.clone()?;
@@ -5432,12 +5435,12 @@ impl RustudioApp {
             self.last_hidden_autosave_tick = now;
             // A snapshot clones the DOM. Defer under memory pressure or
             // unknown available RAM rather than risking an Android LMK kill.
-            if self.ed.autosave.is_saving()
-                || (!rustudio_core::platform::low_memory()
-                    && rustudio_core::platform::memory_stats_mb()
-                        .is_some_and(|(_, available)| available >= 1024))
-            {
-                self.ed.autosave_tick(&ctx);
+            let allow_new_snapshot = new_work_enabled
+                && !rustudio_core::platform::low_memory()
+                && rustudio_core::platform::memory_stats_mb()
+                    .is_some_and(|(_, available)| available >= 1024);
+            if self.ed.autosave.is_saving() || allow_new_snapshot {
+                self.ed.autosave_tick_with_snapshot_permission(&ctx, allow_new_snapshot);
             }
         }
         Some(self.last_hidden_autosave_tick + interval)

@@ -73,3 +73,8 @@ Preserve upstream license and attribution. Keep the repository private.
 - Original V18 APK located in Android Downloads; SHA-256 matched the recorded release. No source patch found in the searched phone directories.
 - `bash tools/migration/verify-v18-upgrade.sh ORIGINAL_V18.apk CANDIDATE.apk` verifies the known baseline hash, actual APK signatures/certificate digests, package ID, increased versionCode, ARM64 libraries and 16 KiB zip alignment using Android SDK Build Tools. A different certificate or unchanged version is rejected. The gate does not establish feature parity or data retention.
 - On the phone, shell syntax and rejection of identical candidate / wrong baseline were tested. Android SDK verification tools are absent there; full verification must run with the SDK against a real signed candidate. The original integrated V18 patch remains required. Do not distribute the diagnostic APK as an update.
+
+## Integration round: recovery polling and patch import
+- Split autosave result polling from permission to start a new snapshot. On Android, an in-flight write may finish after MCP stops or background pause is selected, but memory pressure or disabled new work must not start another DOM clone. Foreground autosave behavior remains unchanged.
+- Added `tools/migration/integrate-v18.sh` to stage the original patch on an isolated Git worktree with three-way merging and explicit conflict review. Fixture tests passed for preserving both changes and rejecting a missing patch. No real V18 patch was available.
+- Rust syntax parsing passed for both modified source files; six isolated session-policy tests passed. Full Cargo tests blocked by missing offline blake2 dependency; no SDK on phone. Android runtime and V18 feature parity remain unverified.
