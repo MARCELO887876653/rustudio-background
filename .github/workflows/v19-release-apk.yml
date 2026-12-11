@@ -2,6 +2,18 @@ name: RuStudio V19 definitive signed release
 
 on:
   workflow_dispatch:
+  push:
+    branches: [v19-manual-migration]
+    paths:
+      - '.github/workflows/v19-release-apk.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tools/android/**'
+      - 'crates/rustudio-android/**'
+      - 'src/**'
+      - 'assets/**'
+      - 'api-dump.json'
+      - 'plugins/**'
 
 permissions:
   contents: read
