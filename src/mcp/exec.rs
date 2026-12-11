@@ -119,6 +119,9 @@ impl Editor {
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "checkpoint_create" | "checkpoint_list" | "checkpoint_restore" =>
+                self.mcp_checkpoint(tool, a).map(Into::into),
             "open_roblox_place" => self.mcp_open_roblox(a),
             "join_team_create" => self.mcp_join(a),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1118,6 +1121,51 @@ impl Editor {
         }
         cam.focus = cam.pos + cam.forward() * 50.0;
         Ok(ToolResult::text("Camera moved"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_checkpoint(&mut self, tool: &str, a: &J) -> R<ToolResult> {
+        let root = rustudio_core::paths::state().join("rustudio").join("Checkpoints");
+        if tool == "checkpoint_list" {
+            let entries = super::checkpoints::list(&root)?;
+            return Ok(ToolResult::json(&json!({"checkpoints": entries.into_iter()
+                .map(|(id, size)| json!({"id":id,"bytes":size})).collect::<Vec<_>>() })));
+        }
+        self.mcp_writable()?;
+        if self.app_suspended || self.start.visible || self.mcp_is_live()
+            || self.game.doc.cloud.is_some() || self.project.is_some()
+        {
+            return Err("Checkpoints require an open local place in the foreground.".into());
+        }
+        if self.game.doc.kind != rustudio_core::doc::DocKind::Place {
+            return Err("Only place checkpoints are supported.".into());
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if rustudio_core::platform::low_memory()
+            || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
+        {
+            return Err("Insufficient available RAM for checkpoint operation.".into());
+        }
+        let id = req(a, "id")?;
+        if tool == "checkpoint_create" {
+            self.game.sync_camera_to_doc();
+            let bytes = self.with_restored_anim_pose(|ed| ed.game.doc.encode_all(false))?;
+            super::checkpoints::create(&root, id, &bytes)?;
+            return Ok(ToolResult::json(&json!({"id":id,"bytes":bytes.len(),"created":true})));
+        }
+        // Never silently discard edits; parse first, then install an unsaved
+        // local copy, so Save cannot overwrite the stored checkpoint.
+        if self.game.doc.dirty() {
+            return Err("Save the current place before restoring a checkpoint.".into());
+        }
+        let path = super::checkpoints::path(&root, id)?;
+        let mut doc = rustudio_core::doc::Document::open(&path)?;
+        doc.path = None;
+        doc.title = format!("Restored {id}");
+        doc.mark_dirty();
+        self.set_document(doc);
+        self.start.visible = false;
+        Ok(ToolResult::json(&json!({"id":id,"restored_as_unsaved_copy":true})))
     }
 
     // ---------------------------------------------------------------- places

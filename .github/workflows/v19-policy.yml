@@ -5,6 +5,7 @@ on:
     branches: [background]
     paths:
       - tools/migration/v19_session_policy.rs
+      - src/mcp/checkpoints.rs
       - .github/workflows/v19-policy.yml
 permissions:
   contents: read
@@ -21,3 +22,7 @@ jobs:
           /tmp/v19-policy-tests
       - name: Check Android packaging shell syntax
         run: bash -n tools/android/build-apk.sh
+      - name: Test checkpoint filesystem behavior
+        run: |
+          rustc --edition 2021 --test src/mcp/checkpoints.rs -o /tmp/v19-checkpoint-tests
+          /tmp/v19-checkpoint-tests
