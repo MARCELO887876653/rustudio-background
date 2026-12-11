@@ -918,7 +918,7 @@ impl Editor {
         #[cfg(target_os = "android")]
         {
             section_heading(ui, "Local Background Session");
-            ui.label("Allows local tree/status reads and bounded bulk edits while the device is unlocked. Existing tool permissions and confirmation settings still apply. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            ui.label("Approve in Edit for local tree/status reads and bounded bulk edits, or during a running local Playtest for status and Output monitoring. Changing mode revokes approval. Existing tool permissions and confirmation settings still apply. No automatic expiry; stops on lock, document change, service stop or revocation.");
             if self.mcp.background_grant.is_some() {
                 if secondary_small_btn(ui, "Revoke Background Session", touch_sized).clicked() {
                     self.mcp.background_grant = None;
@@ -927,7 +927,7 @@ impl Editor {
             } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
                 self.approve_background_session();
                 if self.mcp.background_grant.is_none() {
-                    self.warn("Open a local edit place, enable authenticated MCP and Keep-Alive, then retry.".to_string());
+                    self.warn("Open a local place or local Playtest, enable authenticated MCP and Keep-Alive, then retry.".to_string());
                 }
             }
             ui.add_space(12.0);

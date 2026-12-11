@@ -5512,6 +5512,12 @@ impl RustudioApp {
             ed.game.poll_assets();
             ed.flush_output_changes();
             if ed.game.play.is_some() {
+                #[cfg(target_os = "android")]
+                if ed.app_suspended && rustudio_core::platform::low_memory() {
+                    // Avoid advancing the suspended simulation during system
+                    // memory pressure. Frame timing was reset above.
+                    return Some(now + std::time::Duration::from_millis(250));
+                }
                 let step = ed.game.play_step(dt);
                 ed.play_tick_hidden(step);
             }

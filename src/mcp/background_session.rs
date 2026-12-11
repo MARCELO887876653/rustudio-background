@@ -4,6 +4,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalContext {
     pub document_id: u64,
+    pub play_document_id: Option<u64>,
     pub token_digest: [u8; 32],
     pub local_document: bool,
     pub unlocked: bool,
@@ -20,6 +21,7 @@ impl LocalContext {
 #[derive(Debug)]
 pub struct SessionGrant {
     document_id: u64,
+    play_document_id: Option<u64>,
     token_digest: [u8; 32],
     revoked: bool,
 }
@@ -30,6 +32,7 @@ impl SessionGrant {
     pub fn authorize_local(ctx: &LocalContext) -> Option<Self> {
         ctx.eligible().then_some(Self {
             document_id: ctx.document_id,
+            play_document_id: ctx.play_document_id,
             token_digest: ctx.token_digest,
             revoked: false,
         })
@@ -42,6 +45,7 @@ impl SessionGrant {
         if self.revoked
             || !ctx.eligible()
             || self.document_id != ctx.document_id
+            || self.play_document_id != ctx.play_document_id
             || self.token_digest != ctx.token_digest
         {
             self.revoke();
@@ -57,7 +61,10 @@ impl SessionGrant {
 
 // Keep the initial background scope narrow: no arbitrary scripts, filesystem
 // writes, model import, input, cloud writes or rendering.
-pub fn allows_tool(name: &str) -> bool {
+pub fn allows_tool(name: &str, playing: bool) -> bool {
+    if playing {
+        return matches!(name, "session_info" | "play_status" | "read_output");
+    }
     matches!(
         name,
         "session_info"
@@ -76,6 +83,7 @@ mod tests {
     fn context() -> LocalContext {
         LocalContext {
             document_id: 9,
+            play_document_id: None,
             token_digest: [7; 32],
             local_document: true,
             unlocked: true,
@@ -86,9 +94,9 @@ mod tests {
 
     #[test]
     fn background_scope_is_explicit() {
-        assert!(allows_tool("bulk_set_properties"));
-        assert!(allows_tool("recovery_status"));
-        assert!(allows_tool("cached_viewport_preview"));
+        assert!(allows_tool("bulk_set_properties", false));
+        assert!(allows_tool("recovery_status", false));
+        assert!(allows_tool("cached_viewport_preview", false));
         for name in [
             "run_luau",
             "open_place",
@@ -97,8 +105,25 @@ mod tests {
             "upload_asset",
             "unknown",
         ] {
-            assert!(!allows_tool(name));
+            assert!(!allows_tool(name, false));
         }
+    }
+
+    #[test]
+    fn play_scope_is_separate_and_bound_to_the_running_document() {
+        let mut ctx = context();
+        ctx.play_document_id = Some(42);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        assert!(allows_tool("read_output", true));
+        assert!(allows_tool("play_status", true));
+        assert!(!allows_tool("bulk_set_properties", true));
+        assert!(!allows_tool("run_luau", true));
+        assert!(!allows_tool("send_input", true));
+        ctx.play_document_id = Some(43);
+        assert!(!grant.validate(&ctx));
+        ctx.play_document_id = Some(42);
+        assert!(!grant.validate(&ctx));
     }
 
     #[test]

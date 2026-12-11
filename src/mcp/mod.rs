@@ -771,12 +771,14 @@ impl crate::app::Editor {
     #[cfg(target_os = "android")]
     fn background_context(&self) -> background_session::LocalContext {
         use sha2::{Digest, Sha256};
+        let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         background_session::LocalContext {
-            document_id: self.game.doc.id,
+            document_id: edit_doc.id,
+            play_document_id: self.game.play.as_ref().map(|_| self.game.doc.id),
             token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
             local_document: !self.start.visible && !self.place_loading()
-                && self.game.doc.cloud.is_none() && !self.mcp_is_live()
-                && self.project.is_none() && self.game.play.is_none(),
+                && edit_doc.cloud.is_none() && self.game.doc.cloud.is_none()
+                && !self.mcp_is_live() && self.project.is_none(),
             unlocked: rustudio_core::android_ffi::background_mcp_environment_ready(),
             service_available: self.mcp.settings.enabled
                 && rustudio_core::rustudio_settings::performance_value("background") != "pause",
@@ -946,7 +948,7 @@ impl crate::app::Editor {
     fn mcp_gate(&mut self, job: &Job) -> Result<bool, String> {
         #[cfg(target_os = "android")]
         if self.app_suspended && (!self.background_grant_valid()
-            || !background_session::allows_tool(&job.tool))
+            || !background_session::allows_tool(&job.tool, self.game.play.is_some()))
         {
             return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
         }
