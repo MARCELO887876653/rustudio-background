@@ -551,6 +551,16 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    public boolean isBackgroundMcpEnvironmentReady() {
+        android.app.KeyguardManager keyguard =
+            (android.app.KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+        android.os.PowerManager power =
+            (android.os.PowerManager) getSystemService(Context.POWER_SERVICE);
+        return KeepAliveService.isRunning() && keyguard != null && power != null
+            && power.isInteractive() && !keyguard.isDeviceLocked()
+            && !keyguard.isKeyguardLocked();
+    }
+
     public boolean isKeepAliveRunning() {
         return KeepAliveService.isRunning();
     }

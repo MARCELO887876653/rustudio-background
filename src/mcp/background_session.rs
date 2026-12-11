@@ -1,0 +1,174 @@
+//! In-memory, explicitly approved Android local-project session.
+//! Request authentication and tool permissions remain independent.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalContext {
+    pub document_id: u64,
+    pub token_digest: [u8; 32],
+    pub local_document: bool,
+    pub unlocked: bool,
+    pub service_available: bool,
+    pub authenticated: bool,
+}
+
+impl LocalContext {
+    fn eligible(&self) -> bool {
+        self.local_document && self.unlocked && self.service_available && self.authenticated
+    }
+}
+
+#[derive(Debug)]
+pub struct SessionGrant {
+    document_id: u64,
+    token_digest: [u8; 32],
+    revoked: bool,
+}
+
+impl SessionGrant {
+    /// Call ONLY on explicit approval in the local foreground permission UI.
+    /// Never call from MCP requests, persisted settings or relay reconnects.
+    pub fn authorize_local(ctx: &LocalContext) -> Option<Self> {
+        ctx.eligible().then_some(Self {
+            document_id: ctx.document_id,
+            token_digest: ctx.token_digest,
+            revoked: false,
+        })
+    }
+
+    /// No timer. Validate trusted local state at each background tick and
+    /// before mutations. A failed gate revokes the grant permanently.
+    /// The editor checks scope and tool permissions independently.
+    pub fn validate(&mut self, ctx: &LocalContext) -> bool {
+        if self.revoked
+            || !ctx.eligible()
+            || self.document_id != ctx.document_id
+            || self.token_digest != ctx.token_digest
+        {
+            self.revoke();
+            return false;
+        }
+        true
+    }
+
+    pub fn revoke(&mut self) {
+        self.revoked = true;
+    }
+}
+
+// Keep the initial background scope narrow: no arbitrary scripts, filesystem
+// writes, model import, input, cloud writes or rendering.
+pub fn allows_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "session_info" | "get_tree" | "recovery_status" | "play_status" | "bulk_set_properties"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context() -> LocalContext {
+        LocalContext {
+            document_id: 9,
+            token_digest: [7; 32],
+            local_document: true,
+            unlocked: true,
+            service_available: true,
+            authenticated: true,
+        }
+    }
+
+    #[test]
+    fn background_scope_is_explicit() {
+        assert!(allows_tool("bulk_set_properties"));
+        assert!(allows_tool("recovery_status"));
+        for name in [
+            "run_luau",
+            "open_place",
+            "send_input",
+            "screenshot",
+            "upload_asset",
+            "unknown",
+        ] {
+            assert!(!allows_tool(name));
+        }
+    }
+
+    #[test]
+    fn no_timer_or_automatic_expiry() {
+        let ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        // Exercise repeated validations; this is not a real elapsed-time test.
+        for _ in 0..100_000 {
+            assert!(grant.validate(&ctx));
+        }
+    }
+
+    #[test]
+    fn manual_revocation_cannot_be_undone_by_requests() {
+        let ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        grant.revoke();
+        assert!(!grant.validate(&ctx));
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn changed_document_revokes_permanently() {
+        let ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        let mut changed = ctx;
+        changed.document_id += 1;
+        assert!(!grant.validate(&changed));
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn token_rotation_revokes_permanently() {
+        let ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        let mut changed = ctx;
+        changed.token_digest = [8; 32];
+        assert!(!grant.validate(&changed));
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn unsafe_contexts_are_rejected_and_revoke_existing_grants() {
+        let ctx = context();
+        for changed in [
+            LocalContext {
+                unlocked: false,
+                ..ctx
+            },
+            LocalContext {
+                local_document: false,
+                ..ctx
+            },
+            LocalContext {
+                service_available: false,
+                ..ctx
+            },
+            LocalContext {
+                authenticated: false,
+                ..ctx
+            },
+        ] {
+            assert!(SessionGrant::authorize_local(&changed).is_none());
+            let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+            assert!(!grant.validate(&changed));
+            assert!(!grant.validate(&ctx));
+        }
+    }
+
+    #[test]
+    fn fresh_explicit_approval_can_create_new_session() {
+        let ctx = context();
+        let mut old = SessionGrant::authorize_local(&ctx).unwrap();
+        old.revoke();
+        let mut new = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(new.validate(&ctx));
+        assert!(!old.validate(&ctx));
+    }
+}

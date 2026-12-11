@@ -946,10 +946,48 @@ impl Editor {
             Some(p) => self.mcp_resolve(p)?,
             None => self.game.doc.workspace().ok_or("no Workspace")?,
         };
-        let bytes = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-        rustudio_core::doc::Document::decode(&bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+        if self.app_suspended {
+            return Err("Model import requires the foreground editor.".into());
+        }
+        if !file.extension().and_then(|v| v.to_str())
+            .is_some_and(|v| v.eq_ignore_ascii_case("rbxm") || v.eq_ignore_ascii_case("rbxmx"))
+        {
+            return Err("Expected an .rbxm or .rbxmx model file".into());
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if rustudio_core::platform::low_memory()
+            || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
+        {
+            return Err("Insufficient available memory to import a model.".into());
+        }
+        if !file.is_file() {
+            return Err("Model path is not a regular file.".into());
+        }
+        use std::io::Read;
+        const MAX_MODEL: u64 = 64 * 1024 * 1024;
+        let mut bytes = Vec::new();
+        std::fs::File::open(&file).map_err(|e| e.to_string())?
+            .take(MAX_MODEL + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_MODEL {
+            return Err("Model exceeds the 64 MiB import limit.".into());
+        }
+        let dom = rustudio_core::doc::Document::decode(&bytes)
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+        let count = dom.descendants().count();
+        let scripts = dom.descendants().filter(|i|
+            rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).count();
+        if flag(a, "dry_run", false) {
+            return Ok(ToolResult::json(&json!({"dry_run":true,"instances":count,
+                "script_instances":scripts,"bytes":bytes.len()})));
+        }
+        if scripts > 0 && !flag(a, "allow_scripts", false) {
+            return Err(format!("Model contains {scripts} script instances. Review before explicitly importing scripts."));
+        }
+        drop(dom);
         let refs = self.game.doc.paste(&bytes, parent, "Insert model (MCP)");
-        Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>() })))
+        if refs.is_empty() { return Err("No model instances inserted.".into()); }
+        Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>(),
+            "script_instances":scripts })))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

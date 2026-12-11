@@ -915,6 +915,22 @@ impl Editor {
         section_divider(ui);
         ui.add_space(12.0);
 
+        #[cfg(target_os = "android")]
+        {
+            section_heading(ui, "Local Background Session");
+            ui.label("Allows local tree/status reads and bounded bulk edits while the device is unlocked. Existing tool permissions and confirmation settings still apply. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            if self.mcp.background_grant.is_some() {
+                if secondary_small_btn(ui, "Revoke Background Session", touch_sized).clicked() {
+                    self.mcp.background_grant = None;
+                }
+            } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
+                self.approve_background_session();
+                if self.mcp.background_grant.is_none() {
+                    self.warn("Open a local edit place, enable authenticated MCP and Keep-Alive, then retry.".to_string());
+                }
+            }
+            ui.add_space(12.0);
+        }
         section_heading(ui, "Confirmation Prompt");
         ui.add_space(8.0);
         setting_row(ui, narrow, "Ask Before", |ui| {

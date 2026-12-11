@@ -4,7 +4,7 @@ on:
   push:
     branches: [background]
     paths:
-      - tools/migration/v19_session_policy.rs
+      - src/mcp/background_session.rs
       - src/mcp/checkpoints.rs
       - .github/workflows/v19-policy.yml
 permissions:
@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Compile and run isolated policy tests
         run: |
-          rustc --edition 2021 --test tools/migration/v19_session_policy.rs -o /tmp/v19-policy-tests
+          rustc --edition 2021 --test src/mcp/background_session.rs -o /tmp/v19-policy-tests
           /tmp/v19-policy-tests
       - name: Check Android packaging shell syntax
         run: bash -n tools/android/build-apk.sh

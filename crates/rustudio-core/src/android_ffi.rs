@@ -262,6 +262,11 @@ fn call_bool(method: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// Fail closed when the Android service or unlocked/interactive state is unknown.
+pub fn background_mcp_environment_ready() -> bool {
+    call_bool("isBackgroundMcpEnvironmentReady")
+}
+
 fn call_int(method: &str) -> i32 {
     let Ok(m) = CString::new(method) else { return 0 };
     let sig = c"()I";

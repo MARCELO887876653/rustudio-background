@@ -26,6 +26,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod exec;
+#[cfg(target_os = "android")]
+mod background_session;
 #[cfg(not(target_arch = "wasm32"))]
 mod checkpoints;
 #[cfg(not(target_arch = "wasm32"))]
@@ -328,6 +330,8 @@ pub struct Mcp {
     next_id: u64,
     /// The person allowed every call until the window closes.
     pub allow_all: bool,
+    #[cfg(target_os = "android")]
+    background_grant: Option<background_session::SessionGrant>,
     started: bool,
     /// `RUSTUDIO_MCP=<port>`: on for this run whatever the settings say.
     pub(crate) env_port: Option<u16>,
@@ -366,6 +370,8 @@ impl Default for Mcp {
             output: OutputMirror::default(),
             next_id: 1,
             allow_all: false,
+            #[cfg(target_os = "android")]
+            background_grant: None,
             started: false,
             env_port: None,
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -658,6 +664,8 @@ impl Mcp {
     }
 
     fn stop_server(&mut self) {
+        #[cfg(target_os = "android")]
+        { self.background_grant = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
@@ -746,10 +754,46 @@ impl From<ToolResult> for Step {
 }
 
 impl crate::app::Editor {
+    #[cfg(target_os = "android")]
+    fn background_context(&self) -> background_session::LocalContext {
+        use sha2::{Digest, Sha256};
+        background_session::LocalContext {
+            document_id: self.game.doc.id,
+            token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
+            local_document: !self.start.visible && !self.place_loading()
+                && self.game.doc.cloud.is_none() && !self.mcp_is_live()
+                && self.project.is_none() && self.game.play.is_none(),
+            unlocked: rustudio_core::android_ffi::background_mcp_environment_ready(),
+            service_available: self.mcp.settings.enabled
+                && rustudio_core::rustudio_settings::performance_value("background") != "pause",
+            // The transport independently authenticates each request.
+            authenticated: self.mcp.settings.require_token && !self.mcp.settings.token.is_empty(),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn background_grant_valid(&mut self) -> bool {
+        if self.mcp.background_grant.is_none() { return false; }
+        let context = self.background_context();
+        let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate(&context));
+        if !valid { self.mcp.background_grant = None; }
+        valid
+    }
+
+    #[cfg(target_os = "android")]
+    fn approve_background_session(&mut self) {
+        if !self.app_suspended {
+            self.mcp.background_grant =
+                background_session::SessionGrant::authorize_local(&self.background_context());
+        }
+    }
+
     /// The MCP server's frame: settings, listening, calls, pending work.
     pub fn mcp_tick(&mut self, ctx: &egui::Context) {
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
+        #[cfg(target_os = "android")]
+        self.background_grant_valid();
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.sync_server(ctx);
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
@@ -862,6 +906,10 @@ impl crate::app::Editor {
         let Some(i) = self.mcp.confirm.iter().position(|(_, a, _)| *a == act) else { return };
         let (job, act, _) = self.mcp.confirm.remove(i).unwrap();
         if allow {
+            if let Err(e) = self.mcp_gate(&job) {
+                self.mcp_finish(job.reply, act, ToolResult::error(e));
+                return;
+            }
             self.mcp_run(job, act);
         } else {
             self.mcp_finish(job.reply, act, ToolResult::error("The person in rustudio declined this call."));
@@ -873,7 +921,13 @@ impl crate::app::Editor {
     }
 
     /// Whether a call may run: Err(why not), Ok(needs the person's OK).
-    fn mcp_gate(&self, job: &Job) -> Result<bool, String> {
+    fn mcp_gate(&mut self, job: &Job) -> Result<bool, String> {
+        #[cfg(target_os = "android")]
+        if self.app_suspended && (!self.background_grant_valid()
+            || !background_session::allows_tool(&job.tool))
+        {
+            return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
+        }
         let def = tools::find(&job.tool).ok_or_else(|| format!("Unknown tool {}", job.tool))?;
         let s = &self.mcp.settings;
         let off = |g: Group| format!("The \"{}\" tool group is off in this rustudio window (top bar > MCP > Allowed tools).", g.label());
@@ -902,6 +956,10 @@ impl crate::app::Editor {
                 Confirm::Live => writes && (live_write || def.group == Group::Live),
                 Confirm::Writes => writes,
             };
+        #[cfg(target_os = "android")]
+        if self.app_suspended && ask {
+            return Err("This operation needs foreground confirmation.".into());
+        }
         Ok(ask)
     }
 
