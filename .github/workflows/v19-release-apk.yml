@@ -61,45 +61,41 @@ jobs:
 
       - name: Restore and validate V19 release keystore
         env:
-          RELEASE_KEYSTORE_BASE64: \${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
-          RELEASE_STORE_PASSWORD: \${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           test -n "$RELEASE_KEYSTORE_BASE64"
           test -n "$RELEASE_STORE_PASSWORD"
+          test -n "$RELEASE_KEY_PASSWORD"
           keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
           python3 - "$keystore" <<'PY'
-          import base64, hashlib, os, pathlib, sys
-          raw = os.environ['RELEASE_KEYSTORE_BASE64']
-          compact = ''.join(raw.split())
-          allowed = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
-          invalid = sum(ch not in allowed for ch in compact)
-          compact = ''.join(ch for ch in compact if ch in allowed)
-          print(f'Keystore secret diagnostics: chars={len(compact)}, discarded_non_base64_chars={invalid}, sha256={hashlib.sha256(compact.encode()).hexdigest()}')
-          try:
-              decoded = base64.b64decode(compact, validate=True)
-          except Exception as exc:
-              raise SystemExit(f'Keystore secret base64 validation failed: {type(exc).__name__}')
+          import base64, os, pathlib, sys
+          compact = ''.join(os.environ['RELEASE_KEYSTORE_BASE64'].split())
+          decoded = base64.b64decode(compact, validate=True)
           pathlib.Path(sys.argv[1]).write_bytes(decoded)
           PY
           chmod 600 "$keystore"
+          ANDROID_KEYSTORE_PASS="$(printf '%s' "$RELEASE_STORE_PASSWORD" | tr -d '\r\n')"
+          ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
+          test -n "$ANDROID_KEYSTORE_PASS"
+          test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
+          printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
           keytool -list -keystore "$keystore" -storetype JKS \
-            -storepass:env RELEASE_STORE_PASSWORD \
+            -storepass:env ANDROID_KEYSTORE_PASS \
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
       - name: Build V19 ARM64 release APK
         env:
-          ANDROID_KEYSTORE_PASS: \${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
           ANDROID_KEY_ALIAS: rustudio-v19-release
-          ANDROID_KEY_PASS: \${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
           bash tools/android/build-apk.sh --arm64
 
       - name: Verify package, version, signing certificate and alignment
-        env:
-          RELEASE_STORE_PASSWORD: \${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
         run: |
           set -euo pipefail
           sdk="$ANDROID_HOME/build-tools/35.0.0"
@@ -116,7 +112,7 @@ jobs:
           "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signature.txt"
           "$sdk/zipalign" -c -P 16 4 "$apk"
           expected=$(keytool -list -v -keystore "$ANDROID_KEYSTORE" -storetype JKS \
-            -storepass:env RELEASE_STORE_PASSWORD -alias rustudio-v19-release 2>/dev/null \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release 2>/dev/null \
             | awk '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')
           actual=$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")
           test -n "$expected"
