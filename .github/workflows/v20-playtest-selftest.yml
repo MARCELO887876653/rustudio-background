@@ -8,6 +8,14 @@ on:
         required: true
         default: v19-manual-migration
         type: string
+      test_mode:
+        description: Full Play suite or focused game API regression
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - game-api-only
 
 permissions:
   contents: read
@@ -59,6 +67,14 @@ jobs:
                   'in Play: ClickDetector MouseClick + MouseHoverEnter with the player,',
                   'in Play: ClickDetector MouseClick + RightMouseClick + MouseHoverEnter with the player,',
               ),
+              (
+                  '        if !self.fid_started {\n            self.fid_started = true;\n            self.fid_spawn();\n        }\n',
+                  '        if !self.fid_started {\n            self.fid_started = true;\n            if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_none() {\n                self.fid_spawn();\n            }\n        }\n',
+              ),
+              (
+                  '                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
+                  '                    if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_some() {\n                        return self.finish();\n                    }\n                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
+              ),
           ]
           for old, new in replacements:
               if s.count(old) != 1:
@@ -66,7 +82,7 @@ jobs:
               s = s.replace(old, new, 1)
           with open(p, "w", encoding="utf-8") as f:
               f.write(s)
-          print("Applied 4 QA-only right-click assertions to src/selftest.rs")
+          print("Applied 6 QA-only right-click and focused game-api patches to src/selftest.rs")
           PY
           git diff --check
           git diff -- src/selftest.rs > artifacts/qa-selftest.patch
@@ -91,6 +107,7 @@ jobs:
           set -o pipefail
           timeout 40m cargo build --locked --bin rustudio 2>&1 | tee artifacts/build.log
       - name: Install Roblox Studio content for real Play scripts
+        if: ${{ inputs.test_mode == 'full' }}
         run: |
           set +e
           timeout 20m ./target/debug/rustudio --install-studio-content 2>&1 | tee artifacts/studio-content-install.log
@@ -99,9 +116,13 @@ jobs:
             echo "::warning::Studio content installer exited $status; runtime self-test will record the resulting limitations."
           fi
           exit 0
-      - name: Run Rustudio editor self-test including Play sessions
+      - name: Run Rustudio editor self-test (full or focused Play API)
         run: |
           set -o pipefail
+          if [ "${{ inputs.test_mode }}" = "game-api-only" ]; then
+            export RUSTUDIO_SELFTEST_FROM=2
+            export RUSTUDIO_SELFTEST_ONLY_GAME_API=1
+          fi
           timeout 35m xvfb-run -a -s "-screen 0 1265x867x24" \
             ./target/debug/rustudio --demo --self-test artifacts/v20-playtest-selftest.json \
             2>&1 | tee artifacts/v20-playtest-selftest.log
