@@ -46,6 +46,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux native dependencies for Rust tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
       - name: Test local background-session permissions and revocation
         run: |
           set -euo pipefail
