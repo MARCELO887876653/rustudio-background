@@ -551,6 +551,59 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private static final String MCP_KEY_ALIAS = "rustudio.mcp.token.v19";
+    private static final String MCP_CIPHER_PREFIX = "keystore-v1:";
+
+    // The non-exportable AES key stays in AndroidKeyStore. The settings file
+    // stores the random IV and authenticated ciphertext, never the raw token.
+    public String encryptMcpToken(String token) {
+        try {
+            java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            if (!store.containsAlias(MCP_KEY_ALIAS)) {
+                javax.crypto.KeyGenerator gen = javax.crypto.KeyGenerator.getInstance("AES", "AndroidKeyStore");
+                gen.init(new android.security.keystore.KeyGenParameterSpec.Builder(
+                    MCP_KEY_ALIAS, android.security.keystore.KeyProperties.PURPOSE_ENCRYPT
+                    | android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256).build());
+                gen.generateKey();
+            }
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, store.getKey(MCP_KEY_ALIAS, null));
+            byte[] iv = cipher.getIV();
+            byte[] encrypted = cipher.doFinal(token.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return MCP_CIPHER_PREFIX + android.util.Base64.encodeToString(iv, android.util.Base64.NO_WRAP)
+                + ":" + android.util.Base64.encodeToString(encrypted, android.util.Base64.NO_WRAP);
+        } catch (Exception e) {
+            Log.w(TAG, "MCP token encryption unavailable");
+            return null;
+        }
+    }
+
+    public String decryptMcpToken(String encoded) {
+        try {
+            if (!encoded.startsWith(MCP_CIPHER_PREFIX)) return null;
+            String[] fields = encoded.substring(MCP_CIPHER_PREFIX.length()).split(":", -1);
+            if (fields.length != 2) return null;
+            byte[] iv = android.util.Base64.decode(fields[0], android.util.Base64.NO_WRAP);
+            byte[] data = android.util.Base64.decode(fields[1], android.util.Base64.NO_WRAP);
+            if (iv.length != 12 || data.length < 16) return null;
+            java.security.KeyStore store = java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            java.security.Key key = store.getKey(MCP_KEY_ALIAS, null);
+            if (key == null) return null;
+            javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, key,
+                new javax.crypto.spec.GCMParameterSpec(128, iv));
+            return new String(cipher.doFinal(data), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Log.w(TAG, "MCP token decryption unavailable");
+            return null;
+        }
+    }
+
     public boolean isBackgroundMcpEnvironmentReady() {
         android.app.KeyguardManager keyguard =
             (android.app.KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);

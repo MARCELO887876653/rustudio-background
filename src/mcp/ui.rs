@@ -922,6 +922,7 @@ impl Editor {
             if self.mcp.background_grant.is_some() {
                 if secondary_small_btn(ui, "Revoke Background Session", touch_sized).clicked() {
                     self.mcp.background_grant = None;
+                    self.mcp.cached_preview = None;
                 }
             } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
                 self.approve_background_session();

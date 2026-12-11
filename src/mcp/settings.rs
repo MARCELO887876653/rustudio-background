@@ -200,6 +200,20 @@ impl McpSettings {
                 .unwrap_or_default()
         };
 
+        #[cfg(target_os = "android")]
+        if s.token.starts_with("keystore-v1:") {
+            match rustudio_core::android_ffi::decrypt_mcp_token(&s.token) {
+                Some(token) if token.len() >= 16 => s.token = token,
+                _ => {
+                    // Never use ciphertext as a bearer credential. A lost key
+                    // requires explicit reconfiguration; do not silently enable MCP.
+                    s.enabled = false;
+                    s.require_token = true;
+                    s.token.clear();
+                    return s;
+                }
+            }
+        }
         if s.token.len() < 16 {
             s.token = new_token();
         }
@@ -214,6 +228,16 @@ impl McpSettings {
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
+        #[cfg(target_os = "android")]
+        let text = {
+            if self.token.len() < 16 { return Err("MCP credential unavailable; regenerate locally".into()); }
+            let mut disk = self.clone();
+            disk.token = rustudio_core::android_ffi::encrypt_mcp_token(&self.token)
+                .filter(|v| v.starts_with("keystore-v1:"))
+                .ok_or("Android Keystore unavailable; settings not saved")?;
+            serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?
+        };
+        #[cfg(not(target_os = "android"))]
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         let tmp = file.with_extension("json.tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;

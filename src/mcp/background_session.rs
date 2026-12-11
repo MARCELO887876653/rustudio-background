@@ -60,7 +60,12 @@ impl SessionGrant {
 pub fn allows_tool(name: &str) -> bool {
     matches!(
         name,
-        "session_info" | "get_tree" | "recovery_status" | "play_status" | "bulk_set_properties"
+        "session_info"
+            | "get_tree"
+            | "recovery_status"
+            | "play_status"
+            | "bulk_set_properties"
+            | "cached_viewport_preview"
     )
 }
 
@@ -83,6 +88,7 @@ mod tests {
     fn background_scope_is_explicit() {
         assert!(allows_tool("bulk_set_properties"));
         assert!(allows_tool("recovery_status"));
+        assert!(allows_tool("cached_viewport_preview"));
         for name in [
             "run_luau",
             "open_place",

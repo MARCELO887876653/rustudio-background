@@ -321,6 +321,31 @@ fn call_string(method: &str) -> Option<String> {
     .flatten()
 }
 
+fn call_string_arg(method: &str, arg: &str) -> Option<String> {
+    let m = CString::new(method).ok()?;
+    with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallObjectMethod) else {
+            return None;
+        };
+        let mid = get_mid(env, cls, m.as_ptr(), c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr());
+        if mid.is_null() || clear_exc(env) { return None; }
+        let js = new_jstring(env, arg);
+        if js.is_null() || clear_exc(env) { return None; }
+        let obj = call(env, act, mid, js);
+        delete_local_ref(env, js);
+        if clear_exc(env) { return None; }
+        take_jstring(env, obj as jstring)
+    }).flatten()
+}
+
+pub fn encrypt_mcp_token(token: &str) -> Option<String> {
+    call_string_arg("encryptMcpToken", token)
+}
+
+pub fn decrypt_mcp_token(encoded: &str) -> Option<String> {
+    call_string_arg("decryptMcpToken", encoded)
+}
+
 pub fn safe_insets_dp() -> [f32; 4] {
     with_activity(|env, act, cls| unsafe {
         let (Some(get_mid), Some(call), Some(get_len), Some(get_region)) = (

@@ -332,6 +332,8 @@ pub struct Mcp {
     pub allow_all: bool,
     #[cfg(target_os = "android")]
     background_grant: Option<background_session::SessionGrant>,
+    #[cfg(target_os = "android")]
+    cached_preview: Option<(u64, u64, Instant, ToolResult)>,
     started: bool,
     /// `RUSTUDIO_MCP=<port>`: on for this run whatever the settings say.
     pub(crate) env_port: Option<u16>,
@@ -372,6 +374,8 @@ impl Default for Mcp {
             allow_all: false,
             #[cfg(target_os = "android")]
             background_grant: None,
+            #[cfg(target_os = "android")]
+            cached_preview: None,
             started: false,
             env_port: None,
             #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
@@ -408,6 +412,14 @@ impl Mcp {
             self.settings = McpSettings::load(file.as_deref());
             // A token made now is kept, so the snippet stays valid.
             if let Some(f) = &file {
+                #[cfg(target_os = "android")]
+                if !self.settings.token.is_empty() {
+                    if let Err(e) = self.settings.save(f) {
+                        self.settings.enabled = false;
+                        log::warn!("MCP credential migration failed: {e}");
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
                 if !f.exists() {
                     let _ = self.settings.save(f);
                 }
@@ -468,6 +480,8 @@ impl Mcp {
     }
 
     pub fn wanted(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if self.settings.token.len() < 16 { return false; }
         self.settings.enabled || self.env_port.is_some()
     }
 
@@ -665,7 +679,7 @@ impl Mcp {
 
     fn stop_server(&mut self) {
         #[cfg(target_os = "android")]
-        { self.background_grant = None; }
+        { self.background_grant = None; self.cached_preview = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
@@ -776,7 +790,7 @@ impl crate::app::Editor {
         if self.mcp.background_grant.is_none() { return false; }
         let context = self.background_context();
         let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate(&context));
-        if !valid { self.mcp.background_grant = None; }
+        if !valid { self.mcp.background_grant = None; self.mcp.cached_preview = None; }
         valid
     }
 
@@ -793,7 +807,15 @@ impl crate::app::Editor {
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
         #[cfg(target_os = "android")]
-        self.background_grant_valid();
+        {
+            self.background_grant_valid();
+            if rustudio_core::platform::low_memory()
+                || self.mcp.cached_preview.as_ref().is_some_and(|(id, rev, _, _)|
+                    *id != self.game.doc.id || *rev != self.game.doc.revision)
+            {
+                self.mcp.cached_preview = None;
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         self.mcp.sync_server(ctx);
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]

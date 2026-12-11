@@ -98,6 +98,24 @@ impl Editor {
                     }, Duration::from_secs(20)))
                 }
             }
+            #[cfg(target_os = "android")]
+            "cached_viewport_preview" => {
+                if !self.background_grant_valid() {
+                    Err("Approve a local background session first.".into())
+                } else {
+                    match self.mcp.cached_preview.as_ref() {
+                        Some((id, rev, captured, result)) if *id == self.game.doc.id
+                            && *rev == self.game.doc.revision => {
+                            let mut result = result.clone();
+                            result.content.push(json!({"type":"text","text":format!(
+                                "Cached foreground image, captured {:.1} seconds ago. Not a live render.",
+                                captured.elapsed().as_secs_f64())}));
+                            Ok(result.into())
+                        }
+                        _ => Err("No current cached preview; request viewport_preview in the foreground.".into()),
+                    }
+                }
+            }
             "play_status" => Ok(ToolResult::json(&self.mcp_play_state()).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
@@ -2087,7 +2105,15 @@ impl Editor {
         let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref())
             .and_then(|(r, rs)| r.read_frame(rs));
         match direct {
-            Some((w, h, rgba)) => Some(preview_result(w, h, rgba, ready)),
+            Some((w, h, rgba)) => {
+                let result = preview_result(w, h, rgba, ready);
+                #[cfg(target_os = "android")]
+                if !result.is_error && self.background_grant_valid() {
+                    self.mcp.cached_preview = Some((self.game.doc.id, self.game.doc.revision,
+                        Instant::now(), result.clone()));
+                }
+                Some(result)
+            }
             None => {
                 ctx.request_repaint();
                 None
