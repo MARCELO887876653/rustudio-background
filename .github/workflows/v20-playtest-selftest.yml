@@ -37,6 +37,7 @@ jobs:
           ref: ${{ inputs.target_ref }}
       - name: Add QA-only right-click assertion to the Play harness
         run: |
+          mkdir -p artifacts
           python3 - <<'PY'
           p = "src/selftest.rs"
           with open(p, encoding="utf-8") as f:
