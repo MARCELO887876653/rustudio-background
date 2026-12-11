@@ -59,11 +59,21 @@ impl SessionGrant {
     }
 }
 
-// Keep the initial background scope narrow: no arbitrary scripts, filesystem
-// writes, model import, input, cloud writes or rendering.
+// Keep background scope explicit: no arbitrary scripts, input, cloud writes
+// or live rendering. Script-free model import and revision-bound cached previews
+// are allowed only inside an explicitly approved local edit session.
 pub fn allows_tool(name: &str, playing: bool) -> bool {
     if playing {
-        return matches!(name, "session_info" | "play_status" | "read_output");
+        return matches!(
+            name,
+            "session_info"
+                | "play_status"
+                | "read_output"
+                | "stop"
+                | "screenshot"
+                | "viewport_preview"
+                | "cached_viewport_preview"
+        );
     }
     matches!(
         name,
@@ -71,8 +81,26 @@ pub fn allows_tool(name: &str, playing: bool) -> bool {
             | "get_tree"
             | "recovery_status"
             | "play_status"
-            | "bulk_set_properties"
+            | "get_properties"
+            | "get_source"
+            | "grep_scripts"
+            | "read_output"
+            | "checkpoint_list"
+            | "checkpoint_create"
+            | "checkpoint_restore"
+            | "insert_model"
+            | "create_instance"
+            | "clone_instance"
+            | "move_instance"
+            | "set_source"
+            | "screenshot"
+            | "viewport_preview"
             | "cached_viewport_preview"
+            | "set_properties"
+            | "bulk_set_properties"
+            | "delete_instances"
+            | "undo"
+            | "redo"
     )
 }
 
@@ -97,11 +125,33 @@ mod tests {
         assert!(allows_tool("bulk_set_properties", false));
         assert!(allows_tool("recovery_status", false));
         assert!(allows_tool("cached_viewport_preview", false));
+        assert!(allows_tool("screenshot", false));
+        assert!(allows_tool("viewport_preview", false));
+        for name in [
+            "checkpoint_list",
+            "checkpoint_create",
+            "checkpoint_restore",
+            "insert_model",
+            "create_instance",
+            "clone_instance",
+            "move_instance",
+            "set_source",
+            "set_properties",
+            "delete_instances",
+            "undo",
+            "redo",
+        ] {
+            assert!(
+                allows_tool(name, false),
+                "{name} should be allowed in an approved local edit session"
+            );
+        }
         for name in [
             "run_luau",
+            "play",
             "open_place",
             "send_input",
-            "screenshot",
+            "ui_action",
             "upload_asset",
             "unknown",
         ] {
@@ -117,9 +167,26 @@ mod tests {
         assert!(grant.validate(&ctx));
         assert!(allows_tool("read_output", true));
         assert!(allows_tool("play_status", true));
+        assert!(allows_tool("stop", true));
+        assert!(allows_tool("screenshot", true));
+        assert!(allows_tool("viewport_preview", true));
+        assert!(allows_tool("cached_viewport_preview", true));
         assert!(!allows_tool("bulk_set_properties", true));
         assert!(!allows_tool("run_luau", true));
         assert!(!allows_tool("send_input", true));
+        assert!(!allows_tool("play", true));
+        assert!(!allows_tool("undo", true));
+        for name in [
+            "checkpoint_restore",
+            "insert_model",
+            "set_source",
+            "delete_instances",
+        ] {
+            assert!(
+                !allows_tool(name, true),
+                "{name} must not edit the Play DataModel in background"
+            );
+        }
         ctx.play_document_id = Some(43);
         assert!(!grant.validate(&ctx));
         ctx.play_document_id = Some(42);

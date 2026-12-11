@@ -974,7 +974,11 @@ impl crate::app::Editor {
         }
         let dry = def.name == "apply_project" && job.args.get("dry_run").and_then(|d| d.as_bool()).unwrap_or(true);
         let writes = def.write && !dry;
-        let ask = !self.mcp.allow_all
+        #[cfg(target_os = "android")]
+        let background_preapproved = self.app_suspended && self.mcp.background_grant.is_some();
+        #[cfg(not(target_os = "android"))]
+        let background_preapproved = false;
+        let ask = !background_preapproved && !self.mcp.allow_all
             && match s.confirm {
                 Confirm::Never => false,
                 Confirm::Live => writes && (live_write || def.group == Group::Live),

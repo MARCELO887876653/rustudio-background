@@ -12,6 +12,7 @@ concurrency:
   group: v19-diagnostic-apk
   cancel-in-progress: false
 env:
+  ANDROID_VERSION_CODE: "1004016"
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -59,6 +60,13 @@ jobs:
           test -n "$apk"
           "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" > /tmp/apk-badging
           grep -F "package: name='$expected_package'" /tmp/apk-badging
+          version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" /tmp/apk-badging)
+          test -n "$version_code"
+          if [ "$version_code" -le 1004015 ]; then
+            echo "versionCode $version_code must exceed installed V18 1004015" >&2
+            exit 1
+          fi
+          echo "Verified versionCode=$version_code > 1004015"
           if [ "${{ inputs.isolated_qa }}" = "true" ]; then
             grep -F "application-label:'RuStudio V19 QA'" /tmp/apk-badging
             if grep -F "android.permission.REQUEST_INSTALL_PACKAGES" /tmp/apk-badging; then

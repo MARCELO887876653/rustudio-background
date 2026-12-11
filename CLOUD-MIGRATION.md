@@ -1,26 +1,59 @@
 # RuStudio Background — cloud migration
 
-Status: bootstrap only. Upstream v0.10.4, commit 3a2451053f0f9ad53fabc99cb82fa96d197a3f7f.
-This branch is NOT the installed V18 or a V19 release.
+Status: V19 mobile migration in progress; NOT V18-equivalent and NOT a releasable update.
+Upstream v0.10.4, commit 3a2451053f0f9ad53fabc99cb82fa96d197a3f7f.
+The original V18 source patch is still missing from this phone:
+Documents/RuStudioBackground/checks/v18/v18-integrated.patch was previously
+located on the Windows PC. The V18 APK itself is present in Android Downloads.
+
+Verified V18 baseline:
+- File: Download/RuStudio-V18-arm64-signed.apk
+- SHA-256: af24f4819f6e326525a3c24cedcdd0451591c2736424cacac87f564fca4fb50f
+- Package: io.github.rippelz.rustudio
+- Version: 0.10.4-v18, versionCode 1004015
+- V2 signing certificate SHA-256:
+  dcd87dc6a78746efccc91687441358fc3e662f67dd070781780513f638b0a56e
+
+The V18 APK and certificate can verify identity, but cannot recreate its private
+signing key. No .jks, .keystore, .p12 or .pfx was found in the searched
+phone storage (/sdcard, /storage/emulated/0, Termux $HOME). The separate
+V2.1 experimental pilot keystore/password is not the V18 signing key.
+
+Reconstructed in this branch (not proof of parity with the missing 25-change patch):
+- Recovery integrity, background autosave polling, reconnect/keepalive retry.
+- Bounded local bulk property edits with validation and one undo-history step.
+- Immutable local checkpoints, list and safe restore-as-unsaved-copy.
+- Explicit no-timeout in-memory Android local-session grant bound to document,
+  Play DataModel and MCP token; invalid context revokes it.
+- Background tree/property/source/output reads, scoped local edits, Undo/Redo,
+  and script-free model import with size/RAM checks.
+- Foreground viewport capture cached for the same document revision; background
+  requests return that cached image only, clearly labelled as not live.
+- MCP bearer-token and private account vault encryption using Android Keystore.
+- Isolated V19 QA package with separate application ID and debug signing.
+
+Still missing or not proven:
+- Reconciliation against the original 25-change V18 source patch.
+- Any V18-specific background input/Playtest behavior not present in upstream.
+- Live GPU rendering or live screenshot capture while Android is suspended.
+- Full Cargo/ARM64 build and Android runtime tests for the latest source.
+- A production APK signed by the exact V18 private key and a real in-place
+  upgrade/data-retention test.
+
+Never install the diagnostic/isolated QA APK over V18. Never uninstall V18 or
+clear its app data as a workaround. A definitive update requires the original
+V18 private keystore and its password to be supplied through GitHub Actions
+Secrets (not chat or repository files), then certificate/package/version
+checks and an on-device in-place upgrade test.
 
 Recovered from the previous verified Windows build procedure:
 - Explicit C++ shared runtime dependency in the Android cdylib build.
 - Retain upstream no-undefined and 16 KiB ELF alignment checks.
 - Use 16 KiB APK zip alignment.
 
-Pending: retrieve the original V18 integrated patch from the PC:
-Documents/RuStudioBackground/checks/v18/v18-integrated.patch.
-The 25 custom source changes (including scoped background grants, checkpoints,
-bulk edits, local preview, input, and encrypted storage) are not present yet.
-Compare the patch against this branch, avoid duplicate linker flags, run the
-six policy tests and a full Android build, then test on the physical device.
-
-The original Android Actions workflow is manually triggered. It generates a
-debug-signed APK; this cannot update an existing V18 signed by a different key.
-Do not uninstall or erase existing app data. Do not upload signing keys,
-passwords, MCP tokens or local credentials to this repository. The release
-signing process needs a separately authorized secure setup.
-
+The Android Actions diagnostic workflow uses a temporary debug key and is not
+a production release workflow. Its successful build proves packaging only, not
+V18 signature compatibility or complete feature parity.
 The branch is named background to avoid automatic main-branch CI on pushes.
 Preserve upstream license and attribution. Keep the repository private.
 
@@ -86,7 +119,7 @@ Preserve upstream license and attribution. Keep the repository private.
 
 ## Manual reconstruction round 2 — named checkpoints
 - Added checkpoint_create/list/restore through existing Places permissions. Immutable local place snapshots, no arbitrary path, 20 entries max, 64 MiB each. Foreground only, no live/cloud/project-linked places. Restore refuses dirty current places and decodes first, installs unsaved copy, never intentionally overwrites checkpoint. Mobile memory gate: 1024 MiB available; storage is not encrypted by this feature.
-- Three actual filesystem tests passed on Termux (immutability/path validation, incomplete/limit cases, symlink rejection); six isolated session-policy tests passed again. Rust syntax parsed; full workspace compile and Android restoration test remain pending. No V18 original patch or compatible release signing key available on the phone.
+- Three actual filesystem tests passed on Termux (immutability/path validation, incomplete/limit cases, symlink rejection); eight isolated session-policy tests pass. Approved background local sessions now support checkpoint create/list/restore, subject to the existing local-place, clean-document and memory gates. Full workspace compile and Android restoration test remain pending. No V18 original patch or compatible release signing key available on the phone.
 
 ## Manual reconstruction round 3 — native preview and play status
 - Added `viewport_preview`: reads the app's own 3D render target in foreground only, bounded to 640 pixels on either axis, no file writes or OS screen capture. Cancels if the document changes, MCP/read permission is unavailable, or the app suspends. Existing full screenshot retained.
@@ -94,8 +127,8 @@ Preserve upstream license and attribution. Keep the repository private.
 - Rust parsing and 53 unique tool definitions verified. Preview regression test added to manual workspace CI; not yet executed locally. Full runtime and release signing remain blocked.
 
 ## Manual reconstruction round 4 — scoped Android background session and import review
-- Wired in-memory, no fixed duration background authorization to Android permissions UI and MCP dispatch. Explicit local approval, authenticated transport, local edit document, visible service and unlocked interactive device required; invalid context revokes approval. Only session/tree/recovery/play status and bounded bulk edit requests are allowed in suspended mode, existing group and confirmation checks retained. Background writes requiring another confirmation are rejected rather than silently accepted. This does not reproduce the original V18 Playtest/rendering background implementation; no GPU readbacks were enabled without a surface.
-- Added model import preview, script count and explicit script opt-in parameter, 64 MiB file cap, regular file and extension validation, mobile RAM check. Import remains foreground only. These are design decisions, not measured mobile performance improvements.
+- Wired in-memory, no fixed duration background authorization to Android permissions UI and MCP dispatch. Explicit local approval, authenticated transport, local edit document, visible service and unlocked interactive device required; invalid context revokes approval. Suspended edit mode now permits a strict allowlist of local reads, checkpoint operations, script-free model import, bounded edits and Undo/Redo. Play mode remains separately bound to its DataModel and permits status/Output reads, stop and revision-bound cached previews only. Existing tool-group checks remain; approved local grant is the explicit background consent. No arbitrary Luau, input, cloud writes or live GPU readbacks.
+- Added model import preview, script count and explicit script opt-in parameter, 64 MiB file cap, regular file and extension validation, mobile RAM check. Background import is limited to script-free models; script-bearing models still require foreground review. These are design decisions, not measured mobile performance improvements.
 - Seven standalone scope tests and three checkpoint storage tests passed on Termux; Rust parsing and diff checks passed. Full Android JNI/build/runtime verification, background screenshot/Playtest, encrypted credential migration, original feature parity and release signature still pending.
 
 ## Manual reconstruction round 5 — protected MCP token and bounded cached preview
@@ -105,7 +138,7 @@ Preserve upstream license and attribution. Keep the repository private.
 
 ## Manual reconstruction round 6 — separate local Playtest observation
 - Background approval now binds to both the saved edit document and current Play DataModel; start/stop or replacement revokes approval. Explicit local approval while playing permits status and Output reads only. No remote input or arbitrary script evaluation was enabled while suspended. Upstream already implements a CPU-only hidden simulation tick; added a memory-pressure delay on Android. Eight isolated session tests passed; Android runtime and live background GPU rendering remain unverified.
-- Original V18 source/patch and signing material remain inaccessible (Windows offline). This branch cannot be declared V18-equivalent.
+- Original V18 source/patch and private signing material remain unavailable on the phone. The V18 APK and its public certificate fingerprint are verified, but the private key is not recoverable from an APK. This branch cannot be declared V18-equivalent.
 
 ## Manual reconstruction round 7 — Android private credential vault
 - Android private account store now seals entries with a separate non-exportable Android Keystore AES-256-GCM key and entry-name authenticated data. Existing private store files migrate on read, only returning the data after an atomic sealed replacement. Failure leaves the original entry intact; no plaintext write fallback. No MCP credential-export tools added. The MCP token remains protected by its separate key. User-supplied import files are not migrated or deleted.

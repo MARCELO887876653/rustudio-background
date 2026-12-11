@@ -62,6 +62,24 @@ fn class_exists(class: &str) -> bool {
 }
 
 impl Editor {
+    #[cfg(target_os = "android")]
+    fn mcp_cached_preview_result(&mut self) -> R<ToolResult> {
+        if !self.background_grant_valid() {
+            return Err("Approve a local background session first.".into());
+        }
+        let Some((id, revision, captured, mut result)) = self.mcp.cached_preview.clone() else {
+            return Err("No foreground preview is cached. Capture one before switching apps.".into());
+        };
+        if id != self.game.doc.id || revision != self.game.doc.revision {
+            self.mcp.cached_preview = None;
+            return Err("Cached preview is stale because the document changed.".into());
+        }
+        result.content.push(json!({"type":"text","text":format!(
+            "Cached foreground image, captured {:.1} seconds ago. Not a live background render.",
+            captured.elapsed().as_secs_f64())}));
+        Ok(result)
+    }
+
     pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
             "session_info" => Ok(self.mcp_session_info().into()),
@@ -75,20 +93,58 @@ impl Editor {
             "get_bytecode" => self.mcp_get_bytecode(a).map(Into::into),
             "grep_scripts" => self.mcp_grep(a).map(Into::into),
             "read_output" => Ok(self.mcp_read_output(a).into()),
-            "screenshot" => Ok(Step::Wait(
-                Op::Shot {
-                    preview_doc: None,
-                    save: s(a, "path").map(PathBuf::from),
-                    requested: false,
-                    settled: false,
-                    asked: Instant::now(),
-                    #[cfg(target_arch = "wasm32")]
-                    readback: None,
-                },
-                Duration::from_secs(40),
-            )),
+            "screenshot" => {
+                #[cfg(target_os = "android")]
+                if self.app_suspended {
+                    if s(a, "path").is_some() {
+                        Err("Saving a screenshot to a file requires the foreground; background returns only the cached preview.".into())
+                    } else {
+                        self.mcp_cached_preview_result().map(Into::into)
+                    }
+                } else {
+                    Ok(Step::Wait(
+                        Op::Shot {
+                            preview_doc: None,
+                            save: s(a, "path").map(PathBuf::from),
+                            requested: false,
+                            settled: false,
+                            asked: Instant::now(),
+                            #[cfg(target_arch = "wasm32")]
+                            readback: None,
+                        },
+                        Duration::from_secs(40),
+                    ))
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    Ok(Step::Wait(
+                        Op::Shot {
+                            preview_doc: None,
+                            save: s(a, "path").map(PathBuf::from),
+                            requested: false,
+                            settled: false,
+                            asked: Instant::now(),
+                            #[cfg(target_arch = "wasm32")]
+                            readback: None,
+                        },
+                        Duration::from_secs(40),
+                    ))
+                }
+            },
             #[cfg(not(target_arch = "wasm32"))]
             "viewport_preview" => {
+                #[cfg(target_os = "android")]
+                if self.app_suspended {
+                    self.mcp_cached_preview_result().map(Into::into)
+                } else if self.start.visible || self.place_loading() {
+                    Err("Open a visible place to capture a preview.".into())
+                } else {
+                    Ok(Step::Wait(Op::Shot {
+                        preview_doc: Some(self.game.doc.id), save: None, requested: false,
+                        settled: false, asked: Instant::now(),
+                    }, Duration::from_secs(20)))
+                }
+                #[cfg(not(target_os = "android"))]
                 if self.app_suspended || self.start.visible || self.place_loading() {
                     Err("Open a visible place to capture a preview.".into())
                 } else {
@@ -99,23 +155,7 @@ impl Editor {
                 }
             }
             #[cfg(target_os = "android")]
-            "cached_viewport_preview" => {
-                if !self.background_grant_valid() {
-                    Err("Approve a local background session first.".into())
-                } else {
-                    match self.mcp.cached_preview.as_ref() {
-                        Some((id, rev, captured, result)) if *id == self.game.doc.id
-                            && *rev == self.game.doc.revision => {
-                            let mut result = result.clone();
-                            result.content.push(json!({"type":"text","text":format!(
-                                "Cached foreground image, captured {:.1} seconds ago. Not a live render.",
-                                captured.elapsed().as_secs_f64())}));
-                            Ok(result.into())
-                        }
-                        _ => Err("No current cached preview; request viewport_preview in the foreground.".into()),
-                    }
-                }
-            }
+            "cached_viewport_preview" => self.mcp_cached_preview_result().map(Into::into),
             "play_status" => Ok(ToolResult::json(&self.mcp_play_state()).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
@@ -964,9 +1004,6 @@ impl Editor {
             Some(p) => self.mcp_resolve(p)?,
             None => self.game.doc.workspace().ok_or("no Workspace")?,
         };
-        if self.app_suspended {
-            return Err("Model import requires the foreground editor.".into());
-        }
         if !file.extension().and_then(|v| v.to_str())
             .is_some_and(|v| v.eq_ignore_ascii_case("rbxm") || v.eq_ignore_ascii_case("rbxmx"))
         {
@@ -997,6 +1034,9 @@ impl Editor {
         if flag(a, "dry_run", false) {
             return Ok(ToolResult::json(&json!({"dry_run":true,"instances":count,
                 "script_instances":scripts,"bytes":bytes.len()})));
+        }
+        if self.app_suspended && scripts > 0 {
+            return Err("Background model import accepts script-free models only. Review script-bearing models in the foreground.".into());
         }
         if scripts > 0 && !flag(a, "allow_scripts", false) {
             return Err(format!("Model contains {scripts} script instances. Review before explicitly importing scripts."));
@@ -1201,10 +1241,14 @@ impl Editor {
                 .map(|(id, size)| json!({"id":id,"bytes":size})).collect::<Vec<_>>() })));
         }
         self.mcp_writable()?;
-        if self.app_suspended || self.start.visible || self.mcp_is_live()
+        #[cfg(target_os = "android")]
+        let approved_background = self.app_suspended && self.mcp.background_grant.is_some();
+        #[cfg(not(target_os = "android"))]
+        let approved_background = false;
+        if (self.app_suspended && !approved_background) || self.start.visible || self.mcp_is_live()
             || self.game.doc.cloud.is_some() || self.project.is_some()
         {
-            return Err("Checkpoints require an open local place in the foreground.".into());
+            return Err("Checkpoints require an approved local place session.".into());
         }
         if self.game.doc.kind != rustudio_core::doc::DocKind::Place {
             return Err("Only place checkpoints are supported.".into());
