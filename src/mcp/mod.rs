@@ -699,7 +699,7 @@ impl Mcp {
 
     fn stop_server(&mut self) {
         #[cfg(target_os = "android")]
-        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.background_play_active = false; self.cached_preview = None; }
+        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.cached_preview = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;

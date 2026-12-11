@@ -1205,12 +1205,11 @@ impl Editor {
                 _ => {}
             }
         }
-        self.mcp.background_play_active = true;
         let mut keys = self.mcp.background_play_keys.clone();
         keys.extend(taps);
         keys.sort_by_key(|key| format!("{key:?}"));
         keys.dedup();
-        Some(keys)
+        (!keys.is_empty()).then_some(keys)
     }
 
     #[cfg(target_os = "android")]
