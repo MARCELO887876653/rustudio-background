@@ -81,10 +81,10 @@ Present or reconstructed in `v19-manual-migration`:
 Still missing or not proven equivalent to V18:
 - Original `v18-integrated.patch` (25 changes) and complete file-by-file parity.
 - Experimental live world capture and live remote GPU preview while suspended.
-- Full V18 Playtest input parity: movement-only keys are reconstructed behind
-  `local_play_input_authorized`, but mouse movement, wheel and normalized
-  `world_click` remain disabled. No physical Samsung test has confirmed the
-  new hidden-key injection yet.
+- Background Playtest now reconstructs bounded movement keys, relative mouse
+  motion, wheel and normalized world_click behind separate in-memory opt-ins.
+  Arbitrary pixel clicks and text remain disabled in background. Physical
+  Samsung runtime validation of these hidden input paths is still pending.
 - Physical Samsung runtime tests for staged import, remote row selection,
   checkpoint tamper rejection, Keystore crypto and data retention. CI source
   tests/builds are not substitutes for those device tests.

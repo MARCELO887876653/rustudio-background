@@ -7,6 +7,7 @@ pub struct BackgroundPermissions {
     pub staged_visual_import: bool,
     pub experimental_remote_preview: bool,
     pub local_play_input_authorized: bool,
+    pub local_play_pointer_authorized: bool,
     pub private_recovery_export: bool,
 }
 
@@ -81,7 +82,9 @@ pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions
             "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
                 permissions.experimental_remote_preview
             }
-            "send_input" => permissions.local_play_input_authorized,
+            "send_input" => {
+                permissions.local_play_input_authorized || permissions.local_play_pointer_authorized
+            }
             _ => false,
         };
     }
@@ -132,6 +135,7 @@ mod tests {
                 staged_visual_import: true,
                 experimental_remote_preview: true,
                 local_play_input_authorized: false,
+                local_play_pointer_authorized: false,
                 private_recovery_export: false,
             },
         }
@@ -207,6 +211,10 @@ mod tests {
         play_input.local_play_input_authorized = true;
         assert!(allows_tool("send_input", true, play_input));
         assert!(!allows_tool("send_input", false, play_input));
+        let mut play_pointer = ctx.permissions;
+        play_pointer.local_play_pointer_authorized = true;
+        assert!(allows_tool("send_input", true, play_pointer));
+        assert!(!allows_tool("send_input", false, play_pointer));
         assert!(allows_tool("stop", true, ctx.permissions));
         assert!(allows_tool("screenshot", true, ctx.permissions));
         assert!(allows_tool("viewport_preview", true, ctx.permissions));
@@ -233,6 +241,17 @@ mod tests {
         ctx.play_document_id = Some(43);
         assert!(!grant.validate(&ctx));
         ctx.play_document_id = Some(42);
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn changing_pointer_permission_revokes_existing_play_grant() {
+        let mut ctx = context();
+        ctx.play_document_id = Some(42);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        ctx.permissions.local_play_pointer_authorized = true;
+        assert!(!grant.validate(&ctx));
         assert!(!grant.validate(&ctx));
     }
 

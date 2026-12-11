@@ -308,9 +308,9 @@ impl Editor {
         let no_ui = self.harness.run.no_ui;
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         #[cfg(target_os = "android")]
-        if let Some(keys) = self.mcp_background_play_input() {
+        if let Some(events) = self.mcp_background_play_input() {
             self.with_game_host(|game, host| {
-                game.play_tick_hidden_with_keys(dt, host, no_ui, &keys)
+                game.play_tick_hidden_with_events(dt, host, no_ui, &events)
             });
             self.teleport_tick();
             self.finish_stopped_plugin_playtest();

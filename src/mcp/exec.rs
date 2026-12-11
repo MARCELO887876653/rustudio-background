@@ -1159,12 +1159,14 @@ impl Editor {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn mcp_background_play_input(&mut self) -> Option<Vec<egui::Key>> {
+    pub(crate) fn mcp_background_play_input(&mut self) -> Option<Vec<egui::Event>> {
+        let key_allowed = self.mcp.background_permissions.local_play_input_authorized;
+        let pointer_allowed = self.mcp.background_permissions.local_play_pointer_authorized;
         if !self.app_suspended
             || self.game.play.is_none()
             || rustudio_core::platform::low_memory()
             || !self.background_grant_valid()
-            || !self.mcp.background_permissions.local_play_input_authorized
+            || (!key_allowed && !pointer_allowed)
         {
             self.mcp.background_play_keys.clear();
             self.mcp.background_play_active = false;
@@ -1180,7 +1182,15 @@ impl Editor {
             return None;
         };
         use crate::app::HarnessAction as H;
+        let viewport = self.game.viewport_rect;
         let mut taps = Vec::new();
+        let mut events = Vec::new();
+        let mut wheel_budget = 20.0_f32;
+        let mut mouse_dx_total = 0.0_f32;
+        let mut mouse_dy_total = 0.0_f32;
+        if !key_allowed {
+            self.mcp.background_play_keys.clear();
+        }
         let mut i = 0;
         while i < self.harness.run.input.actions.len() {
             if self.harness.run.input.actions[i].0 > now {
@@ -1190,7 +1200,7 @@ impl Editor {
             let (_, action) = self.harness.run.input.actions.remove(i);
             match action {
                 H::KeyState(key, mods, true)
-                    if mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                    if key_allowed && mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
                 {
                     if !self.mcp.background_play_keys.contains(&key) {
                         self.mcp.background_play_keys.push(key);
@@ -1200,11 +1210,57 @@ impl Editor {
                     self.mcp.background_play_keys.retain(|held| *held != key);
                 }
                 H::Key(key, mods)
-                    if mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                    if key_allowed && mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
                 {
                     taps.push(key);
                 }
-                // Background Play deliberately drops any stale non-key event.
+                H::WorldClick(u, v) if pointer_allowed => {
+                    if let Some(target) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
+                        let pos = if self.game.lock_center_held() && viewport.is_positive() {
+                            viewport.center()
+                        } else {
+                            target
+                        };
+                        events.push(egui::Event::PointerMoved(pos));
+                        for pressed in [true, false] {
+                            events.push(egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                }
+                H::Wheel(n, _)
+                    if pointer_allowed
+                        && viewport.is_positive()
+                        && n.is_finite()
+                        && n.abs() <= wheel_budget =>
+                {
+                    wheel_budget -= n.abs();
+                    events.push(egui::Event::PointerMoved(viewport.center()));
+                    events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, n),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                    });
+                }
+                H::MouseMotion(dx, dy)
+                    if pointer_allowed
+                        && dx.is_finite()
+                        && dy.is_finite()
+                        && dx.abs() <= 512.0
+                        && dy.abs() <= 512.0
+                        && mouse_dx_total.abs() + dx.abs() <= 2048.0
+                        && mouse_dy_total.abs() + dy.abs() <= 2048.0 =>
+                {
+                    mouse_dx_total += dx;
+                    mouse_dy_total += dy;
+                    events.push(egui::Event::MouseMoved(egui::vec2(dx, dy)));
+                }
+                // Background Play deliberately drops all unapproved/stale events.
                 _ => {}
             }
         }
@@ -1212,7 +1268,14 @@ impl Editor {
         keys.extend(taps);
         keys.sort_by_key(|key| format!("{key:?}"));
         keys.dedup();
-        (!keys.is_empty()).then_some(keys)
+        events.extend(keys.into_iter().map(|key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        (!events.is_empty()).then_some(events)
     }
 
     #[cfg(target_os = "android")]
@@ -1339,7 +1402,7 @@ impl Editor {
         #[cfg(not(target_os = "android"))]
         let background = false;
         if background && steps.len() > MAX_BACKGROUND_STEPS {
-            return Err(format!("Background Playtest accepts at most {MAX_BACKGROUND_STEPS} movement-key steps."));
+            return Err(format!("Background Playtest accepts at most {MAX_BACKGROUND_STEPS} bounded input steps."));
         }
         let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         if !now.is_finite() {
@@ -1358,8 +1421,10 @@ impl Editor {
                 let (key, mods) = rustudio_player::run_harness::parse_harness_key(k)
                     .ok_or_else(|| bad(&format!("{k:?} isn't a supported key name")))?;
                 #[cfg(target_os = "android")]
-                if background && (mods != egui::Modifiers::NONE || !is_background_movement_key(key)) {
-                    return Err(bad("background Playtest accepts only W/A/S/D, arrow keys and Space without modifiers"));
+                if background && (!self.mcp.background_permissions.local_play_input_authorized
+                    || mods != egui::Modifiers::NONE || !is_background_movement_key(key))
+                {
+                    return Err(bad("movement keys require their separate opt-in and must be W/A/S/D, arrows or Space without modifiers"));
                 }
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
@@ -1378,7 +1443,7 @@ impl Editor {
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
                 #[cfg(target_os = "android")]
                 if background {
-                    return Err(bad("background Playtest movement-only mode does not support clicks or world_click"));
+                    return Err(bad("background Playtest does not accept arbitrary pixel clicks; use normalized world_click with the separate pointer opt-in"));
                 }
                 let v: Vec<f64> = xy.iter().filter_map(|x| x.as_f64()).collect();
                 let [x, y] = v[..] else { return Err(bad("click must be [x, y]")) };
@@ -1386,10 +1451,26 @@ impl Editor {
                     return Err(bad("click coordinates must be finite and within +/-8192 pixels"));
                 }
                 out.push((at, H::Click(x as f32, y as f32)));
+            } else if let Some(uv) = st.get("world_click").and_then(|c| c.as_array()) {
+                #[cfg(target_os = "android")]
+                if background && !self.mcp.background_permissions.local_play_pointer_authorized {
+                    return Err(bad("normalized world_click requires the separate background pointer opt-in"));
+                }
+                let [u, v] = uv.as_slice() else {
+                    return Err(bad("world_click must be [u, v] normalized from 0 to 1"));
+                };
+                let u = u.as_f64().ok_or_else(|| bad("world_click u must be a number"))?;
+                let v = v.as_f64().ok_or_else(|| bad("world_click v must be a number"))?;
+                let u = u as f32;
+                let v = v as f32;
+                if rustudio_player::run_harness::world_click_position(self.game.viewport_rect, u, v).is_none() {
+                    return Err(bad("world_click requires a visible game viewport and normalized coordinates from 0 to 1"));
+                }
+                out.push((at, H::WorldClick(u, v)));
             } else if let Some(t) = s(st, "type") {
                 #[cfg(target_os = "android")]
                 if background {
-                    return Err(bad("background Playtest movement-only mode does not support typing"));
+                    return Err(bad("background Playtest does not support text input"));
                 }
                 if t.len() > 512 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                     return Err(bad("type is limited to 512 bytes and printable text"));
@@ -1397,8 +1478,8 @@ impl Editor {
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {
                 #[cfg(target_os = "android")]
-                if background {
-                    return Err(bad("background Playtest movement-only mode does not support mouse wheel"));
+                if background && !self.mcp.background_permissions.local_play_pointer_authorized {
+                    return Err(bad("background Playtest wheel input requires the separate pointer opt-in"));
                 }
                 if !n.is_finite() || n.abs() > 20.0 {
                     return Err(bad("wheel must be within +/-20 notches"));
@@ -1406,8 +1487,8 @@ impl Editor {
                 out.push((at, H::Wheel(n as f32, None)));
             } else if let Some(m) = st.get("move").and_then(|c| c.as_array()) {
                 #[cfg(target_os = "android")]
-                if background {
-                    return Err(bad("background Playtest movement-only mode does not support mouse motion"));
+                if background && !self.mcp.background_permissions.local_play_pointer_authorized {
+                    return Err(bad("background Playtest mouse motion requires the separate pointer opt-in"));
                 }
                 let v: Vec<f64> = m.iter().filter_map(|x| x.as_f64()).collect();
                 let [dx, dy] = v[..] else { return Err(bad("move must be [dx, dy]")) };
@@ -1416,7 +1497,7 @@ impl Editor {
                 }
                 out.push((at, H::MouseMotion(dx as f32, dy as f32)));
             } else {
-                return Err(bad("each step needs key, click, type, wheel or move"));
+                return Err(bad("each step needs key, click, world_click, type, wheel or move"));
             }
             until = until.max(at);
         }

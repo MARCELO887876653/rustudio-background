@@ -29,6 +29,8 @@ jobs:
         run: cargo test --locked --lib mcp::staged_import::tests
       - name: Test remote Explorer frame expiry and revision binding
         run: cargo test --locked --lib mcp::remote_view::tests
+      - name: Test normalized Play viewport click mapping
+        run: cargo test --locked -p rustudio-player --lib run_harness::tests::normalized_world_click_maps_inside_viewport_and_rejects_invalid_coordinates
       - name: Test reconstructed bulk property planning and undo
         run: cargo test --locked --lib mcp::exec::tests::bulk_properties_validate_all_and_share_one_undo_step
       - name: Test MCP schema consistency

@@ -189,7 +189,7 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends bounded keyboard and mouse input to a local Playtest. Foreground: key/hold, click [x,y], type, wheel or move. In an explicitly approved Android background Playtest, only movement keys (W/A/S/D, arrows and Space) are accepted; no clicks, text, wheel or mouse motion. Bounded to 128 foreground steps / 16 background steps, 30-second action window and 10-second key holds.",
+        "Sends bounded input to a local Playtest. Foreground: key/hold, click [x,y], normalized world_click [u,v], type, wheel or move. Android background: movement keys require their own opt-in; wheel, relative mouse motion and normalized world_click require a separate pointer opt-in. Arbitrary clicks and text are never accepted in background. Bounded to 128 foreground / 16 background steps, 30-second action window and 10-second key holds.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
     tool!("set_camera", Play, true, false,
         "Moves the editor camera (edit mode or the server view): position [x, y, z], yaw and pitch in degrees, optional vertical fov.",

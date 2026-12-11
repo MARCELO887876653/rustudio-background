@@ -610,6 +610,8 @@ impl RunHarness {
 #[derive(Debug, Clone)]
 pub enum HarnessAction {
     Click(f32, f32),
+    /// A click at normalized coordinates inside the 3D game viewport.
+    WorldClick(f32, f32),
     Key(egui::Key, egui::Modifiers),
     /// A key held down (true) or let go (false): `--key [MOD+]NAME@S:HOLD`.
     KeyState(egui::Key, egui::Modifiers, bool),
@@ -645,6 +647,25 @@ pub enum HarnessAction {
     UiButton(f32, f32, bool),
     /// Modifiers held from now on (`--ldrag alt+…`).
     Mods(egui::Modifiers),
+}
+
+pub fn world_click_position(
+    viewport: egui::Rect,
+    u: f32,
+    v: f32,
+) -> Option<egui::Pos2> {
+    let size = viewport.size();
+    if !viewport.is_positive()
+        || size.x < 1.0
+        || size.y < 1.0
+        || !u.is_finite()
+        || !v.is_finite()
+        || !(0.0..=1.0).contains(&u)
+        || !(0.0..=1.0).contains(&v)
+    {
+        return None;
+    }
+    Some(viewport.min + egui::vec2(0.5, 0.5) + (size - egui::vec2(1.0, 1.0)) * egui::vec2(u, v))
 }
 
 pub fn parse_harness_key(spec: &str) -> Option<(egui::Key, egui::Modifiers)> {
@@ -897,6 +918,22 @@ impl HarnessInput {
             let (_, a) = self.actions.remove(i);
             match a {
                 HarnessAction::Luau(..) | HarnessAction::LuauClient(..) => {}
+                HarnessAction::WorldClick(u, v) => {
+                    if let Some(target) = world_click_position(vp, u, v) {
+                        let p = if locked { held_at } else { target };
+                        if !locked {
+                            raw.events.push(egui::Event::PointerMoved(p));
+                        }
+                        for pressed in [true, false] {
+                            raw.events.push(egui::Event::PointerButton {
+                                pos: p,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                    }
+                }
                 HarnessAction::Click(x, y) => {
                     let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
                     if !locked {
@@ -1117,7 +1154,24 @@ pub fn frame_grid(dt: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_show_core_gui;
+    use super::{resolve_show_core_gui, world_click_position};
+    use egui::{pos2, vec2, Rect};
+
+    #[test]
+    fn normalized_world_click_maps_inside_viewport_and_rejects_invalid_coordinates() {
+        let viewport = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        assert_eq!(world_click_position(viewport, 0.0, 0.0), Some(pos2(100.5, 50.5)));
+        assert_eq!(world_click_position(viewport, 0.5, 0.5), Some(pos2(300.0, 150.0)));
+        assert_eq!(world_click_position(viewport, 1.0, 1.0), Some(pos2(499.5, 249.5)));
+        assert_eq!(world_click_position(viewport, -0.01, 0.5), None);
+        assert_eq!(world_click_position(viewport, 0.5, 1.01), None);
+        assert_eq!(world_click_position(viewport, f32::NAN, 0.5), None);
+        assert_eq!(world_click_position(Rect::NOTHING, 0.5, 0.5), None);
+        assert_eq!(
+            world_click_position(Rect::from_min_size(pos2(0.0, 0.0), vec2(0.5, 10.0)), 0.5, 0.5),
+            None
+        );
+    }
 
     #[test]
     fn show_core_gui_defaults_off_in_headless_and_honors_overrides() {

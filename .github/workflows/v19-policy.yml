@@ -7,6 +7,13 @@ on:
       - src/mcp/background_session.rs
       - src/mcp/checkpoints.rs
       - src/mcp/recovered.rs
+      - src/mcp/exec.rs
+      - src/mcp/ui.rs
+      - src/mcp/tools.rs
+      - src/studio_hooks.rs
+      - crates/rustudio-player/src/play.rs
+      - crates/rustudio-player/src/run_harness.rs
+      - crates/rustudio-player/src/wasm_stubs.rs
       - src/mcp/staged_import.rs
       - src/mcp/remote_view.rs
       - crates/rustudio-account/src/vault_file.rs

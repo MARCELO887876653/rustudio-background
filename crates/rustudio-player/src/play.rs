@@ -6081,14 +6081,14 @@ impl Game {
         }
     }
 
-    /// Hidden Play step with a separately authorized, movement-only key set.
-    /// Pointer, text, wheel and arbitrary UI events are deliberately not accepted.
-    pub fn play_tick_hidden_with_keys(
+    /// Hidden Play step with separately authorized, bounded input events.
+    /// Callers must filter to movement keys, viewport clicks, wheel and relative motion.
+    pub fn play_tick_hidden_with_events(
         &mut self,
         dt: f32,
         host: &mut dyn GameHost,
         no_ui: bool,
-        keys: &[egui::Key],
+        events: &[egui::Event],
     ) {
         if let Some(session) = self.play.as_mut() {
             let game = &mut session.game;
@@ -6112,18 +6112,7 @@ impl Game {
             session.wheel_processed = false;
         }
         self.phys.clear();
-        let events = keys
-            .iter()
-            .copied()
-            .map(|key| egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            })
-            .collect::<Vec<_>>();
-        self.phys.ingest_events(&events);
+        self.phys.ingest_events(events);
         let keyboard = PlayKeyboard {
             focused: true,
             blocked: false,

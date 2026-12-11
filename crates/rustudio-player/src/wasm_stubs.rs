@@ -686,9 +686,29 @@ pub mod run_harness {
 
     #[derive(Debug, Clone)]
     pub enum HarnessAction {
+        WorldClick(f32, f32),
         UiAction(String),
         PointerAt(f32, f32),
         Shift(bool),
+    }
+
+    pub fn world_click_position(
+        viewport: egui::Rect,
+        u: f32,
+        v: f32,
+    ) -> Option<egui::Pos2> {
+        let size = viewport.size();
+        if !viewport.is_positive()
+            || size.x < 1.0
+            || size.y < 1.0
+            || !u.is_finite()
+            || !v.is_finite()
+            || !(0.0..=1.0).contains(&u)
+            || !(0.0..=1.0).contains(&v)
+        {
+            return None;
+        }
+        Some(viewport.min + egui::vec2(0.5, 0.5) + (size - egui::vec2(1.0, 1.0)) * egui::vec2(u, v))
     }
 
     #[derive(Default)]

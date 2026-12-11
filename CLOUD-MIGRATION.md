@@ -42,9 +42,9 @@ Reconstructed in this branch (not proof of parity with the missing 25-change pat
 Still missing or not proven:
 - Reconciliation against the original 25-change V18 source patch.
 - V18 experimental world capture and live GPU rendering while Android is suspended.
-- Full background Playtest parity: movement keys now have a separate opt-in and
-  hidden-tick injection; mouse movement, wheel and normalized `world_click`
-  remain disabled until their real event path is restored and tested.
+- Background Playtest movement keys, relative mouse motion, wheel and normalized
+  world_click are reconstructed behind separate in-memory opt-ins. Arbitrary
+  pixel clicks and text remain disabled; physical Samsung testing is pending.
 - Full Cargo/ARM64 build and Android runtime tests for the latest source.
 - A production APK signed by the exact V18 private key and a real in-place
   upgrade/data-retention test.
@@ -146,8 +146,8 @@ Preserve upstream license and attribution. Keep the repository private.
 - Rust syntax and isolated scope tests pass. Full ARM64 build requested as a diagnostic only, not an installable V18 upgrade.
 
 ## Manual reconstruction round 6 — separate local Playtest observation
-- Background approval now binds to both the saved edit document and current Play DataModel; start/stop or replacement revokes approval. Explicit local approval while playing permits status/Output reads, stop and revision-bound cached preview only. Background send_input remains disabled until hidden Play input injection is implemented and tested. Arbitrary script evaluation remains disabled while suspended. Upstream already implements a CPU-only hidden simulation tick; added a memory-pressure delay on Android. Eight isolated session tests passed; Android runtime and live background GPU rendering remain unverified.
-- Original V18 source/patch and private signing material remain unavailable on the phone. V17, V17.1 and V18 APKs are present and share the same public certificate fingerprint, but the private key is not recoverable from an APK. Binary-string inspection confirms V17/V18 paths not yet reconstructed: src/mcp/remote_view.rs (remote-view / remote-click Explorer interaction), staged_visual_import, private_checkpoint, experimental_world_capture, experimental_remote_preview, and normalized world_click for background Playtest. The current branch is not V18-equivalent.
+- At this stage, background approval bound to both the saved edit document and current Play DataModel; start/stop or replacement revoked approval. Background send_input was still refused because hidden Play input injection had not yet been reconstructed. Round 10 later adds bounded movement/pointer injection behind separate opt-ins. Arbitrary script evaluation remains disabled while suspended. Android runtime and live background GPU rendering remain unverified.
+- Original V18 source/patch and private signing material remain unavailable on the phone. V17, V17.1 and V18 APKs are present and share the same public certificate fingerprint, but the private key is not recoverable from an APK. Binary-string inspection identified remote Explorer interaction, staged visual import, private checkpoints, experimental world capture/preview and normalized Playtest input. Remote Explorer, staged visual import and private checkpoints have partial reconstructions; experimental world capture/preview remains unimplemented. Bounded movement, pointer, wheel and normalized world_click are reconstructed but not physically verified. The current branch is not V18-equivalent.
 
 ## Manual reconstruction round 7 — Android private credential vault
 - Android private account store now seals entries with a separate non-exportable Android Keystore AES-256-GCM key and entry-name authenticated data. Existing private store files migrate on read, only returning the data after an atomic sealed replacement. Failure leaves the original entry intact; no plaintext write fallback. No MCP credential-export tools added. The MCP token remains protected by its separate key. User-supplied import files are not migrated or deleted.
@@ -166,7 +166,7 @@ Preserve upstream license and attribution. Keep the repository private.
 - Added `MCP-Imports` staging for direct `.rbxmx` files only (4 MiB, XML UTF-8, no DTD/entities/external declarations, scripts rejected, visual allowlist, 2,048-instance cap, restricted parent classes).
 - Reconstructed a row-only `remote-view` frame and `remote-click` selection. Frames expire after 30 seconds and bind to document ID/revision; only existing Explorer rows can be selected. This is not a screenshot or arbitrary screen input.
 - Added CI tests for checkpoint integrity, staged-import path/XML/allowlist checks and remote-frame expiry/revision binding. These do not replace physical Samsung runtime validation.
-- Still not restored: experimental live world capture, normalized world_click, and background mouse input. Movement-key input now has a separate opt-in but still needs physical Samsung testing.
+- Still not restored: experimental live world capture and live GPU preview while suspended. Bounded background Playtest input has separate key and pointer opt-ins but still needs physical Samsung testing.
 
 ## Manual reconstruction round 9 — private recovered-place export
 - Added recovery_list, recovery_export and foreground-only recovery_restore.
@@ -174,3 +174,10 @@ Preserve upstream license and attribution. Keep the repository private.
 - Exports are immutable under private MCP-Recovered/<id>/, include a manifest and SHA-256, and are never overwritten. Restore verifies the hash and opens an unsaved local copy.
 - Android background list/export requires a separate opt-in; restore remains foreground-only.
 - CI includes legacy export, tamper rejection and symlink-source tests. Physical Samsung runtime validation remains pending.
+
+
+## Manual reconstruction round 10 — bounded background Playtest pointer
+- Added a second, independent in-memory permission for Playtest viewport pointer input. Movement keys and pointer input can be enabled separately; changing either revokes the session grant and clears queued input.
+- Reconstructed bounded relative mouse motion, wheel and normalized world_click coordinates mapped to the last known game viewport. Background arbitrary pixel clicks and text remain rejected.
+- Hidden Play now consumes only the approved key/pointer/wheel events; stale pointer, GUI, touch and text state is cleared before each hidden step.
+- CI adds viewport-coordinate boundary tests. Physical Samsung runtime testing remains pending.

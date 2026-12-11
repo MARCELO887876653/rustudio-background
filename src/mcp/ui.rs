@@ -934,7 +934,11 @@ impl Editor {
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_input_authorized,
-                "Local Playtest movement keys only (WASD / arrows / Space; no clicks or text)",
+                "Local Playtest movement keys (WASD / arrows / Space)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.local_play_pointer_authorized,
+                "Local Playtest viewport pointer, wheel and normalized world clicks",
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_recovery_export,

@@ -97,6 +97,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 fn candidate(source_root: &Path, entry: &RecoveryEntry) -> R<Candidate> {
+    let root_meta = fs::symlink_metadata(source_root)
+        .map_err(|_| "AutoSaves folder is unavailable".to_string())?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err("AutoSaves must be a regular directory".into());
+    }
     if entry.kind != DocKind::Place || entry.owner_alive {
         return Err("Only dead-session local Place recoveries can be exported".into());
     }
@@ -178,6 +183,12 @@ fn candidate(source_root: &Path, entry: &RecoveryEntry) -> R<Candidate> {
 }
 
 fn candidates(source_root: &Path) -> Vec<Candidate> {
+    let Ok(root_meta) = fs::symlink_metadata(source_root) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Vec::new();
+    }
     autosave::scan_and_clean_dir(source_root, None)
         .into_iter()
         .filter_map(|entry| candidate(source_root, &entry).ok())
@@ -342,12 +353,16 @@ pub fn verify_export(root: &Path, id: &str) -> R<(PathBuf, Exported)> {
     }
     let path = dir.join(&manifest.file_name);
     let meta = fs::symlink_metadata(&path).map_err(|_| "Recovery data is missing".to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != manifest.bytes {
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() == 0
+        || meta.len() > MAX_BYTES
+    {
         return Err("Invalid recovery data file".into());
     }
     let bytes = fs::read(&path).map_err(|_| "Could not read recovery data".to_string())?;
     let actual = hash(&bytes);
-    if actual != manifest.sha256 {
+    if bytes.len() as u64 != manifest.bytes || actual != manifest.sha256 {
         return Err("Recovery export SHA-256 mismatch; restore refused".into());
     }
     Ok((
@@ -495,6 +510,9 @@ mod tests {
             fs::write(base.join("outside.rbxl"), b"outside").unwrap();
             symlink(base.join("outside.rbxl"), source.join("linked.rbxl")).unwrap();
             assert!(list_available(&source).is_empty());
+            let linked_root = base.join("linked-autosaves");
+            symlink(&source, &linked_root).unwrap();
+            assert!(list_available(&linked_root).is_empty());
         }
         let _ = exported;
         fs::remove_dir_all(base).unwrap();
