@@ -936,6 +936,10 @@ impl Editor {
                 &mut self.mcp.background_permissions.local_play_input_authorized,
                 "Local Playtest movement keys only (WASD / arrows / Space; no clicks or text)",
             ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.private_recovery_export,
+                "Private recovery export (MCP-Recovered; dead local Place files only)",
+            ).changed();
             ui.label(format!("Import folder: {}", rustudio_core::paths::home().join("MCP-Imports").display()));
             if permission_changed {
                 self.mcp.background_grant = None;

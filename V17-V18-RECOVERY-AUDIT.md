@@ -56,6 +56,12 @@ Present or reconstructed in `v19-manual-migration`:
   verifies the hash and refuses missing/tampered integrity metadata. Legacy
   un-hashed checkpoint folders remain listed as unverified and cannot restore
   through this MCP path.
+- Private MCP-Recovered now lists dead-session local Place recoveries,
+  including legacy raw .rbxl/.rbxlx files without metadata. Explicit export
+  creates an immutable private copy with a SHA-256 manifest; foreground restore
+  opens only a verified export as an unsaved copy. Active-session, cloud and
+  project-linked sources are excluded. Background list/export requires its
+  own separate opt-in; restore is foreground-only.
 - Staged background visual import from a direct `.rbxmx` in `MCP-Imports`:
   4 MiB maximum, XML UTF-8 only, no DTD/entities/external declarations,
   no scripts, visual-class allowlist, 2,048-instance ceiling and restricted
@@ -74,7 +80,6 @@ Present or reconstructed in `v19-manual-migration`:
 
 Still missing or not proven equivalent to V18:
 - Original `v18-integrated.patch` (25 changes) and complete file-by-file parity.
-- `MCP-Recovered` folder/export/legacy-recovery workflow.
 - Experimental live world capture and live remote GPU preview while suspended.
 - Full V18 Playtest input parity: movement-only keys are reconstructed behind
   `local_play_input_authorized`, but mouse movement, wheel and normalized

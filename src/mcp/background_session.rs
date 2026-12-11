@@ -7,6 +7,7 @@ pub struct BackgroundPermissions {
     pub staged_visual_import: bool,
     pub experimental_remote_preview: bool,
     pub local_play_input_authorized: bool,
+    pub private_recovery_export: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +87,7 @@ pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions
     }
     match name {
         "checkpoint_list" | "checkpoint_create" => permissions.private_checkpoint,
+        "recovery_list" | "recovery_export" => permissions.private_recovery_export,
         "insert_model" => permissions.staged_visual_import,
         "ui_action" => permissions.experimental_remote_preview,
         "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
@@ -130,6 +132,7 @@ mod tests {
                 staged_visual_import: true,
                 experimental_remote_preview: true,
                 local_play_input_authorized: false,
+                private_recovery_export: false,
             },
         }
     }
@@ -192,6 +195,14 @@ mod tests {
         assert!(allows_tool("read_output", true, ctx.permissions));
         assert!(allows_tool("play_status", true, ctx.permissions));
         assert!(!allows_tool("send_input", true, ctx.permissions));
+        assert!(!allows_tool("recovery_list", false, ctx.permissions));
+        assert!(!allows_tool("recovery_export", false, ctx.permissions));
+        let mut recovery = ctx.permissions;
+        recovery.private_recovery_export = true;
+        assert!(allows_tool("recovery_list", false, recovery));
+        assert!(allows_tool("recovery_export", false, recovery));
+        assert!(!allows_tool("recovery_restore", false, recovery));
+        assert!(!allows_tool("recovery_export", true, recovery));
         let mut play_input = ctx.permissions;
         play_input.local_play_input_authorized = true;
         assert!(allows_tool("send_input", true, play_input));

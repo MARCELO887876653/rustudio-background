@@ -24,6 +24,9 @@ Reconstructed in this branch (not proof of parity with the missing 25-change pat
 - Bounded local bulk property edits with validation and one undo-history step.
 - Immutable local checkpoints in private `MCP-Checkpoints`, with SHA-256
   verification before restore; missing/tampered hashes are refused.
+- Dead-session local Place recoveries and legacy raw .rbxl / .rbxlx files
+  can be exported immutably to private MCP-Recovered storage and restored as
+  verified unsaved copies. Background list/export has a separate opt-in.
 - Explicit no-timeout in-memory Android local-session grant bound to document,
   Play DataModel and MCP token; invalid context revokes it.
 - Background tree/property/source/output reads, scoped local edits, Undo/Redo,
@@ -38,7 +41,6 @@ Reconstructed in this branch (not proof of parity with the missing 25-change pat
 
 Still missing or not proven:
 - Reconciliation against the original 25-change V18 source patch.
-- `MCP-Recovered` folder/export workflow and legacy checkpoint recovery.
 - V18 experimental world capture and live GPU rendering while Android is suspended.
 - Full background Playtest parity: movement keys now have a separate opt-in and
   hidden-tick injection; mouse movement, wheel and normalized `world_click`
@@ -164,4 +166,11 @@ Preserve upstream license and attribution. Keep the repository private.
 - Added `MCP-Imports` staging for direct `.rbxmx` files only (4 MiB, XML UTF-8, no DTD/entities/external declarations, scripts rejected, visual allowlist, 2,048-instance cap, restricted parent classes).
 - Reconstructed a row-only `remote-view` frame and `remote-click` selection. Frames expire after 30 seconds and bind to document ID/revision; only existing Explorer rows can be selected. This is not a screenshot or arbitrary screen input.
 - Added CI tests for checkpoint integrity, staged-import path/XML/allowlist checks and remote-frame expiry/revision binding. These do not replace physical Samsung runtime validation.
-- Still not restored: `MCP-Recovered` export/legacy recovery, experimental live world capture, normalized `world_click`, and background mouse input. Movement-key input now has a separate opt-in but still needs physical Samsung testing.
+- Still not restored: experimental live world capture, normalized world_click, and background mouse input. Movement-key input now has a separate opt-in but still needs physical Samsung testing.
+
+## Manual reconstruction round 9 — private recovered-place export
+- Added recovery_list, recovery_export and foreground-only recovery_restore.
+- The source scan includes dead-session local Place autosaves and legacy raw .rbxl / .rbxlx files without metadata; active-session, cloud and project-linked entries are excluded.
+- Exports are immutable under private MCP-Recovered/<id>/, include a manifest and SHA-256, and are never overwritten. Restore verifies the hash and opens an unsaved local copy.
+- Android background list/export requires a separate opt-in; restore remains foreground-only.
+- CI includes legacy export, tamper rejection and symlink-source tests. Physical Samsung runtime validation remains pending.

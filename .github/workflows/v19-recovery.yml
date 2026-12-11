@@ -23,6 +23,8 @@ jobs:
         run: cargo test --locked --test autosave
       - name: Test private checkpoint integrity
         run: cargo test --locked --lib mcp::checkpoints::tests
+      - name: Test private recovered export and legacy recovery
+        run: cargo test --locked --lib mcp::recovered::tests
       - name: Test staged visual import guards
         run: cargo test --locked --lib mcp::staged_import::tests
       - name: Test remote Explorer frame expiry and revision binding

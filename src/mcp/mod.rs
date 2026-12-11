@@ -35,6 +35,8 @@ mod staged_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod checkpoints;
 #[cfg(not(target_arch = "wasm32"))]
+mod recovered;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod native_relay;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_apply;

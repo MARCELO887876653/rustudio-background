@@ -104,6 +104,9 @@ impl Editor {
                 let doc = &self.game.doc;
                 Ok(ToolResult::json(&self.autosave.mcp_recovery_status(doc.id, doc.revision)).into())
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            "recovery_list" | "recovery_export" | "recovery_restore" =>
+                self.mcp_recovered(tool, a).map(Into::into),
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
@@ -1445,6 +1448,74 @@ impl Editor {
         }
         cam.focus = cam.pos + cam.forward() * 50.0;
         Ok(ToolResult::text("Camera moved"))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_recovered(&mut self, tool: &str, a: &J) -> R<ToolResult> {
+        let source_root = self.autosave.root.clone();
+        #[cfg(target_os = "android")]
+        let export_root = rustudio_core::paths::home().join("MCP-Recovered");
+        #[cfg(not(target_os = "android"))]
+        let export_root = rustudio_core::paths::state().join("rustudio").join("MCP-Recovered");
+
+        match tool {
+            "recovery_list" => {
+                let available = super::recovered::list_available(&source_root);
+                let exported = super::recovered::list_exports(&export_root);
+                Ok(ToolResult::json(&json!({
+                    "available": available,
+                    "exported": exported,
+                    "export_folder": "MCP-Recovered",
+                    "max_export_bytes": 64 * 1024 * 1024,
+                    "max_exports": 20
+                })))
+            }
+            "recovery_export" => {
+                self.mcp_writable()?;
+                if self.start.visible || self.mcp_is_live()
+                    || self.game.doc.cloud.is_some() || self.project.is_some()
+                    || self.game.doc.kind != rustudio_core::doc::DocKind::Place
+                {
+                    return Err("Private recovery export requires an open local, non-project Place session.".into());
+                }
+                let id = req(a, "id")?;
+                let exported = super::recovered::export(&source_root, &export_root, id)?;
+                Ok(ToolResult::json(&json!({
+                    "exported": exported,
+                    "folder": "MCP-Recovered",
+                    "immutable": true
+                })))
+            }
+            "recovery_restore" => {
+                #[cfg(target_os = "android")]
+                if self.app_suspended {
+                    return Err("Recovery restore requires the foreground.".into());
+                }
+                self.mcp_writable()?;
+                if self.mcp_is_live() || self.game.doc.cloud.is_some() || self.project.is_some() {
+                    return Err("Recovery restore requires a local, non-project Place session.".into());
+                }
+                self.mcp_may_replace(a)?;
+                let id = req(a, "id")?;
+                let (path, exported) = super::recovered::verify_export(&export_root, id)?;
+                let mut doc = rustudio_core::doc::Document::open(&path)?;
+                if doc.kind != rustudio_core::doc::DocKind::Place {
+                    return Err("Only Place recovery exports can be restored.".into());
+                }
+                doc.path = None;
+                doc.title = format!("Recovered {}", exported.title);
+                doc.mark_dirty();
+                self.set_document(doc);
+                self.start.visible = false;
+                Ok(ToolResult::json(&json!({
+                    "id": exported.id,
+                    "bytes": exported.bytes,
+                    "sha256_verified": true,
+                    "restored_as_unsaved_copy": true
+                })))
+            }
+            _ => Err("Unknown recovery operation".into()),
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
