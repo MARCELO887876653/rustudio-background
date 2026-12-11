@@ -1,6 +1,14 @@
 //! In-memory, explicitly approved Android local-project session.
 //! Request authentication and tool permissions remain independent.
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BackgroundPermissions {
+    pub private_checkpoint: bool,
+    pub staged_visual_import: bool,
+    pub experimental_remote_preview: bool,
+    pub local_play_input_authorized: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalContext {
     pub document_id: u64,
@@ -10,6 +18,7 @@ pub struct LocalContext {
     pub unlocked: bool,
     pub service_available: bool,
     pub authenticated: bool,
+    pub permissions: BackgroundPermissions,
 }
 
 impl LocalContext {
@@ -23,6 +32,7 @@ pub struct SessionGrant {
     document_id: u64,
     play_document_id: Option<u64>,
     token_digest: [u8; 32],
+    permissions: BackgroundPermissions,
     revoked: bool,
 }
 
@@ -34,6 +44,7 @@ impl SessionGrant {
             document_id: ctx.document_id,
             play_document_id: ctx.play_document_id,
             token_digest: ctx.token_digest,
+            permissions: ctx.permissions,
             revoked: false,
         })
     }
@@ -47,6 +58,7 @@ impl SessionGrant {
             || self.document_id != ctx.document_id
             || self.play_document_id != ctx.play_document_id
             || self.token_digest != ctx.token_digest
+            || self.permissions != ctx.permissions
         {
             self.revoke();
             return false;
@@ -59,47 +71,45 @@ impl SessionGrant {
     }
 }
 
-// Keep background scope explicit: no arbitrary scripts, edit-mode input,
-// cloud writes or live rendering. Bounded input is allowed only in the separately
-// approved Play DataModel; cached previews remain revision-bound.
-pub fn allows_tool(name: &str, playing: bool) -> bool {
+// Keep background scope explicit. Experimental flows require separate,
+// in-memory opt-ins in the local permission panel.
+pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions) -> bool {
     if playing {
-        return matches!(
-            name,
-            "session_info"
-                | "play_status"
-                | "read_output"
-                | "stop"
-                | "screenshot"
-                | "viewport_preview"
-                | "cached_viewport_preview"
-        );
+        return match name {
+            "session_info" | "play_status" | "read_output" | "stop" => true,
+            "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
+                permissions.experimental_remote_preview
+            }
+            "send_input" => permissions.local_play_input_authorized,
+            _ => false,
+        };
     }
-    matches!(
-        name,
+    match name {
+        "checkpoint_list" | "checkpoint_create" => permissions.private_checkpoint,
+        "insert_model" => permissions.staged_visual_import,
+        "ui_action" => permissions.experimental_remote_preview,
+        "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
+            permissions.experimental_remote_preview
+        }
         "session_info"
-            | "get_tree"
-            | "recovery_status"
-            | "play_status"
-            | "get_properties"
-            | "get_source"
-            | "grep_scripts"
-            | "read_output"
-            | "checkpoint_list"
-            | "checkpoint_create"
-            | "create_instance"
-            | "clone_instance"
-            | "move_instance"
-            | "set_source"
-            | "screenshot"
-            | "viewport_preview"
-            | "cached_viewport_preview"
-            | "set_properties"
-            | "bulk_set_properties"
-            | "delete_instances"
-            | "undo"
-            | "redo"
-    )
+        | "get_tree"
+        | "recovery_status"
+        | "play_status"
+        | "get_properties"
+        | "get_source"
+        | "grep_scripts"
+        | "read_output"
+        | "create_instance"
+        | "clone_instance"
+        | "move_instance"
+        | "set_source"
+        | "set_properties"
+        | "bulk_set_properties"
+        | "delete_instances"
+        | "undo"
+        | "redo" => true,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -115,16 +125,34 @@ mod tests {
             unlocked: true,
             service_available: true,
             authenticated: true,
+            permissions: BackgroundPermissions {
+                private_checkpoint: true,
+                staged_visual_import: true,
+                experimental_remote_preview: true,
+                local_play_input_authorized: false,
+            },
         }
     }
 
     #[test]
     fn background_scope_is_explicit() {
-        assert!(allows_tool("bulk_set_properties", false));
-        assert!(allows_tool("recovery_status", false));
-        assert!(allows_tool("cached_viewport_preview", false));
-        assert!(allows_tool("screenshot", false));
-        assert!(allows_tool("viewport_preview", false));
+        assert!(allows_tool(
+            "bulk_set_properties",
+            false,
+            context().permissions
+        ));
+        assert!(allows_tool("recovery_status", false, context().permissions));
+        assert!(allows_tool(
+            "cached_viewport_preview",
+            false,
+            context().permissions
+        ));
+        assert!(allows_tool("screenshot", false, context().permissions));
+        assert!(allows_tool(
+            "viewport_preview",
+            false,
+            context().permissions
+        ));
         for name in [
             "checkpoint_list",
             "checkpoint_create",
@@ -138,7 +166,7 @@ mod tests {
             "redo",
         ] {
             assert!(
-                allows_tool(name, false),
+                allows_tool(name, false, context().permissions),
                 "{name} should be allowed in an approved local edit session"
             );
         }
@@ -148,12 +176,10 @@ mod tests {
             "open_place",
             "send_input",
             "checkpoint_restore",
-            "insert_model",
-            "ui_action",
             "upload_asset",
             "unknown",
         ] {
-            assert!(!allows_tool(name, false));
+            assert!(!allows_tool(name, false, context().permissions));
         }
     }
 
@@ -163,17 +189,25 @@ mod tests {
         ctx.play_document_id = Some(42);
         let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
         assert!(grant.validate(&ctx));
-        assert!(allows_tool("read_output", true));
-        assert!(allows_tool("play_status", true));
-        assert!(!allows_tool("send_input", true));
-        assert!(allows_tool("stop", true));
-        assert!(allows_tool("screenshot", true));
-        assert!(allows_tool("viewport_preview", true));
-        assert!(allows_tool("cached_viewport_preview", true));
-        assert!(!allows_tool("bulk_set_properties", true));
-        assert!(!allows_tool("run_luau", true));
-        assert!(!allows_tool("play", true));
-        assert!(!allows_tool("undo", true));
+        assert!(allows_tool("read_output", true, ctx.permissions));
+        assert!(allows_tool("play_status", true, ctx.permissions));
+        assert!(!allows_tool("send_input", true, ctx.permissions));
+        let mut play_input = ctx.permissions;
+        play_input.local_play_input_authorized = true;
+        assert!(allows_tool("send_input", true, play_input));
+        assert!(!allows_tool("send_input", false, play_input));
+        assert!(allows_tool("stop", true, ctx.permissions));
+        assert!(allows_tool("screenshot", true, ctx.permissions));
+        assert!(allows_tool("viewport_preview", true, ctx.permissions));
+        assert!(allows_tool(
+            "cached_viewport_preview",
+            true,
+            ctx.permissions
+        ));
+        assert!(!allows_tool("bulk_set_properties", true, ctx.permissions));
+        assert!(!allows_tool("run_luau", true, ctx.permissions));
+        assert!(!allows_tool("play", true, ctx.permissions));
+        assert!(!allows_tool("undo", true, ctx.permissions));
         for name in [
             "checkpoint_restore",
             "insert_model",
@@ -181,7 +215,7 @@ mod tests {
             "delete_instances",
         ] {
             assert!(
-                !allows_tool(name, true),
+                !allows_tool(name, true, ctx.permissions),
                 "{name} must not edit the Play DataModel in background"
             );
         }
@@ -218,6 +252,32 @@ mod tests {
         changed.document_id += 1;
         assert!(!grant.validate(&changed));
         assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn changing_any_optional_permission_revokes_permanently() {
+        let ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        let mut changed = ctx;
+        changed.permissions.staged_visual_import = false;
+        assert!(!grant.validate(&changed));
+        assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn optional_background_flows_are_off_by_default() {
+        let mut ctx = context();
+        ctx.permissions = BackgroundPermissions::default();
+        assert!(!allows_tool("checkpoint_create", false, ctx.permissions));
+        assert!(!allows_tool("insert_model", false, ctx.permissions));
+        assert!(!allows_tool("ui_action", false, ctx.permissions));
+        assert!(!allows_tool(
+            "cached_viewport_preview",
+            false,
+            ctx.permissions
+        ));
+        assert!(allows_tool("bulk_set_properties", false, ctx.permissions));
+        assert!(!allows_tool("send_input", true, ctx.permissions));
     }
 
     #[test]

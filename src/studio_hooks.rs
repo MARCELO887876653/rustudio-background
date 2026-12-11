@@ -307,6 +307,15 @@ impl Editor {
     pub fn play_tick_hidden(&mut self, dt: f32) {
         let no_ui = self.harness.run.no_ui;
         self.game.keep_game_settings = self.harness.keeps_game_settings();
+        #[cfg(target_os = "android")]
+        if let Some(keys) = self.mcp_background_play_input() {
+            self.with_game_host(|game, host| {
+                game.play_tick_hidden_with_keys(dt, host, no_ui, &keys)
+            });
+            self.teleport_tick();
+            self.finish_stopped_plugin_playtest();
+            return;
+        }
         self.with_game_host(|game, host| game.play_tick_hidden(dt, host, no_ui));
         self.teleport_tick();
         self.finish_stopped_plugin_playtest();

@@ -22,20 +22,27 @@ V2.1 experimental pilot keystore/password is not the V18 signing key.
 Reconstructed in this branch (not proof of parity with the missing 25-change patch):
 - Recovery integrity, background autosave polling, reconnect/keepalive retry.
 - Bounded local bulk property edits with validation and one undo-history step.
-- Immutable local checkpoints, list and safe restore-as-unsaved-copy.
+- Immutable local checkpoints in private `MCP-Checkpoints`, with SHA-256
+  verification before restore; missing/tampered hashes are refused.
 - Explicit no-timeout in-memory Android local-session grant bound to document,
   Play DataModel and MCP token; invalid context revokes it.
 - Background tree/property/source/output reads, scoped local edits, Undo/Redo,
-  and script-free model import with size/RAM checks.
+  and explicitly approved staged visual `.rbxmx` import from `MCP-Imports`
+  (4 MiB, no scripts, allowlisted visual classes).
 - Foreground viewport capture cached for the same document revision; background
   requests return that cached image only, clearly labelled as not live.
+- Explicitly approved remote Explorer row map and 30-second revision-bound
+  remote-click selection; it does not expose arbitrary screen clicks.
 - MCP bearer-token and private account vault encryption using Android Keystore.
 - Isolated V19 QA package with separate application ID and debug signing.
 
 Still missing or not proven:
 - Reconciliation against the original 25-change V18 source patch.
-- V18-specific Playtest behavior beyond the bounded background input path, including its original lifecycle and runtime semantics.
-- Live GPU rendering or live screenshot capture while Android is suspended.
+- `MCP-Recovered` folder/export workflow and legacy checkpoint recovery.
+- V18 experimental world capture and live GPU rendering while Android is suspended.
+- Full background Playtest parity: movement keys now have a separate opt-in and
+  hidden-tick injection; mouse movement, wheel and normalized `world_click`
+  remain disabled until their real event path is restored and tested.
 - Full Cargo/ARM64 build and Android runtime tests for the latest source.
 - A production APK signed by the exact V18 private key and a real in-place
   upgrade/data-retention test.
@@ -128,7 +135,7 @@ Preserve upstream license and attribution. Keep the repository private.
 
 ## Manual reconstruction round 4 — scoped Android background session and import review
 - Wired in-memory, no fixed duration background authorization to Android permissions UI and MCP dispatch. Explicit local approval, authenticated transport, local edit document, visible service and unlocked interactive device required; invalid context revokes approval. Suspended edit mode permits a strict allowlist of local reads, app-private checkpoint create/list, bounded local edits and Undo/Redo. Checkpoint restore and model import remain foreground-only until V18's private-checkpoint and staged-visual-import approval flows are reconciled. Play mode is separately bound to its DataModel and permits status/Output reads, stop and revision-bound cached previews. send_input is intentionally refused while suspended: upstream play_tick_hidden currently constructs a blocked keyboard and the hidden tick does not drain the harness input queue, so claiming background controls would be false. No arbitrary Luau, cloud writes or live GPU readbacks.
-- Added model import preview, script count and explicit script opt-in parameter, 64 MiB file cap, regular file and extension validation, mobile RAM check. All model imports are currently foreground-only. V18 binary strings confirm a separate staged_visual_import workflow: background imports must use an approved staged visual model from the MCP-Imports folder. That approval flow is not present in this reconstruction and must not be bypassed.
+- Added model import preview, script count and explicit script opt-in parameter, 64 MiB file cap, regular file and extension validation, mobile RAM check. All model imports are currently foreground-only. V17/V18 binary strings confirm a separate staged_visual_import workflow: background imports must use an approved staged visual model from the MCP-Imports folder. That approval flow is not present in this reconstruction and must not be bypassed.
 - Seven standalone scope tests and three checkpoint storage tests passed on Termux; Rust parsing and diff checks passed. Full Android JNI/build/runtime verification, background screenshot/Playtest, encrypted credential migration, original feature parity and release signature still pending.
 
 ## Manual reconstruction round 5 — protected MCP token and bounded cached preview
@@ -138,7 +145,7 @@ Preserve upstream license and attribution. Keep the repository private.
 
 ## Manual reconstruction round 6 — separate local Playtest observation
 - Background approval now binds to both the saved edit document and current Play DataModel; start/stop or replacement revokes approval. Explicit local approval while playing permits status/Output reads, stop and revision-bound cached preview only. Background send_input remains disabled until hidden Play input injection is implemented and tested. Arbitrary script evaluation remains disabled while suspended. Upstream already implements a CPU-only hidden simulation tick; added a memory-pressure delay on Android. Eight isolated session tests passed; Android runtime and live background GPU rendering remain unverified.
-- Original V18 source/patch and private signing material remain unavailable on the phone. V17, V17.1 and V18 APKs are present and share the same public certificate fingerprint, but the private key is not recoverable from an APK. Binary-string inspection confirms V18 paths not yet reconstructed: src/mcp/remote_view.rs (remote-view / remote-click Explorer interaction), staged_visual_import, private_checkpoint, experimental_world_capture, experimental_remote_preview, and normalized world_click for background Playtest. The current branch is not V18-equivalent.
+- Original V18 source/patch and private signing material remain unavailable on the phone. V17, V17.1 and V18 APKs are present and share the same public certificate fingerprint, but the private key is not recoverable from an APK. Binary-string inspection confirms V17/V18 paths not yet reconstructed: src/mcp/remote_view.rs (remote-view / remote-click Explorer interaction), staged_visual_import, private_checkpoint, experimental_world_capture, experimental_remote_preview, and normalized world_click for background Playtest. The current branch is not V18-equivalent.
 
 ## Manual reconstruction round 7 — Android private credential vault
 - Android private account store now seals entries with a separate non-exportable Android Keystore AES-256-GCM key and entry-name authenticated data. Existing private store files migrate on read, only returning the data after an atomic sealed replacement. Failure leaves the original entry intact; no plaintext write fallback. No MCP credential-export tools added. The MCP token remains protected by its separate key. User-supplied import files are not migrated or deleted.
@@ -149,3 +156,12 @@ Preserve upstream license and attribution. Keep the repository private.
 - Verified GitHub Actions success for ARM64 diagnostic and policy tests at a557099, and recovery regressions at 62b08d6. No desktop access requested.
 - Added explicit --isolated-v19-qa packaging mode with separate fixed application ID, label, private data and Keystore namespace; original Java/JNI class names retained. Uses dedicated debug signer, disables Android backups and installer permission, removes external file intent handlers. Default packaging stays unchanged. Two manifest tests passed on Termux; actual isolated package is not yet verified until CI completes.
 - Original V18-compatible signature is still unavailable on this route. An isolated QA package enables testing without uninstalling V18, not migration of V18 data. Live GPU rendering under Android suspension and measured device performance remain pending.
+
+
+## Manual reconstruction round 8 — V17/V18 background capabilities (partial)
+- Restored granular, in-memory opt-ins for `private_checkpoint`, `staged_visual_import` and `experimental_remote_preview`; all default off and are bound to the local session grant. Changing a permission revokes the grant.
+- Checkpoints now use private `MCP-Checkpoints` storage with SHA-256 sidecars; restore rejects missing or mismatched hashes.
+- Added `MCP-Imports` staging for direct `.rbxmx` files only (4 MiB, XML UTF-8, no DTD/entities/external declarations, scripts rejected, visual allowlist, 2,048-instance cap, restricted parent classes).
+- Reconstructed a row-only `remote-view` frame and `remote-click` selection. Frames expire after 30 seconds and bind to document ID/revision; only existing Explorer rows can be selected. This is not a screenshot or arbitrary screen input.
+- Added CI tests for checkpoint integrity, staged-import path/XML/allowlist checks and remote-frame expiry/revision binding. These do not replace physical Samsung runtime validation.
+- Still not restored: `MCP-Recovered` export/legacy recovery, experimental live world capture, normalized `world_click`, and background mouse input. Movement-key input now has a separate opt-in but still needs physical Samsung testing.

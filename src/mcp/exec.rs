@@ -16,6 +16,23 @@ use super::{clip_text, tree, Op, ProfileGuard, Step};
 use crate::app::Editor;
 
 type R<T> = Result<T, String>;
+
+#[cfg(target_os = "android")]
+fn is_background_movement_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::W
+            | egui::Key::A
+            | egui::Key::S
+            | egui::Key::D
+            | egui::Key::ArrowUp
+            | egui::Key::ArrowDown
+            | egui::Key::ArrowLeft
+            | egui::Key::ArrowRight
+            | egui::Key::Space
+    )
+}
+
 /// Resolved property values, and a new Name when one was given.
 type Props = (Vec<(String, Variant)>, Option<String>);
 
@@ -999,44 +1016,65 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_insert_model(&mut self, a: &J) -> R<ToolResult> {
-        let file = path_arg(a, "file")?;
         let parent = match s(a, "parent") {
             Some(p) => self.mcp_resolve(p)?,
             None => self.game.doc.workspace().ok_or("no Workspace")?,
         };
-        if !file.extension().and_then(|v| v.to_str())
-            .is_some_and(|v| v.eq_ignore_ascii_case("rbxm") || v.eq_ignore_ascii_case("rbxmx"))
-        {
-            return Err("Expected an .rbxm or .rbxmx model file".into());
-        }
+        #[cfg(target_os = "android")]
+        let staged_background = self.app_suspended;
+        #[cfg(not(target_os = "android"))]
+        let staged_background = false;
+        let (file, bytes) = if staged_background {
+            let spec = req(a, "file")?;
+            let root = rustudio_core::paths::home().join("MCP-Imports");
+            let (file, bytes) = super::staged_import::read_model(&root, spec)?;
+            let parent_class = self.game.doc.dom.get_by_ref(parent).map(|i| i.class.as_str()).ok_or("Invalid parent")?;
+            if !matches!(parent_class, "Workspace" | "ServerStorage" | "Folder" | "Model") {
+                return Err("Parent must be Workspace, ServerStorage, Folder or Model.".into());
+            }
+            (file, bytes)
+        } else {
+            let file = path_arg(a, "file")?;
+            if !file.extension().and_then(|v| v.to_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("rbxm") || v.eq_ignore_ascii_case("rbxmx"))
+            {
+                return Err("Expected an .rbxm or .rbxmx model file".into());
+            }
+            if !file.is_file() {
+                return Err("Model path is not a regular file.".into());
+            }
+            use std::io::Read;
+            const MAX_MODEL: u64 = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            std::fs::File::open(&file).map_err(|e| e.to_string())?
+                .take(MAX_MODEL + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            if bytes.len() as u64 > MAX_MODEL {
+                return Err("Model exceeds the 64 MiB import limit.".into());
+            }
+            (file, bytes)
+        };
         #[cfg(any(target_os = "android", target_os = "ios"))]
         if rustudio_core::platform::low_memory()
             || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
         {
             return Err("Insufficient available memory to import a model.".into());
         }
-        if !file.is_file() {
-            return Err("Model path is not a regular file.".into());
-        }
-        use std::io::Read;
-        const MAX_MODEL: u64 = 64 * 1024 * 1024;
-        let mut bytes = Vec::new();
-        std::fs::File::open(&file).map_err(|e| e.to_string())?
-            .take(MAX_MODEL + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_MODEL {
-            return Err("Model exceeds the 64 MiB import limit.".into());
-        }
         let dom = rustudio_core::doc::Document::decode(&bytes)
             .map_err(|e| format!("{}: {e}", file.display()))?;
         let count = dom.descendants().count();
         let scripts = dom.descendants().filter(|i|
             rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).count();
+        if staged_background {
+            if count == 0 || count > super::staged_import::MAX_INSTANCES {
+                return Err("Invalid staged model: instance count is outside the allowed range.".into());
+            }
+            if scripts > 0 || dom.descendants().any(|i| !super::staged_import::visual_class_allowed(i.class.as_str())) {
+                return Err("Invalid staged model: only approved visual instances are permitted.".into());
+            }
+        }
         if flag(a, "dry_run", false) {
             return Ok(ToolResult::json(&json!({"dry_run":true,"instances":count,
-                "script_instances":scripts,"bytes":bytes.len()})));
-        }
-        if self.app_suspended && scripts > 0 {
-            return Err("Background model import accepts script-free models only. Review script-bearing models in the foreground.".into());
+                "script_instances":scripts,"bytes":bytes.len(),"visual_only":staged_background})));
         }
         if scripts > 0 && !flag(a, "allow_scripts", false) {
             return Err(format!("Model contains {scripts} script instances. Review before explicitly importing scripts."));
@@ -1045,7 +1083,7 @@ impl Editor {
         let refs = self.game.doc.paste(&bytes, parent, "Insert model (MCP)");
         if refs.is_empty() { return Err("No model instances inserted.".into()); }
         Ok(ToolResult::json(&json!({ "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>(),
-            "script_instances":scripts })))
+            "script_instances":scripts,"visual_only":staged_background })))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1117,8 +1155,116 @@ impl Editor {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn mcp_background_play_input(&mut self) -> Option<Vec<egui::Key>> {
+        if !self.app_suspended
+            || self.game.play.is_none()
+            || rustudio_core::platform::low_memory()
+            || !self.background_grant_valid()
+            || !self.mcp.background_permissions.local_play_input_authorized
+        {
+            self.mcp.background_play_keys.clear();
+            self.mcp.background_play_active = false;
+            if self.app_suspended {
+                self.harness.run.input.actions.clear();
+            }
+            return None;
+        }
+        let Some(now) = self.harness.run.now() else {
+            self.mcp.background_play_keys.clear();
+            self.mcp.background_play_active = false;
+            self.harness.run.input.actions.clear();
+            return None;
+        };
+        use crate::app::HarnessAction as H;
+        let mut taps = Vec::new();
+        let mut i = 0;
+        while i < self.harness.run.input.actions.len() {
+            if self.harness.run.input.actions[i].0 > now {
+                i += 1;
+                continue;
+            }
+            let (_, action) = self.harness.run.input.actions.remove(i);
+            match action {
+                H::KeyState(key, mods, true)
+                    if mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                {
+                    if !self.mcp.background_play_keys.contains(&key) {
+                        self.mcp.background_play_keys.push(key);
+                    }
+                }
+                H::KeyState(key, _, false) => {
+                    self.mcp.background_play_keys.retain(|held| *held != key);
+                }
+                H::Key(key, mods)
+                    if mods == egui::Modifiers::NONE && is_background_movement_key(key) =>
+                {
+                    taps.push(key);
+                }
+                // Background Play deliberately drops any stale non-key event.
+                _ => {}
+            }
+        }
+        self.mcp.background_play_active = true;
+        let mut keys = self.mcp.background_play_keys.clone();
+        keys.extend(taps);
+        keys.sort_by_key(|key| format!("{key:?}"));
+        keys.dedup();
+        Some(keys)
+    }
+
+    #[cfg(target_os = "android")]
+    fn mcp_remote_view(&mut self) -> R<ToolResult> {
+        if self.game.play.is_some()
+            || self.start.visible
+            || self.place_loading()
+            || self.game.doc.cloud.is_some()
+            || self.mcp_is_live()
+            || self.project.is_some()
+        {
+            return Err("Remote selection requires an authorized local map.".into());
+        }
+        let frame_id = self.mcp.next_eval_id();
+        let (frame, payload) = super::remote_view::Frame::capture(
+            frame_id,
+            &self.game.doc,
+            &self.explorer.row_rects,
+            Instant::now(),
+        )?;
+        self.mcp.remote_view = Some(frame);
+        Ok(ToolResult::json(&payload))
+    }
+
+    #[cfg(target_os = "android")]
+    fn mcp_remote_click(&mut self, rest: &str) -> R<ToolResult> {
+        let mut parts = rest.split(':');
+        let frame_id = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("Formato: remote-click:quadro:x:y")?;
+        let x = parts.next().and_then(|v| v.parse::<f32>().ok()).ok_or("Invalid x")?;
+        let y = parts.next().and_then(|v| v.parse::<f32>().ok()).ok_or("Invalid y")?;
+        if parts.next().is_some() {
+            return Err("Formato: remote-click:quadro:x:y".into());
+        }
+        let frame = self.mcp.remote_view.clone().ok_or("Gere uma nova previa remota")?;
+        let (instance, path, class) = frame.select(frame_id, x, y, &self.game.doc, Instant::now())?;
+        if self.game.doc.dom.get_by_ref(instance).is_none() {
+            self.mcp.remote_view = None;
+            return Err("Objeto removido".into());
+        }
+        self.select(vec![instance]);
+        Ok(ToolResult::json(&json!({"selected":path,"class":class,"id":tree::id(instance)})))
+    }
+
     fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
         let name = req(a, "action")?;
+        #[cfg(target_os = "android")]
+        {
+            if name == "remote-view" {
+                return self.mcp_remote_view();
+            }
+            if let Some(rest) = name.strip_prefix("remote-click:") {
+                return self.mcp_remote_click(rest);
+            }
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = crate::plugin_host::Trigger::parse(name) {
             match t {
@@ -1178,11 +1324,20 @@ impl Editor {
         use crate::app::HarnessAction as H;
         const MAX_STEPS: usize = 128;
         const MAX_QUEUED_ACTIONS: usize = 512;
+        const MAX_BACKGROUND_STEPS: usize = 16;
+        const MAX_BACKGROUND_QUEUE: usize = 64;
         const MAX_AT_SECONDS: f64 = 20.0;
         const MAX_HOLD_SECONDS: f64 = 10.0;
         let steps = a.get("steps").and_then(|s| s.as_array()).ok_or("steps: a list")?;
         if steps.is_empty() || steps.len() > MAX_STEPS {
             return Err(format!("steps must contain 1 to {MAX_STEPS} actions"));
+        }
+        #[cfg(target_os = "android")]
+        let background = self.app_suspended;
+        #[cfg(not(target_os = "android"))]
+        let background = false;
+        if background && steps.len() > MAX_BACKGROUND_STEPS {
+            return Err(format!("Background Playtest accepts at most {MAX_BACKGROUND_STEPS} movement-key steps."));
         }
         let now = self.harness.run.now().ok_or("The input clock isn't running (a --from-play run before Play)")?;
         if !now.is_finite() {
@@ -1200,6 +1355,10 @@ impl Editor {
             if let Some(k) = s(st, "key") {
                 let (key, mods) = rustudio_player::run_harness::parse_harness_key(k)
                     .ok_or_else(|| bad(&format!("{k:?} isn't a supported key name")))?;
+                #[cfg(target_os = "android")]
+                if background && (mods != egui::Modifiers::NONE || !is_background_movement_key(key)) {
+                    return Err(bad("background Playtest accepts only W/A/S/D, arrow keys and Space without modifiers"));
+                }
                 match num(st, "hold") {
                     Some(h) if h > 0.0 => {
                         if !h.is_finite() || h > MAX_HOLD_SECONDS || delay + h > MAX_AT_SECONDS + MAX_HOLD_SECONDS {
@@ -1215,6 +1374,10 @@ impl Editor {
                     _ => out.push((at, H::Key(key, mods))),
                 }
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
+                #[cfg(target_os = "android")]
+                if background {
+                    return Err(bad("background Playtest movement-only mode does not support clicks or world_click"));
+                }
                 let v: Vec<f64> = xy.iter().filter_map(|x| x.as_f64()).collect();
                 let [x, y] = v[..] else { return Err(bad("click must be [x, y]")) };
                 if !x.is_finite() || !y.is_finite() || x.abs() > 8192.0 || y.abs() > 8192.0 {
@@ -1222,16 +1385,28 @@ impl Editor {
                 }
                 out.push((at, H::Click(x as f32, y as f32)));
             } else if let Some(t) = s(st, "type") {
+                #[cfg(target_os = "android")]
+                if background {
+                    return Err(bad("background Playtest movement-only mode does not support typing"));
+                }
                 if t.len() > 512 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
                     return Err(bad("type is limited to 512 bytes and printable text"));
                 }
                 out.push((at, H::Text(t.to_string())));
             } else if let Some(n) = num(st, "wheel") {
+                #[cfg(target_os = "android")]
+                if background {
+                    return Err(bad("background Playtest movement-only mode does not support mouse wheel"));
+                }
                 if !n.is_finite() || n.abs() > 20.0 {
                     return Err(bad("wheel must be within +/-20 notches"));
                 }
                 out.push((at, H::Wheel(n as f32, None)));
             } else if let Some(m) = st.get("move").and_then(|c| c.as_array()) {
+                #[cfg(target_os = "android")]
+                if background {
+                    return Err(bad("background Playtest movement-only mode does not support mouse motion"));
+                }
                 let v: Vec<f64> = m.iter().filter_map(|x| x.as_f64()).collect();
                 let [dx, dy] = v[..] else { return Err(bad("move must be [dx, dy]")) };
                 if !dx.is_finite() || !dy.is_finite() || dx.abs() > 2048.0 || dy.abs() > 2048.0 {
@@ -1243,10 +1418,15 @@ impl Editor {
             }
             until = until.max(at);
         }
-        if self.harness.run.input.actions.len().saturating_add(out.len()) > MAX_QUEUED_ACTIONS {
+        let queue_limit = if background { MAX_BACKGROUND_QUEUE } else { MAX_QUEUED_ACTIONS };
+        if self.harness.run.input.actions.len().saturating_add(out.len()) > queue_limit {
             return Err("The Play input queue is full; let the current actions finish first.".into());
         }
         self.harness.run.input.actions.extend(out);
+        #[cfg(target_os = "android")]
+        if background {
+            self.mcp.background_play_active = true;
+        }
         Ok(Step::Wait(Op::Input { until: until + 0.1 }, Duration::from_secs_f32(until - now + 30.0)))
     }
 
@@ -1270,11 +1450,16 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_checkpoint(&mut self, tool: &str, a: &J) -> R<ToolResult> {
-        let root = rustudio_core::paths::state().join("rustudio").join("Checkpoints");
+        #[cfg(target_os = "android")]
+        let root = rustudio_core::paths::home().join("MCP-Checkpoints");
+        #[cfg(not(target_os = "android"))]
+        let root = rustudio_core::paths::state().join("rustudio").join("MCP-Checkpoints");
         if tool == "checkpoint_list" {
             let entries = super::checkpoints::list(&root)?;
             return Ok(ToolResult::json(&json!({"checkpoints": entries.into_iter()
-                .map(|(id, size)| json!({"id":id,"bytes":size})).collect::<Vec<_>>() })));
+                .map(|(id, size)| json!({"id":id,"bytes":size,
+                    "integrity_verified": super::checkpoints::verify(&root, &id).is_ok()}))
+                .collect::<Vec<_>>() })));
         }
         self.mcp_writable()?;
         #[cfg(target_os = "android")]

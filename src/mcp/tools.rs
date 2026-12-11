@@ -74,13 +74,13 @@ pub static TOOLS: &[ToolDef] = &[
         "The Output panel's lines since a cursor (each line has a `seq`; pass the returned `next` back as `since` to tail). Filter by level and text. The first call without `since` returns the last `limit` lines.",
         r#"{"since": {"type": "integer", "minimum": 0}, "levels": {"type": "array", "items": {"enum": ["print", "info", "warn", "error"]}}, "contains": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 5000, "description": "Default 200"}}"#, []),
     tool!("screenshot", Read, false, false,
-        "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; path saves it only in the foreground. In an approved Android background session, returns only the cached foreground viewport preview for the unchanged document; no live capture or file write.",
+        "A PNG of the 3D view once everything in sight has loaded (or after 20 s). Returned as an image; path saves it only in the foreground. Android background access requires the separate experimental remote-preview permission and returns only the cached foreground viewport preview for the unchanged document; no live capture or file write.",
         r#"{"path": {"type": "string", "description": "Also save the PNG here (absolute path)"}}"#, []),
     tool!("viewport_preview", Read, false, false,
-        "Native 3D viewport preview, downscaled to at most 640 pixels on either axis. No OS screen capture or file writes. In an approved Android background session, returns only the cached foreground preview for the unchanged document; not live rendering.",
+        "Native 3D viewport preview, downscaled to at most 640 pixels on either axis. No OS screen capture or file writes. Android background access requires the separate experimental remote-preview permission and returns only the cached foreground preview for the unchanged document; not live rendering.",
         "{}", []),
     tool!("cached_viewport_preview", Read, false, false,
-        "Android only: returns an explicitly requested foreground preview cached in memory for the current document revision and approved background session. Includes age; never a live background render.",
+        "Android only: returns an explicitly requested foreground preview cached in memory for the current document revision and separately approved experimental remote-preview permission. Includes age; never a live background render.",
         "{}", []),
     tool!("play_status", Read, false, false,
         "Reports the current edit/play/run mode and active simulation sides without changing the game.",
@@ -146,8 +146,8 @@ pub static TOOLS: &[ToolDef] = &[
         "Moves an instance under a new parent and/or renames it.",
         r#"{"path": PATH, "parent": PATH, "name": {"type": "string"}}"#, ["path"]),
     tool!("insert_model", Edit, true, true,
-        "Inserts a model under parent (default Workspace). Up to 64 MiB, foreground only. Preview with dry_run; models containing scripts require explicit allow_scripts after review.",
-        r#"{"file":{"type":"string","description":"Absolute path to .rbxm or .rbxmx"},"parent":{"type":"string"},"dry_run":{"type":"boolean","default":false},"allow_scripts":{"type":"boolean","default":false}}"#, ["file"]),
+        "Inserts a model under parent (default Workspace). Foreground: .rbxm/.rbxmx up to 64 MiB. Approved Android background: only a direct .rbxmx from the private MCP-Imports folder, up to 4 MiB, with visual-only classes and an explicit staged-visual-import permission. Use @model/name.rbxmx. Preview with dry_run; no scripts or arbitrary paths in background.",
+        r#"{"file":{"type":"string","description":"Absolute path in foreground, or @model/name.rbxmx in approved Android background"},"parent":{"type":"string"},"dry_run":{"type":"boolean","default":false},"allow_scripts":{"type":"boolean","default":false}}"#, ["file"]),
     tool!("apply_project", Edit, true, true,
         "Pushes a Rojo / Argon project into the open place: reads the project file (or the folder's default.project.json), compares every instance it maps with the place, and creates what's missing, sets what differs (script Source included) and, with delete_extra, deletes what the project's folders no longer have. dry_run (the default) only reports the plan. Applied as one undo step; on a live Team Create place script changes sync automatically in Live Scripting mode or become drafts to commit when Collaborative Editing is enabled.",
         r#"{"project": {"type": "string", "description": "A *.project.json or a folder with one"}, "dry_run": {"type": "boolean", "description": "Default true"}, "delete_extra": {"type": "boolean", "description": "Delete place instances under mapped folders that the project doesn't have (default false)"}}"#, ["project"]),
@@ -172,7 +172,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Stops and removes a loaded plugin (by id or name).",
         r#"{"plugin": {"type": ["string", "integer"]}}"#, ["plugin"]),
     tool!("ui_action", Edit, true, false,
-        "Runs an editor menu / ribbon action by id, as clicking it: e.g. \"save\", \"test\", \"stop\", \"group\", \"panel_output\", or a plugin's \"plugin-button:TOOLBAR/BUTTON\" / \"plugin-action:ID\".",
+        "Runs an editor menu / ribbon action by id. Foreground: save, test, stop, group, panel_output, or a plugin action. With explicit Android remote-preview permission, background also supports remote-view and remote-click:FRAME:X:Y for existing Explorer rows only; each frame expires after 30 seconds and is invalidated by document changes.",
         r#"{"action": {"type": "string"}}"#, ["action"]),
     // ---- play
     tool!("play", Play, true, false,
@@ -180,17 +180,17 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends bounded keyboard and mouse input to a local Playtest. Each step: key/hold, click [x,y], type, wheel or move, with optional at seconds from now. Bounded to 128 steps, a 30-second action window, 10-second key holds, 512-byte text, and a 512-action pending queue. Android background input is currently refused: hidden Play tick injection is not yet restored from V18. Use only while Rustudio is foregrounded.",
+        "Sends bounded keyboard and mouse input to a local Playtest. Foreground: key/hold, click [x,y], type, wheel or move. In an explicitly approved Android background Playtest, only movement keys (W/A/S/D, arrows and Space) are accepted; no clicks, text, wheel or mouse motion. Bounded to 128 foreground steps / 16 background steps, 30-second action window and 10-second key holds.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
     tool!("set_camera", Play, true, false,
         "Moves the editor camera (edit mode or the server view): position [x, y, z], yaw and pitch in degrees, optional vertical fov.",
         r#"{"position": {"type": "array", "items": {"type": "number"}}, "yaw": {"type": "number"}, "pitch": {"type": "number"}, "fov": {"type": "number"}}"#, ["position"]),
     // ---- places
     tool!("checkpoint_create", Places, true, false,
-        "Creates an immutable named checkpoint of the open local place. In an explicitly approved Android background session, only create/list are allowed; restore requires the foreground. Checkpoints stay in app-private storage; no cloud or project-linked places. Up to 20 checkpoints of 64 MiB each.",
+        "Creates an immutable named checkpoint of the open local place. In Android background, create/list require the separate private-checkpoint permission; restore requires the foreground. Checkpoints stay in app-private MCP-Checkpoints storage and are SHA-256 verified before restore. No cloud or project-linked places. Up to 20 checkpoints of 64 MiB each.",
         r#"{"id":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[A-Za-z0-9_-]+$"}}"#, ["id"]),
     tool!("checkpoint_list", Places, false, false,
-        "Lists local checkpoint names and sizes without reading their contents.", "{}", []),
+        "Lists local checkpoint names, sizes and SHA-256 integrity status. In Android background, requires the separate private-checkpoint permission.", "{}", []),
     tool!("checkpoint_restore", Places, true, false,
         "Foreground only: restores a named checkpoint as an unsaved copy. Refuses to discard current unsaved changes.",
         r#"{"id":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[A-Za-z0-9_-]+$"}}"#, ["id"]),
@@ -271,7 +271,9 @@ pub fn available_on_target(name: &str) -> bool {
 }
 
 pub fn find(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name && available_on_target(t.name))
+    TOOLS
+        .iter()
+        .find(|t| t.name == name && available_on_target(t.name))
 }
 
 /// The `tools/list` entries.
@@ -280,7 +282,8 @@ pub fn list() -> Vec<J> {
         .iter()
         .filter(|t| available_on_target(t.name))
         .map(|t| {
-            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
+            let props: J =
+                serde_json::from_str(&t.props.replace("PATH", PATH)).expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
             if !t.required.is_empty() {
                 schema["required"] = json!(t.required);
@@ -313,12 +316,23 @@ mod tests {
         assert_eq!(names.len(), TOOLS.len());
         for t in &list {
             let props = t["inputSchema"]["properties"].as_object().unwrap();
-            for r in t["inputSchema"]["required"].as_array().into_iter().flatten() {
-                assert!(props.contains_key(r.as_str().unwrap()), "{}: required {r} isn't a property", t["name"]);
+            for r in t["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    props.contains_key(r.as_str().unwrap()),
+                    "{}: required {r} isn't a property",
+                    t["name"]
+                );
             }
         }
         // Read tools never write; live tools are the live group's.
-        assert!(TOOLS.iter().filter(|t| t.group == Group::Read).all(|t| !t.write && !t.doc_write));
+        assert!(TOOLS
+            .iter()
+            .filter(|t| t.group == Group::Read)
+            .all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
     }
 }

@@ -28,6 +28,10 @@ pub mod bridge;
 mod exec;
 #[cfg(target_os = "android")]
 mod background_session;
+#[cfg(any(target_os = "android", test))]
+mod remote_view;
+#[cfg(not(target_arch = "wasm32"))]
+mod staged_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod checkpoints;
 #[cfg(not(target_arch = "wasm32"))]
@@ -333,6 +337,14 @@ pub struct Mcp {
     #[cfg(target_os = "android")]
     background_grant: Option<background_session::SessionGrant>,
     #[cfg(target_os = "android")]
+    background_permissions: background_session::BackgroundPermissions,
+    #[cfg(target_os = "android")]
+    remote_view: Option<remote_view::Frame>,
+    #[cfg(target_os = "android")]
+    background_play_keys: Vec<egui::Key>,
+    #[cfg(target_os = "android")]
+    background_play_active: bool,
+    #[cfg(target_os = "android")]
     cached_preview: Option<(u64, u64, Instant, ToolResult)>,
     started: bool,
     /// `RUSTUDIO_MCP=<port>`: on for this run whatever the settings say.
@@ -374,6 +386,14 @@ impl Default for Mcp {
             allow_all: false,
             #[cfg(target_os = "android")]
             background_grant: None,
+            #[cfg(target_os = "android")]
+            background_permissions: background_session::BackgroundPermissions::default(),
+            #[cfg(target_os = "android")]
+            remote_view: None,
+            #[cfg(target_os = "android")]
+            background_play_keys: Vec::new(),
+            #[cfg(target_os = "android")]
+            background_play_active: false,
             #[cfg(target_os = "android")]
             cached_preview: None,
             started: false,
@@ -679,7 +699,7 @@ impl Mcp {
 
     fn stop_server(&mut self) {
         #[cfg(target_os = "android")]
-        { self.background_grant = None; self.cached_preview = None; }
+        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.background_play_active = false; self.cached_preview = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
@@ -784,6 +804,7 @@ impl crate::app::Editor {
                 && rustudio_core::rustudio_settings::performance_value("background") != "pause",
             // The transport independently authenticates each request.
             authenticated: self.mcp.settings.require_token && !self.mcp.settings.token.is_empty(),
+            permissions: self.mcp.background_permissions,
         }
     }
 
@@ -792,7 +813,16 @@ impl crate::app::Editor {
         if self.mcp.background_grant.is_none() { return false; }
         let context = self.background_context();
         let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate(&context));
-        if !valid { self.mcp.background_grant = None; self.mcp.cached_preview = None; }
+        if !valid {
+            self.mcp.background_grant = None;
+            self.mcp.remote_view = None;
+            self.mcp.background_play_keys.clear();
+            self.mcp.background_play_active = false;
+            self.mcp.cached_preview = None;
+            if self.app_suspended {
+                self.harness.run.input.actions.clear();
+            }
+        }
         valid
     }
 
@@ -809,6 +839,12 @@ impl crate::app::Editor {
         let keep = crate::layout_store::enabled(&self.harness);
         self.mcp.init(keep);
         #[cfg(target_os = "android")]
+        if !self.app_suspended && self.mcp.background_play_active {
+            self.mcp.background_play_active = false;
+            self.mcp.background_play_keys.clear();
+            self.harness.run.input.actions.clear();
+        }
+        #[cfg(target_os = "android")]
         {
             self.background_grant_valid();
             if rustudio_core::platform::low_memory()
@@ -816,6 +852,12 @@ impl crate::app::Editor {
                     *id != self.game.doc.id || *rev != self.game.doc.revision)
             {
                 self.mcp.cached_preview = None;
+                self.mcp.remote_view = None;
+                self.mcp.background_play_keys.clear();
+                self.mcp.background_play_active = false;
+                if self.app_suspended {
+                    self.harness.run.input.actions.clear();
+                }
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -948,9 +990,20 @@ impl crate::app::Editor {
     fn mcp_gate(&mut self, job: &Job) -> Result<bool, String> {
         #[cfg(target_os = "android")]
         if self.app_suspended && (!self.background_grant_valid()
-            || !background_session::allows_tool(&job.tool, self.game.play.is_some()))
+            || !background_session::allows_tool(
+                &job.tool,
+                self.game.play.is_some(),
+                self.mcp.background_permissions,
+            ))
         {
             return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
+        }
+        #[cfg(target_os = "android")]
+        if self.app_suspended && job.tool == "ui_action" {
+            let action = job.args.get("action").and_then(|v| v.as_str()).unwrap_or("");
+            if action != "remote-view" && !action.starts_with("remote-click:") {
+                return Err("Only remote-view and remote-click are permitted in an approved background session.".into());
+            }
         }
         let def = tools::find(&job.tool).ok_or_else(|| format!("Unknown tool {}", job.tool))?;
         let s = &self.mcp.settings;

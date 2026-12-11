@@ -310,6 +310,7 @@ pub(crate) struct PlayKeyboard {
     perf_stats_toggle: bool,
     no_ui: bool,
     shift: bool,
+    background_input: bool,
 }
 
 impl PlayKeyboard {
@@ -323,6 +324,7 @@ impl PlayKeyboard {
             perf_stats_toggle: false,
             no_ui: false,
             shift: false,
+            background_input: false,
         }
     }
 
@@ -352,6 +354,7 @@ impl PlayKeyboard {
             perf_stats_toggle,
             no_ui,
             shift,
+            background_input: false,
         }
     }
 }
@@ -5633,7 +5636,12 @@ impl Game {
         let textbox = keyboard.textbox;
         // No-UI runs report every key Roblox has a KeyCode for (F5–F12, /).
         let all_keys = keyboard.no_ui;
-        let focused_client = self.focused_play_client();
+        let focused_client = self.focused_play_client().or_else(|| {
+            keyboard
+                .background_input
+                .then(|| self.play.as_ref().map(|s| s.active_client))
+                .flatten()
+        });
         let prev_active = if self.is_multi_window() {
             let prev = self.play.as_ref().map(|s| s.active_client);
             if let Some(idx) = focused_client {
@@ -5644,7 +5652,7 @@ impl Game {
             None
         };
         let blocked = keyboard.blocked
-            || focused_client.is_none()
+            || (focused_client.is_none() && !keyboard.background_input)
             || self.play.as_ref().is_some_and(|s| s.game.menu_open);
         let typing = blocked || textbox;
         let raw_keys: HashSet<String> = if blocked {
@@ -6064,12 +6072,75 @@ impl Game {
             perf_stats_toggle: false,
             no_ui,
             shift: false,
+            background_input: false,
         };
         if self.play_thread.is_some() {
             self.threaded_step(keyboard, dt, host);
         } else {
             self.step_play(dt, host, &keyboard, false);
         }
+    }
+
+    /// Hidden Play step with a separately authorized, movement-only key set.
+    /// Pointer, text, wheel and arbitrary UI events are deliberately not accepted.
+    pub fn play_tick_hidden_with_keys(
+        &mut self,
+        dt: f32,
+        host: &mut dyn GameHost,
+        no_ui: bool,
+        keys: &[egui::Key],
+    ) {
+        if let Some(session) = self.play.as_mut() {
+            let game = &mut session.game;
+            game.input.pointer = None;
+            game.input.clicks.clear();
+            game.input.buttons.clear();
+            game.input.chat.clear();
+            game.input.slots.clear();
+            game.input.slot_moves.clear();
+            game.input.drop_tool = false;
+            game.gui_events.clear();
+            game.uis_mouse.clear();
+            game.touch_input.clear();
+            game.menu_events.clear();
+            game.key_taps.clear();
+            game.hotbar_taps.clear();
+            session.mouse_delta = glam::Vec2::ZERO;
+            session.mouse_moved = false;
+            session.mouse_move_processed = false;
+            session.wheel.clear();
+            session.wheel_processed = false;
+        }
+        self.phys.clear();
+        let events = keys
+            .iter()
+            .copied()
+            .map(|key| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect::<Vec<_>>();
+        self.phys.ingest_events(&events);
+        let keyboard = PlayKeyboard {
+            focused: true,
+            blocked: false,
+            textbox: false,
+            modifiers: egui::Modifiers::NONE,
+            shift_tapped: false,
+            perf_stats_toggle: false,
+            no_ui,
+            shift: false,
+            background_input: true,
+        };
+        if self.play_thread.is_some() {
+            self.threaded_step(keyboard, dt, host);
+        } else {
+            self.step_play(dt, host, &keyboard, false);
+        }
+        self.phys.clear();
     }
 
     /// Whether the gameplay worker should look in on its world's physics

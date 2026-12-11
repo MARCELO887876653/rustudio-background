@@ -46,32 +46,43 @@ patch or its exact control flow.
 
 ## Current V19 reconstruction status
 
-Present in v19-manual-migration:
-- No fixed-duration Android local session grant, explicit local approval,
-  document/Play DataModel/token binding and revocation on context change.
-- Relay reconnect diagnostics and retry path without holding the shared mutex
-  during backoff.
-- Android hidden autosave polling, dirty-revision safeguards and low-memory
-  deferral.
-- Recovery status, bounded local bulk edits, Undo/Redo and immutable local
-  checkpoints in app-private storage.
+Present or reconstructed in `v19-manual-migration`:
+- No-fixed-duration Android local grant, explicit local approval, authenticated
+  transport, edit/Play DataModel and token binding, and revocation on context,
+  service, lock or optional-permission change.
+- Separate in-memory opt-ins (default OFF) for private checkpoints, staged
+  visual import and experimental remote preview.
+- Private `MCP-Checkpoints` snapshots now carry SHA-256 sidecars. Restore
+  verifies the hash and refuses missing/tampered integrity metadata. Legacy
+  un-hashed checkpoint folders remain listed as unverified and cannot restore
+  through this MCP path.
+- Staged background visual import from a direct `.rbxmx` in `MCP-Imports`:
+  4 MiB maximum, XML UTF-8 only, no DTD/entities/external declarations,
+  no scripts, visual-class allowlist, 2,048-instance ceiling and restricted
+  parents. Requires the separate explicit permission.
+- `remote-view` returns a short-lived (30-second) map of existing Explorer
+  row rectangles; `remote-click:FRAME:X:Y` can select only a row from that
+  exact document revision. It is row geometry, not a screenshot or arbitrary
+  screen-click facility. Requires the separate experimental permission.
 - Foreground viewport capture plus revision-bound cached preview; background
-  returns the cache only, not a live GPU capture.
-- Android Keystore protection for the MCP token and private account vault.
+  preview requests return the cache only, never a live GPU capture.
+- Relay reconnect diagnostics/retry, Android hidden autosave polling,
+  dirty-revision safeguards, low-memory deferral, bounded bulk edits,
+  Undo/Redo and recovery status.
+- Android Keystore protection for MCP token and private account vault.
 - Isolated V19 QA package with a separate application ID and debug signer.
 
-Not restored or not proven equivalent to V18:
-- Original v18-integrated.patch (25 changes) and full file-by-file parity.
-- remote_view.rs / remote Explorer view and click.
-- Staged visual import and explicit approval workflow.
-- Exact V18 private-checkpoint workflow.
-- Experimental live world capture / remote preview.
-- Background Playtest input and normalized world-click. The current upstream
-  hidden Play tick uses a blocked keyboard and does not drain the harness input
-  queue; V19 therefore refuses send_input while suspended instead of
-  advertising a nonfunctional capability.
-- Android runtime verification of Keystore crypto, Playtest input, staged
-  imports, restore and data retention.
+Still missing or not proven equivalent to V18:
+- Original `v18-integrated.patch` (25 changes) and complete file-by-file parity.
+- `MCP-Recovered` folder/export/legacy-recovery workflow.
+- Experimental live world capture and live remote GPU preview while suspended.
+- Full V18 Playtest input parity: movement-only keys are reconstructed behind
+  `local_play_input_authorized`, but mouse movement, wheel and normalized
+  `world_click` remain disabled. No physical Samsung test has confirmed the
+  new hidden-key injection yet.
+- Physical Samsung runtime tests for staged import, remote row selection,
+  checkpoint tamper rejection, Keystore crypto and data retention. CI source
+  tests/builds are not substitutes for those device tests.
 
 ## Current GitHub Actions result for commit 7745800e77ffda7dcf0ebe0e11b26ab9b0f50cc2
 
@@ -79,7 +90,7 @@ Not restored or not proven equivalent to V18:
 - Recovery regression workflow 48803598245: success.
 - Isolated ARM64 diagnostic APK workflow 48803604934: success.
 
-QA artifact:
+QA artifact from that earlier run:
 - Package: io.github.rippelz.rustudio.v19qa
 - VersionCode: 1004016
 - APK SHA-256: e6f5afe116b0dcbb23a217e2e5642264599e07eaa8a1e4aec7e02f6944afa613
@@ -92,11 +103,20 @@ QA artifact:
    in shared storage or Termux home, and no unreachable Git objects remain in
    this clone. The original 25-file source changes cannot be faithfully
    reconciled from binary strings alone.
-2. No V18 signing keystore (.jks, .keystore, .p12, .pfx) was found in
-   /storage/emulated/0 or Termux $HOME. GitHub Actions Secrets are empty.
-   The APK's certificate cannot recreate the private key.
+2. No V18 signing key is verified. The only similarly named candidate,
+   Termux `$HOME/bluecord-enhanced.jks` (2,702 bytes), has ASN.1/PKCS#12
+   encoding, not JKS magic; it is not referenced by Rustudio signing config.
+   Its certificate cannot be compared without its correct password. Only an
+   empty-password read was attempted; no password guessing was done. GitHub
+   repository Secrets, environment Secrets and variables are empty. The V18
+   APK's public certificate cannot recreate the private key.
+
+A separate Termux worktree named rustudio-background-v1 was also inspected. It is
+an experimental branch of GoyDevv/Rustudio-Android v1.1.2-r2; its own design
+note says it is not an installable APK and does not enable background calls.
+It has no V18 patch or remote_view.rs module and was not merged.
 
 Do not uninstall V18, clear its app data, or install the isolated QA APK over
-it. A production update still needs the original V18 private keystore and a
-recovered/reconciled V18 source patch, followed by signature/package/version
+it. A production update still needs a verified V18 private keystore and a
+recovered/reconciled V17/V18 source patch, followed by signature/package/version
 checks and a real in-place upgrade test.

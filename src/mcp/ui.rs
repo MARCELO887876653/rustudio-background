@@ -918,11 +918,41 @@ impl Editor {
         #[cfg(target_os = "android")]
         {
             section_heading(ui, "Local Background Session");
-            ui.label("Approve in Edit for local tree/status reads and bounded bulk edits, or during a running local Playtest for status and Output monitoring. Changing mode revokes approval. Existing tool permissions and confirmation settings still apply. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            ui.label("Approve in Edit for local reads and bounded edits, or during a running local Playtest for status and Output. Optional capabilities below are separate opt-ins. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            let mut permission_changed = false;
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.private_checkpoint,
+                "Private checkpoints (create/list; SHA-256 verified)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.staged_visual_import,
+                "Staged visual import (MCP-Imports; XML only, max 4 MiB)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.experimental_remote_preview,
+                "Experimental remote preview / Explorer row selection (30-second frame)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.local_play_input_authorized,
+                "Local Playtest movement keys only (WASD / arrows / Space; no clicks or text)",
+            ).changed();
+            ui.label(format!("Import folder: {}", rustudio_core::paths::home().join("MCP-Imports").display()));
+            if permission_changed {
+                self.mcp.background_grant = None;
+                self.mcp.remote_view = None;
+                self.mcp.background_play_keys.clear();
+                self.mcp.background_play_active = false;
+                self.mcp.cached_preview = None;
+                self.harness.run.input.actions.clear();
+            }
             if self.mcp.background_grant.is_some() {
                 if secondary_small_btn(ui, "Revoke Background Session", touch_sized).clicked() {
                     self.mcp.background_grant = None;
+                    self.mcp.remote_view = None;
+                    self.mcp.background_play_keys.clear();
+                    self.mcp.background_play_active = false;
                     self.mcp.cached_preview = None;
+                    self.harness.run.input.actions.clear();
                 }
             } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
                 self.approve_background_session();
