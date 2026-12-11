@@ -87,3 +87,8 @@ Preserve upstream license and attribution. Keep the repository private.
 ## Manual reconstruction round 2 — named checkpoints
 - Added checkpoint_create/list/restore through existing Places permissions. Immutable local place snapshots, no arbitrary path, 20 entries max, 64 MiB each. Foreground only, no live/cloud/project-linked places. Restore refuses dirty current places and decodes first, installs unsaved copy, never intentionally overwrites checkpoint. Mobile memory gate: 1024 MiB available; storage is not encrypted by this feature.
 - Three actual filesystem tests passed on Termux (immutability/path validation, incomplete/limit cases, symlink rejection); six isolated session-policy tests passed again. Rust syntax parsed; full workspace compile and Android restoration test remain pending. No V18 original patch or compatible release signing key available on the phone.
+
+## Manual reconstruction round 3 — native preview and play status
+- Added `viewport_preview`: reads the app's own 3D render target in foreground only, bounded to 640 pixels on either axis, no file writes or OS screen capture. Cancels if the document changes, MCP/read permission is unavailable, or the app suspends. Existing full screenshot retained.
+- Added read-only `play_status`. Upstream already provides `play`, `stop`, `send_input`, `set_camera` and `insert_model`; these are not new V18 reconstructions and their specialized background variants remain unverified.
+- Rust parsing and 53 unique tool definitions verified. Preview regression test added to manual workspace CI; not yet executed locally. Full runtime and release signing remain blocked.

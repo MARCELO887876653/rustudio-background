@@ -77,6 +77,7 @@ impl Editor {
             "read_output" => Ok(self.mcp_read_output(a).into()),
             "screenshot" => Ok(Step::Wait(
                 Op::Shot {
+                    preview_doc: None,
                     save: s(a, "path").map(PathBuf::from),
                     requested: false,
                     settled: false,
@@ -86,6 +87,18 @@ impl Editor {
                 },
                 Duration::from_secs(40),
             )),
+            #[cfg(not(target_arch = "wasm32"))]
+            "viewport_preview" => {
+                if self.app_suspended || self.start.visible || self.place_loading() {
+                    Err("Open a visible place to capture a preview.".into())
+                } else {
+                    Ok(Step::Wait(Op::Shot {
+                        preview_doc: Some(self.game.doc.id), save: None, requested: false,
+                        settled: false, asked: Instant::now(),
+                    }, Duration::from_secs(20)))
+                }
+            }
+            "play_status" => Ok(ToolResult::json(&self.mcp_play_state()).into()),
             #[cfg(not(target_arch = "wasm32"))]
             "list_plugins" => Ok(ToolResult::json(&self.plugins.result_json()).into()),
             "team_create_status" => {
@@ -1669,9 +1682,18 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { save, requested, settled, asked } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked),
+            Op::Shot { preview_doc, save, requested, settled, asked } => {
+                if let Some(doc_id) = *preview_doc {
+                    if self.game.doc.id != doc_id {
+                        return Some(ToolResult::error("Preview cancelled: document changed"));
+                    }
+                    self.mcp_poll_preview(ctx, *asked)
+                } else {
+                    self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked)
+                }
+            }
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback } => {
+            Op::Shot { save, requested, settled, asked, readback, .. } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
             }
             Op::Play { want } => {
@@ -2005,6 +2027,37 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_poll_preview(&mut self, ctx: &egui::Context, asked: Instant) -> Option<ToolResult> {
+        // Read only the editor's rendered 3D target, not the OS display or UI.
+        // A preview is never produced from a missing/suspended GPU surface.
+        if self.app_suspended || self.start.visible || self.place_loading()
+            || !self.mcp.wanted() || !self.mcp.settings.groups.allows(super::settings::Group::Read)
+        {
+            return Some(ToolResult::error("Preview cancelled: viewport or read permission unavailable"));
+        }
+        if !self.game.viewport_rect.is_positive() {
+            ctx.request_repaint();
+            return None;
+        }
+        let ready = self.game.draw_cache.waiting.is_empty()
+            && rustudio_core::assets::content_queue_size() == 0
+            && !self.game.assets.busy() && !self.game.textures.decoding();
+        if !ready && asked.elapsed() < Duration::from_secs(10) {
+            ctx.request_repaint();
+            return None;
+        }
+        let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref())
+            .and_then(|(r, rs)| r.read_frame(rs));
+        match direct {
+            Some((w, h, rgba)) => Some(preview_result(w, h, rgba, ready)),
+            None => {
+                ctx.request_repaint();
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
         // is suspended with no surface.
@@ -2114,6 +2167,32 @@ impl Editor {
                 Some(ToolResult::error("GPU screenshot readback cancelled"))
             }
         }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn preview_result(w: u32, h: u32, mut rgba: Vec<u8>, settled: bool) -> ToolResult {
+    if w == 0 || h == 0 {
+        return ToolResult::error("Empty viewport");
+    }
+    for px in rgba.chunks_exact_mut(4) { px[3] = 255; }
+    let Some(img) = image::RgbaImage::from_raw(w, h, rgba) else {
+        return ToolResult::error("Invalid viewport pixels");
+    };
+    let edge = w.max(h);
+    let img = if edge > 640 {
+        let nw = ((u64::from(w) * 640 / u64::from(edge)) as u32).max(1);
+        let nh = ((u64::from(h) * 640 / u64::from(edge)) as u32).max(1);
+        image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+    } else { img };
+    let mut png = std::io::Cursor::new(Vec::new());
+    if let Err(e) = img.write_to(&mut png, image::ImageFormat::Png) {
+        return ToolResult::error(format!("PNG: {e}"));
+    }
+    ToolResult {
+        content: vec![json!({"type":"image","data":base64(png.get_ref()),"mimeType":"image/png"}),
+            json!({"type":"text","text":format!("Preview {}x{}; assets settled: {}", img.width(), img.height(), settled)})],
+        is_error: false,
     }
 }
 
@@ -2318,6 +2397,18 @@ mod tests {
         for r in [a, b] {
             assert_eq!(doc.prop(r, "Anchored"), Some(Variant::Bool(true)));
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preview_is_bounded_on_both_axes() {
+        for (w, h, expected) in [(1280, 720, "640x360"), (720, 1280, "360x640"), (32, 24, "32x24")] {
+            let result = super::preview_result(w, h, vec![255; (w*h*4) as usize], true);
+            assert!(!result.is_error);
+            assert_eq!(result.content[0]["mimeType"], "image/png");
+            assert!(result.summary().contains(expected));
+        }
+        assert!(super::preview_result(0, 0, vec![], true).is_error);
     }
 
     #[test]

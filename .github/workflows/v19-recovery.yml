@@ -25,3 +25,5 @@ jobs:
         run: cargo test --locked --lib mcp::exec::tests::bulk_properties_validate_all_and_share_one_undo_step
       - name: Test MCP schema consistency
         run: cargo test --locked --lib mcp::tools::tests::every_schema_parses_and_names_are_unique
+      - name: Test native preview size and invalid pixels
+        run: cargo test --locked --lib mcp::exec::tests::preview_is_bounded_on_both_axes

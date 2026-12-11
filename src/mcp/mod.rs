@@ -257,6 +257,7 @@ pub(crate) enum Op {
     /// `done`: the outcome and frames since (prints arrive a frame or two later).
     Eval { side: Option<rustudio_engine::runtime::Side>, id: u64, out_from: u64, done: Option<(J, u32)> },
     Shot {
+        preview_doc: Option<u64>,
         save: Option<PathBuf>,
         requested: bool,
         settled: bool,
