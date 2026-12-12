@@ -1,4 +1,4 @@
-name: RuStudio V20 Playtest runtime self-test
+name: RuStudio V22 Playtest targeted regression self-test
 
 on:
   workflow_dispatch:
@@ -9,19 +9,20 @@ on:
         default: v19-manual-migration
         type: string
       test_mode:
-        description: Full Play suite or focused game API regression
+        description: Full Play suite, targeted V21 failures, or focused game API regression
         required: true
-        default: full
+        default: targeted
         type: choice
         options:
           - full
+          - targeted
           - game-api-only
 
 permissions:
   contents: read
 
 concurrency:
-  group: rustudio-v20-playtest-runtime-selftest
+  group: rustudio-v22-playtest-targeted-selftest
   cancel-in-progress: false
 
 env:
@@ -30,6 +31,9 @@ env:
   RUSTUDIO_NO_AUDIO: 1
   RUSTUDIO_NO_UPDATE_CHECK: 1
   RUSTUDIO_VISIBLE_TESTS: 1
+  RUSTUDIO_BUILTIN_PLUGINS: 1
+  RUSTUDIO_TEST_QUALITY: 21
+  RUSTUDIO_LIGHT_DUMP: artifacts/debug
   WGPU_BACKEND: gl
   LIBGL_ALWAYS_SOFTWARE: 1
   XDG_RUNTIME_DIR: /tmp
@@ -44,6 +48,7 @@ jobs:
         with:
           ref: ${{ inputs.target_ref }}
       - name: Add QA-only right-click assertion to the Play harness
+        if: ${{ inputs.test_mode != 'targeted' }}
         run: |
           mkdir -p artifacts
           python3 - <<'PY'
@@ -68,10 +73,6 @@ jobs:
                   'in Play: ClickDetector MouseClick + RightMouseClick + MouseHoverEnter with the player,',
               ),
               (
-                  '        if !self.fid_started {\n            self.fid_started = true;\n            self.fid_spawn();\n        }\n',
-                  '        if !self.fid_started {\n            self.fid_started = true;\n            if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_none() {\n                self.fid_spawn();\n            }\n        }\n',
-              ),
-              (
                   '                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
                   '                    if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_some() {\n                        return self.finish();\n                    }\n                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
               ),
@@ -82,7 +83,7 @@ jobs:
               s = s.replace(old, new, 1)
           with open(p, "w", encoding="utf-8") as f:
               f.write(s)
-          print("Applied 6 QA-only right-click and focused game-api patches to src/selftest.rs")
+          print("Applied 5 QA-only right-click and focused game-api patches to src/selftest.rs")
           PY
           git diff --check
           git diff -- src/selftest.rs > artifacts/qa-selftest.patch
@@ -107,7 +108,7 @@ jobs:
           set -o pipefail
           timeout 40m cargo build --locked --bin rustudio 2>&1 | tee artifacts/build.log
       - name: Install Roblox Studio content for real Play scripts
-        if: ${{ inputs.test_mode == 'full' }}
+        if: ${{ inputs.test_mode == 'full' || inputs.test_mode == 'targeted' }}
         run: |
           set +e
           timeout 20m ./target/debug/rustudio --install-studio-content 2>&1 | tee artifacts/studio-content-install.log
@@ -115,8 +116,13 @@ jobs:
           if [ "$status" -ne 0 ]; then
             echo "::warning::Studio content installer exited $status; runtime self-test will record the resulting limitations."
           fi
+          mkdir -p artifacts/debug
+          if [ -d "$HOME/.local/share/rustudio/studio" ]; then
+            find "$HOME/.local/share/rustudio/studio" -type f -iname 'studs.dds' -exec cp -f {} artifacts/debug/studs.dds \; -quit
+          fi
           exit 0
       - name: Run Rustudio editor self-test (full or focused Play API)
+        if: ${{ inputs.test_mode != 'targeted' }}
         run: |
           set -o pipefail
           if [ "${{ inputs.test_mode }}" = "game-api-only" ]; then
@@ -126,7 +132,69 @@ jobs:
           timeout 35m xvfb-run -a -s "-screen 0 1265x867x24" \
             ./target/debug/rustudio --demo --self-test artifacts/v20-playtest-selftest.json \
             2>&1 | tee artifacts/v20-playtest-selftest.log
+      - name: Run only the 13 V21 failures (no full-suite rerun)
+        if: ${{ inputs.test_mode == 'targeted' }}
+        run: |
+          set -u
+          mkdir -p artifacts/targeted artifacts/debug
+          run_case() {
+            name="$1"; mode="$2"; start="$3"; steps="$4"; max_frame="$5"
+            out="artifacts/targeted/${name}.json"
+            rm -f "$out"
+            unset RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME RUSTUDIO_SELFTEST_ONLY_GAME_API
+            export RUSTUDIO_SELFTEST_ONLY_STEPS="$steps"
+            export RUSTUDIO_SELFTEST_MAX_FRAMES="$max_frame"
+            if [ "$mode" = frame ]; then
+              export RUSTUDIO_SELFTEST_FROM_FRAME="$start"
+            else
+              export RUSTUDIO_SELFTEST_FROM="$start"
+            fi
+            set +e
+            timeout 6m xvfb-run -a -s "-screen 0 1265x867x24" \
+              ./target/debug/rustudio --demo --self-test "$out" \
+              2>&1 | tee "artifacts/targeted/${name}.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            echo "${name} exit=${status}" >> artifacts/targeted/run-status.txt
+            unset RUSTUDIO_SELFTEST_ONLY_STEPS RUSTUDIO_SELFTEST_MAX_FRAMES RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME
+          }
+          run_case tools frame 1 'move,act' 500
+          run_case explorer frame 190 'explorer-reveal' 500
+          run_case character frame 680 'character' 1100
+          run_case lighting phase 40 'lighting-day,lighting-night,lighting-soft' 4500
+          run_case material phase 70 'material-textures' 1600
+          run_case cloud phase 90 'cloud-place' 2500
+          run_case bloom phase 114 'bloom-smooth' 2000
+          run_case terrain phase 116 'terrain-region' 2500
+          run_case gc phase 240 'gc' 5000
+          run_case pause-menu phase 254 'pause-menu-cursor' 2000
+          python3 - <<'PY'
+          import glob, json, sys
+          expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "material-textures", "bloom-smooth", "cloud-place", "gc", "terrain-region"]
+          found = {}
+          timed_out = []
+          for path in glob.glob("artifacts/targeted/*.json"):
+              try:
+                  data = json.load(open(path, encoding="utf-8"))
+              except Exception as exc:
+                  print(f"INVALID {path}: {exc}")
+                  continue
+              for step in data.get("steps", []):
+                  name = step.get("step")
+                  if name == "targeted-timeout": timed_out.append((path, step.get("detail", "")))
+                  if name in expected: found[name] = step
+          missing = [name for name in expected if name not in found]
+          failed = [name for name in expected if name in found and not found[name].get("passed", False)]
+          passed = len(expected) - len(missing) - len(failed)
+          print(f"targeted={len(expected)} passed={passed} failed={len(failed)} missing={len(missing)}")
+          for name in expected:
+              if name not in found: print(f"MISSING {name}")
+              else: print(("PASS " if found[name].get("passed") else "FAIL ") + name + ": " + found[name].get("detail", ""))
+          for path, detail in timed_out: print(f"TIMEOUT {path}: {detail}")
+          if missing or failed or timed_out: sys.exit(1)
+          PY
       - name: Require every self-test step to pass
+        if: ${{ inputs.test_mode != 'targeted' }}
         run: |
           python3 - <<'PY'
           import json, sys
@@ -144,7 +212,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: v20-playtest-runtime-selftest-results
+          name: v22-playtest-regression-results
           path: artifacts/
           if-no-files-found: warn
           retention-days: 14
