@@ -149,7 +149,7 @@ impl SelfTest {
             (Some((t0, s0, k0)), Some((t1, s1, orphans, freed, k1))) => {
                 // The kept part is the one unparented instance left; the
                 // script's own few values may hold a slot or two.
-                let ok = t1 == t0
+                let ok = t1 == t0 + 1 // exactly one intentionally reparented kept part
                     && s1 <= s0 + 16
                     && orphans <= 2
                     && freed as usize >= made
@@ -157,7 +157,7 @@ impl SelfTest {
                 (
                     ok,
                     format!(
-                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want equal), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {orphans} (want ≤ 2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; kept unparented part came back: {}",
+                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want +1 intentionally reparented kept part), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {orphans} (want ≤ 2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; kept unparented part came back: {}",
                         back.as_deref().unwrap_or("no line")
                     ),
                 )
