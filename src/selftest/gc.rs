@@ -71,6 +71,7 @@ print("GCTEST back=" .. tostring(back) .. " alive=" .. tostring(alive) .. " name
 #[derive(Default)]
 pub(super) struct GcTest {
     t0: Option<std::time::Instant>,
+    settled_at: Option<std::time::Instant>,
     mark: usize,
     /// DataModel instances, Lua slots and Lua KB at the baseline line.
     base: Option<(usize, usize, f64)>,
@@ -125,38 +126,70 @@ impl SelfTest {
                 self.gc.base = Some((tree, slots, kb(l)));
             }
         }
-        if self.gc.done.is_none() {
-            if let (Some(l), Some((orphans, freed, slots))) = (lines.iter().find(|l| l.contains("done")), counts) {
-                self.gc.done = Some((tree, slots, orphans, freed, kb(l)));
-            }
-        }
         let back = lines.iter().find(|l| l.contains("back=")).cloned();
         let waited = self.gc.t0.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-        // Let Debris and the periodic orphan collector finish after the
-        // script has completed; do not stop Play on the first log line.
-        if back.is_none() || waited < 5.0 {
+        let Some(back_line) = back.as_deref() else {
+            if waited < 60.0 {
+                return false;
+            }
+            ed.stop_play();
+            self.steps.push(Step {
+                step: "gc",
+                passed: false,
+                detail: format!("GC script did not finish within 60 s: {lines:?}"),
+            });
+            self.r4.phase = 97;
+            return false;
+        };
+
+        // The script runs synchronously, so wall time spent creating instances
+        // does not advance the simulation clock used by the periodic orphan
+        // collector. Start the settling window only after the script has ended.
+        let settled_at = *self.gc.settled_at.get_or_insert_with(std::time::Instant::now);
+        let settled_secs = settled_at.elapsed().as_secs_f32();
+        if settled_secs < 1.5 {
             return false;
         }
-        ed.stop_play();
+
+        // Refresh the collector counters while Play continues. The old test
+        // froze these at the first "done" log, before a GC sweep could run.
+        let done_kb = lines.iter().find(|l| l.contains("done")).map(|l| kb(l)).unwrap_or(0.0);
+        if let Some((orphans, freed, slots)) = ed.game.play.as_ref().map(|s| s.gc_counts()) {
+            self.gc.done = Some((tree, slots, orphans, freed, done_kb));
+        }
+
         let made = PER_WAVE * WAVES * PER_PART;
-        let (ok, detail) = match (self.gc.base, self.gc.done) {
-            (Some((t0, s0, k0)), Some((t1, s1, orphans, freed, k1))) => {
-                // The kept part is the one unparented instance left; the
-                // script's own few values may hold a slot or two.
-                let ok = t1 == t0 + 1 // exactly one intentionally reparented kept part
+        let collected = match (self.gc.base, self.gc.done) {
+            (Some((t0, s0, _)), Some((t1, s1, orphans, freed, _))) => {
+                t1 == t0 + 1
                     && s1 <= s0 + 16
                     && orphans <= 2
                     && freed as usize >= made
-                    && back.as_deref().is_some_and(|b| b.contains("back=true"));
+                    && back_line.contains("back=true")
+            }
+            _ => false,
+        };
+        // Allow incremental sweeps to finish, but keep the regression bounded.
+        if !collected && settled_secs < 8.0 {
+            return false;
+        }
+
+        ed.stop_play();
+        let (ok, detail) = match (self.gc.base, self.gc.done) {
+            (Some((t0, s0, k0)), Some((t1, s1, orphans, freed, k1))) => {
+                let ok = t1 == t0 + 1
+                    && s1 <= s0 + 16
+                    && orphans <= 2
+                    && freed as usize >= made
+                    && back_line.contains("back=true");
                 (
                     ok,
                     format!(
-                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want +1 intentionally reparented kept part), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {orphans} (want ≤ 2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; kept unparented part came back: {}",
-                        back.as_deref().unwrap_or("no line")
+                        "made {made} instances ({WAVES} waves of {PER_WAVE} parts with 2 Attachments, a Beam, a ParticleEmitter, a Sound, a Touched connection; Destroy / Debris / Parent = nil); DataModel {t0} → {t1} (want +1 intentionally reparented kept part), Lua slots {s0} → {s1} (want ≤ +16), unparented still watched {orphans} (want ≤ 2: the kept part), freed {freed} (want ≥ {made}), Lua heap {k0:.0} → {k1:.0} KB; collector sampled {settled_secs:.1}s after script completion; kept unparented part came back: {back_line}",
                     ),
                 )
             }
-            _ => (false, format!("no GCTEST base/done lines in 60 s: {lines:?}")),
+            _ => (false, format!("no GCTEST base/done counters after {settled_secs:.1}s: {lines:?}")),
         };
         self.steps.push(Step { step: "gc", passed: ok, detail });
         self.r4.phase = 97;

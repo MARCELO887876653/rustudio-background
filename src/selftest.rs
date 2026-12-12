@@ -433,11 +433,12 @@ impl SelfTest {
             }
             56 => self.release(self.look.center, PointerButton::Primary, Modifiers::NONE),
             57 => {
-                // Use the effective binding: the active addon keymap may rebind
-                // Move away from the built-in 2 / Ctrl+2 defaults.
-                // Exercise the tool action itself; keyboard bindings are
-                // tested separately by the shortcut catalog regression.
-                ed.run_action("tool_move");
+                // The demo can already open with Move selected. tool_move is a
+                // toggle, so only invoke it when Move is not already active.
+                // Keyboard bindings are tested separately by the shortcut catalog.
+                if ed.tool != Tool::Move {
+                    ed.run_action("tool_move");
+                }
                 self.notes.push(format!("Move action selected tool: {:?}", ed.tool));
             }
             60 => {

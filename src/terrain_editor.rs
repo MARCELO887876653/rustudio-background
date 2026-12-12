@@ -1583,7 +1583,12 @@ impl Editor {
         let Some(lift) = self.terrain_ed.lift.as_ref() else {
             return;
         };
-        if lift.revision != self.game.doc.revision || lift.preview == Some((to, rot)) {
+        // sync_terrain consumes terrain_brushed after uploading a preview. A
+        // matching cached transform is reusable only while that preview is
+        // still queued; once consumed, queue it again for the next held-drag frame.
+        if lift.revision != self.game.doc.revision
+            || (lift.preview == Some((to, rot)) && self.game.terrain_brushed.is_some())
+        {
             return;
         }
         // The document is authoritative after undo/redo and after a previous
