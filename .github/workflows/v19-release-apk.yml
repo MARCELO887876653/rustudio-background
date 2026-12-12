@@ -1,4 +1,4 @@
-name: RuStudio V21 Play Controls signed release
+name: RuStudio V22 Play Controls signed release
 
 on:
   workflow_dispatch:
@@ -22,11 +22,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v21-play-controls-release
+  group: rustudio-v22-play-controls-release
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004019"
+  ANDROID_VERSION_CODE: "1004020"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -107,7 +107,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V21 Play Controls ARM64 release APK
+      - name: Build V22 Play Controls ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -123,7 +123,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004019"
+          test "$version_code" = "1004020"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -137,32 +137,32 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V21-Playtest-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V21-Playtest-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V22-Playtest-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V22-Playtest-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V21-Playtest-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V22-Playtest-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v21-play-controls-arm64
+          name: rustudio-v22-play-controls-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V21 release asset for Samsung download
+      - name: Publish V22 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v21-1004019
-          name: RuStudio V21 — Play Controls
+          tag_name: rustudio-v22-1004020
+          name: RuStudio V22 — Play Controls
           body: |
-            ARM64 Android release for updating RuStudio V20.
-            versionCode: 1004019 (V20: 1004018).
+            ARM64 Android release for updating RuStudio V21.
+            versionCode: 1004020 (V21: 1004019).
             The workflow verifies the existing V19 signing certificate and APK alignment.
-            This is a prerelease; complete the remaining physical Play and lighting checks on the Samsung.
+            This is a prerelease; complete the remaining physical Play, lighting and terrain checks on the Samsung.
           files: |
-            release-dist/RuStudio-V21-Playtest-arm64.apk
+            release-dist/RuStudio-V22-Playtest-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false

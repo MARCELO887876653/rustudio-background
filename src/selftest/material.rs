@@ -181,6 +181,21 @@ impl SelfTest {
             .as_ref()
             .zip(ed.game.render_state.as_ref())
             .and_then(|(r, rs)| r.read_frame(rs));
+        // Optional evidence for investigating official content-atlas changes;
+        // the Studio reference thresholds below remain unchanged.
+        if let Some(dir) = std::env::var_os("RUSTUDIO_LIGHT_DUMP") {
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            if let Some(bytes) = rustudio_core::assets::read_studio_file("PlatformContent/pc/textures/studs.dds") {
+                let _ = std::fs::write(dir.join("studs.dds"), bytes.as_ref());
+            }
+            if let Some((w, h, pixels)) = &frame {
+                let _ = image::save_buffer(
+                    dir.join("material-textures.png"), pixels, *w, *h,
+                    image::ExtendedColorType::Rgba8,
+                );
+            }
+        }
         match (&frame, installed) {
             (Some(frame), true) => {
                 for ((name, _, x), (want_mean, want_sd)) in SURFACES.iter().zip(STUDIO) {

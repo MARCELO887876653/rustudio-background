@@ -7,6 +7,8 @@ use glam::Vec3;
 use rbx_dom_weak::types::{Color3, Enum, Ref, Variant};
 use rbx_dom_weak::InstanceBuilder;
 
+use egui::{Key, Modifiers};
+
 use super::{R6Test, SelfTest, Step};
 use crate::app::Editor;
 use rustudio_core::doc::{new_part, Document};
@@ -420,6 +422,11 @@ impl SelfTest {
             return false;
         };
         if self.r4.phase % 2 == 0 {
+            // Release fly keys left held by an earlier Play test before taking
+            // a calibrated lighting capture.
+            for k in [Key::W, Key::A, Key::S, Key::D, Key::Q, Key::E] {
+                self.queue.push(super::key(k, false, Modifiers::NONE));
+            }
             // Studio's references were taken offline (no material packs).
             rustudio_render::matpack::set_enabled(false);
             build(ed, scene);

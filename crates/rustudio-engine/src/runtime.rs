@@ -9368,6 +9368,8 @@ impl Runtime {
         let mut looked = 0usize;
         let mut freed: Vec<Ref> = Vec::new();
         let mut subtree = Vec::new();
+        let mut subtree_set = HashSet::new();
+        let mut internal_prop_refs: HashMap<Ref, usize> = HashMap::new();
         let started = Instant::now();
         let limit = Duration::from_secs_f64(mech::GC_PASS_MS / 1000.0);
         let deterministic = rbx_dom_weak::deterministic();
@@ -9393,12 +9395,15 @@ impl Runtime {
             }
             // Stops at the first instance something still holds: usually
             // the root itself (a template a script keeps unparented), so a
-            // held subtree costs one lookup, not a walk of all of it. A
-            // live Place A match keeps whole map pieces this way: walking them
+            // Lua-held or engine-pinned subtrees cost one lookup, not a walk
+            // of all of them. A live Place A match keeps whole map pieces this way: walking them
             // every pass was 45-70 ms twice a second.
+            // Lua-held instances and engine-pinned roots are external owners.
+            // Property references are checked after the whole orphan subtree
+            // is known, so sibling links (Beam -> Attachment, etc.) don't
+            // keep an otherwise unreachable tree alive.
             let held = |x: Ref| {
                 pinned(x)
-                    || w.prop_ref_counts.get(&x).is_some_and(|&n| n > 0)
                     || c.slots.get(&x).is_some_and(|slot| {
                         // Slots contain only userdata or nil. Luau's
                         // truth test avoids rooting each checked userdata.
@@ -9429,6 +9434,26 @@ impl Runtime {
                 next += 1;
             }
             if next != subtree.len() {
+                continue;
+            }
+            subtree_set.clear();
+            subtree_set.extend(subtree.iter().copied());
+            internal_prop_refs.clear();
+            for owner in &subtree {
+                if let Some(edges) = w.prop_ref_edges.get(owner) {
+                    for (_, target) in edges {
+                        if subtree_set.contains(target) {
+                            *internal_prop_refs.entry(*target).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            let externally_referenced = subtree.iter().any(|x| {
+                let total = w.prop_ref_counts.get(x).copied().unwrap_or(0);
+                let internal = internal_prop_refs.get(x).copied().unwrap_or(0);
+                total > internal
+            });
+            if externally_referenced {
                 continue;
             }
             w.orphans.remove(&r);

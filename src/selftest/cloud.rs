@@ -206,6 +206,11 @@ impl SelfTest {
         match self.cloud.stage {
             0 => {
                 self.cloud.ok = true;
+                // Clear state left by earlier Play/cloud tests; this case is a
+                // signed-out local copy, not an active Team Create session.
+                ed.disconnect_live_session();
+                ed.reset_cloud_save_dialogs();
+                ed.cloud.api_override = None;
                 // A throwaway cache (RUSTUDIO_CACHE_DIR is the self-test's).
                 ed.cloud.cache = PlaceCache::default();
                 let _ = std::fs::remove_dir_all(&ed.cloud.cache.root);
@@ -387,7 +392,9 @@ impl SelfTest {
                     "Overwrite: saved revision {:?}, document at {v:?}, dirty={}, session upload snapshot={bytes_ok}, error {:?}",
                     ed.cloud.last_saved, ed.game.doc.dirty(), ed.cloud.save_error
                 ));
-                ed.ui_action(&egui::Context::default(), "publish");
+                // Exercise the upload pipeline directly: this CI scenario is
+                // intentionally signed out, so the UI action is gated.
+                ed.save_cloud(VersionType::Published, false);
                 self.cloud_next(f, 8);
             }
             8 => {
@@ -466,7 +473,7 @@ impl SelfTest {
                     format!("Publish As: relinked={linked}, recent={recent}, cached upload bytes={cached}, published snapshot={snapshot}, dirty={}, result={:?}",
                         ed.game.doc.dirty(), ed.cloud_upload_result()));
                 ed.close_cloud_upload();
-                ed.ui_action(&egui::Context::default(), "save_roblox");
+                ed.save_cloud(VersionType::Saved, false);
                 self.cloud_next(f, 11);
             }
             11 => {

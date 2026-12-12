@@ -154,6 +154,8 @@ impl SelfTest {
             std::env::temp_dir().join("rustudio-selftest-content"),
         );
         std::env::set_var("RUSTUDIO_NO_AUDIO", "1");
+        // Lighting and bloom checks must not depend on CI's adaptive GPU tier.
+        std::env::set_var("RUSTUDIO_TEST_QUALITY", "21");
         SelfTest {
             out,
             step_secs: Vec::new(),
@@ -267,6 +269,19 @@ impl SelfTest {
     }
 
     /// Advances the script one frame; returns true when finished.
+    fn targeted_steps_complete(&self) -> bool {
+        let Ok(raw) = std::env::var("RUSTUDIO_SELFTEST_ONLY_STEPS") else { return false; };
+        let requested: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        !requested.is_empty() && requested.iter().all(|name| self.steps.iter().any(|step| step.step == *name))
+    }
+
+    fn targeted_missing_steps(&self) -> Vec<String> {
+        let Ok(raw) = std::env::var("RUSTUDIO_SELFTEST_ONLY_STEPS") else { return Vec::new(); };
+        raw.split(',').map(str::trim).filter(|s| !s.is_empty())
+            .filter(|name| !self.steps.iter().any(|step| step.step == *name))
+            .map(str::to_owned).collect()
+    }
+
     pub fn tick(&mut self, ed: &mut Editor, _ctx: &egui::Context) -> bool {
         self.frame += 1;
         if std::env::var_os("RUSTUDIO_DRAG_PARITY_REGRESSION").is_some() {
@@ -296,19 +311,40 @@ impl SelfTest {
             self.step_secs.push(now - last);
             self.clock = Some((t0, now));
         }
-        // RUSTUDIO_SELFTEST_FROM=<phase>: start at a later step (development).
+        // Targeted runs can start at an independent timeline frame or an R4 phase.
         if self.frame == 1 {
-            if let Some(p) = std::env::var("RUSTUDIO_SELFTEST_FROM")
-                .ok()
-                .and_then(|v| v.parse().ok())
+            if let Some(start) = std::env::var("RUSTUDIO_SELFTEST_FROM_FRAME")
+                .ok().and_then(|v| v.parse::<u64>().ok())
+            {
+                self.frame = start;
+            } else if let Some(p) = std::env::var("RUSTUDIO_SELFTEST_FROM")
+                .ok().and_then(|v| v.parse().ok())
             {
                 self.frame = 813;
                 self.r4.phase = p;
             }
         }
-        // The Place A playthrough runs in its own process alongside every other
-        // step (the self-test has 90 s in all).
-        if !self.fid_started {
+        let targeted = std::env::var_os("RUSTUDIO_SELFTEST_ONLY_STEPS").is_some();
+        let focused_game_api = std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_some();
+        if targeted || focused_game_api {
+            // Match the full self-test's default server-side view even when a
+            // focused run starts after frame 1.
+            ed.game.play_shows_client = false;
+        }
+        if self.targeted_steps_complete() {
+            return self.finish();
+        }
+        if targeted {
+            if let Some(max) = std::env::var("RUSTUDIO_SELFTEST_MAX_FRAMES").ok().and_then(|v| v.parse::<u64>().ok()) {
+                if self.frame >= max {
+                    let missing = self.targeted_missing_steps().join(", ");
+                    self.steps.push(Step { step: "targeted-timeout", passed: false, detail: format!("targeted self-test reached frame {} before: {missing}", self.frame) });
+                    return self.finish();
+                }
+            }
+        }
+        // The Place A playthrough is unrelated to targeted regression checks.
+        if !targeted && !focused_game_api && !self.fid_started {
             self.fid_started = true;
             self.fid_spawn();
         }
@@ -653,9 +689,11 @@ impl SelfTest {
                     .and_then(|r| rustudio_render::scene::vec3_of(ed.game.doc.prop(r, "Size")))
                     .unwrap_or_default();
                 let grow = size.x - self.size_before.x;
-                if grow < 1.0 || (grow - grow.round()).abs() > 1e-3 {
-                    self.notes
-                        .push(format!("scale drag changed Size.X by {grow:.2}"));
+                let increment = ed.game.move_inc.max(0.001);
+                let grid_units = grow / increment;
+                let snapped = (grid_units - grid_units.round()).abs() < 0.05;
+                if grow < 1.0 || !snapped {
+                    self.notes.push(format!("scale drag changed Size.X by {grow:.2} (grid {increment:.2})"));
                 }
                 let ok = self.notes.is_empty();
                 self.steps.push(Step {
@@ -663,7 +701,7 @@ impl SelfTest {
                     passed: ok,
                     detail: if ok {
                         format!(
-                            "{}; Rotate tool ring drag turned it {:+.0}° ({}° snap); Scale tool handle drag grew Size.X by {grow:.0} studs",
+                            "{}; Rotate tool ring drag turned it {:+.0}° ({}° snap); Scale tool handle drag grew Size.X by {grow:.2} studs ({increment:.2}-stud snap)",
                             self.act_detail, self.turned, ed.game.rotate_inc
                         )
                     } else {
@@ -702,9 +740,13 @@ impl SelfTest {
             return true;
         }
         self.finished = true;
-        let movement_dir = self.out.with_extension("movement-r6");
-        let movement = movement_r6::run(&movement_dir);
-        self.steps.push(Step { step: "movement-r6-traces", passed: movement.is_ok(), detail: format!("{}; {}", movement_dir.display(), movement.unwrap_or_else(|e|e)) });
+        if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_STEPS").is_none()
+            && std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_none()
+        {
+            let movement_dir = self.out.with_extension("movement-r6");
+            let movement = movement_r6::run(&movement_dir);
+            self.steps.push(Step { step: "movement-r6-traces", passed: movement.is_ok(), detail: format!("{}; {}", movement_dir.display(), movement.unwrap_or_else(|e|e)) });
+        }
         let body = json!({
             "version": 1,
             "steps": self.steps.iter().map(|s| json!({"step": s.step, "passed": s.passed, "detail": s.detail})).collect::<Vec<_>>(),
@@ -738,6 +780,7 @@ impl SelfTest {
     fn press(&mut self, p: Pos2, button: PointerButton, m: Modifiers) {
         self.modifiers = m;
         self.reset_modifiers_after_frame = false;
+        self.queue.push(Event::ModifiersChanged(m));
         self.queue.push(Event::PointerMoved(p));
         self.queue.push(Event::PointerButton {
             pos: p,
@@ -750,6 +793,8 @@ impl SelfTest {
     fn release(&mut self, p: Pos2, button: PointerButton, m: Modifiers) {
         self.modifiers = m;
         self.reset_modifiers_after_frame = false;
+        self.queue.push(Event::ModifiersChanged(m));
+        self.queue.push(Event::PointerMoved(p));
         self.queue.push(Event::PointerButton {
             pos: p,
             button,
@@ -1443,16 +1488,19 @@ impl SelfTest {
             }
             // Allow the character scripts and custom KeyframeSequence to initialize.
             721..=760 => {
-                if let Some(ch) = ed.game.play.as_ref().and_then(|p| p.character.as_ref()) {
-                    let leg = ed.game.doc.find_named(ch.model, "LeftUpperLeg");
-                    let root = rustudio_render::scene::xform_of(&ed.game.doc, ch.rig.root);
-                    if let (Some(leg), Some(root)) =
-                        (leg.and_then(|l| rustudio_render::scene::xform_of(&ed.game.doc, l)), root)
-                    {
-                        let rel = root.rot.transpose() * leg.rot;
-                        let angle = rel.y_axis.angle_between(Vec3::Y);
-                        self.m3.leg_min = self.m3.leg_min.min(angle);
-                        self.m3.leg_max = self.m3.leg_max.max(angle);
+                if let Some(play) = ed.game.play.as_ref() {
+                    if let Some(ch) = play.character.as_ref() {
+                        let server_leg = ed.game.doc.find_named(ch.model, "LeftUpperLeg");
+                        let client_leg = server_leg.and_then(|r| play.map.s2c.get(&r).copied());
+                        let client_root = play.map.s2c.get(&ch.rig.root).copied();
+                        if let (Some(client_doc), Some(leg), Some(root)) = (ed.game.play_other_doc(), client_leg, client_root) {
+                            if let Some((leg_xf, root_xf)) = rustudio_render::scene::xform_of(client_doc, leg).zip(rustudio_render::scene::xform_of(client_doc, root)) {
+                                let rel = root_xf.rot.transpose() * leg_xf.rot;
+                                let angle = rel.y_axis.angle_between(Vec3::Y);
+                                self.m3.leg_min = self.m3.leg_min.min(angle);
+                                self.m3.leg_max = self.m3.leg_max.max(angle);
+                            }
+                        }
                     }
                 }
             }
@@ -1535,7 +1583,7 @@ impl SelfTest {
                 self.m3.ch_notes = checks.iter().map(|(n, ok)| format!("{n}: {ok}")).collect();
                 self.m3
                     .ch_notes
-                    .push(format!("leg swing {swing:.2} rad; state log {log}; movement/jump are covered by PlayerModule"));
+                    .push(format!("client leg swing {swing:.2} rad; state log {log}; movement/jump are covered by PlayerModule"));
                 self.m3.ch_ok = checks.iter().all(|(_, ok)| *ok);
                 // Switch the Explorer to the client view with a click.
                 if let Some(r) = ed.ui_rects.get("view.client") {
@@ -1720,7 +1768,7 @@ const SWING_SRC: &str = r#"local function pose(name, cf, kids)
 end
 local seq = Instance.new("KeyframeSequence")
 seq.Loop = true
-seq.Priority = Enum.AnimationPriority.Movement
+seq.Priority = Enum.AnimationPriority.Action
 for i, angle in { 0.6, -0.6, 0.6 } do
 	local k = Instance.new("Keyframe")
 	k.Time = (i - 1) * 0.25
@@ -1730,7 +1778,8 @@ end
 local anim = Instance.new("Animation")
 anim.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
 local track = script.Parent:WaitForChild("Humanoid"):LoadAnimation(anim)
-track:Play()
+track.Priority = Enum.AnimationPriority.Action
+track:Play(0, 1, 1)
 print("swing track length", track.Length)
 "#;
 

@@ -39,12 +39,21 @@ pub(super) struct PauseMenuTest {
 impl SelfTest {
     /// Phases 254..=255.
     pub(super) fn tick_pause_menu(&mut self, f: u64, ed: &mut Editor) -> bool {
+        // This test exercises Rustudio's fallback menu, not CoreScripts' menu.
+        if self.r4.phase == 254 && self.pmenu.started != 0 {
+            if let Some(play) = ed.game.play.as_mut() {
+                play.game.core_scripts_active = false;
+            }
+        }
         let t = f.saturating_sub(self.pmenu.started);
         let vp = ed.game.viewport_rect;
         match self.r4.phase {
             254 if self.pmenu.started == 0 => {
                 ed.set_document(Document::new_place());
                 ed.start_play(rustudio_engine::runtime::RunMode::Play);
+                if let Some(play) = ed.game.play.as_mut() {
+                    play.game.core_scripts_active = false;
+                }
                 self.pmenu = PauseMenuTest { started: f, ok: true, ..Default::default() };
             }
             // A client script holds LockCenter every frame (Place A does in a round)

@@ -1584,7 +1584,16 @@ impl Editor {
         if lift.revision != self.game.doc.revision || lift.preview == Some((to, rot)) {
             return;
         }
-        let Some((id, r, mut v)) = self.game.terrain_drawn.take() else {
+        let source = self.game.terrain_drawn.take().or_else(|| {
+            // The first region drag can arrive before the viewport has
+            // produced its first terrain draw. The document grid is the
+            // authoritative source for that initial preview.
+            let workspace = self.game.doc.workspace()?;
+            let terrain = self.game.doc.find_child(workspace, "Terrain")?;
+            let voxels = Voxels::from_dom(&self.game.doc.dom)?.ok()?;
+            Some((self.game.doc.id, terrain, voxels))
+        });
+        let Some((id, r, mut v)) = source else {
             return;
         };
         let base = lift.base_grid.get_or_insert_with(|| grid_of(lift.base.as_ref()));

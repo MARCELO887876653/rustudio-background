@@ -2854,6 +2854,11 @@ impl Game {
     }
 
     fn quality_profile(&self) -> Option<rustudio_render::quality::Profile> {
+        if let Some(level) = std::env::var("RUSTUDIO_TEST_QUALITY")
+            .ok().and_then(|value| value.parse::<u8>().ok())
+        {
+            return Some(rustudio_render::quality::Profile::at(level.clamp(1, 21)));
+        }
         let mut prof = if self.is_playing() {
             if let Some(level) = rustudio_engine::gui::share().saved_quality {
                 Some(match level {
