@@ -1576,6 +1576,11 @@ impl Editor {
         }
     }
 
+    /// Read-only query used by the targeted editor self-test.
+    pub(crate) fn lift_preview_matches(&self, to: RegionBox, rot: Rot) -> bool {
+        self.terrain_ed.lift.as_ref().is_some_and(|lift| lift.preview == Some((to, rot)))
+    }
+
     /// Live Edit: the lifted terrain shown placed in `to` while a handle is
     /// dragged, in the drawn grid only (just the touched chunks re-mesh).
     pub(crate) fn preview_lift(&mut self, to: RegionBox, rot: Rot) {

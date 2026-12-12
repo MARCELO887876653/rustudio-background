@@ -305,8 +305,7 @@ impl SelfTest {
                     } else {
                         same_content = false;
                     }
-                    let preview_marker = ed.terrain_ed.lift.as_ref()
-                        .is_some_and(|lift| lift.preview == Some((sel, region::IDENTITY)));
+                    let preview_marker = ed.lift_preview_matches(sel, region::IDENTITY);
                     let preview_queued = ed.game.terrain_brushed.as_ref()
                         .is_some_and(|(v, _, _)| v.count() > 0);
                     let preview_drawn = ed.game.terrain_drawn.as_ref()
@@ -321,9 +320,7 @@ impl SelfTest {
                     let drawn_count = ed.game.terrain_drawn.as_ref().map_or(0, |(_, _, v)| v.count());
                     let content_count = self.ted.content.as_ref().map_or(0, |v| v.count());
                     self.ted.ok &= live && doc_same;
-                    let lift_state = ed.terrain_ed.lift.as_ref()
-                        .map(|lift| (lift.revision, lift.from, lift.preview));
-                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, live preview grid active={live_preview}, marker={preview_marker}, lift={lift_state:?}, doc_revision={}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}, max occupancy delta={max_occupancy_delta}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, ed.game.doc.revision, shown.count()));
+                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, live preview grid active={live_preview}, marker={preview_marker}, doc_revision={}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}, max occupancy delta={max_occupancy_delta}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, ed.game.doc.revision, shown.count()));
                 }
             }
             _ if self.ted.stage == 1 && t == self.ted.t0 + 9 => {
