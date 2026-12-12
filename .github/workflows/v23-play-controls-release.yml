@@ -1,4 +1,4 @@
-name: RuStudio V24 Background MCP signed ARM64 release
+name: RuStudio V25 Team Create Background MCP signed ARM64 release
 # This workflow builds the selected V24 source ref and signs with the existing V19 certificate.
 
 on:
@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004022"
+  ANDROID_VERSION_CODE: "1004023"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -80,6 +80,10 @@ jobs:
               "separate Play-start permission": ('src/mcp/background_session.rs', '"play" => permissions.local_play_start_authorized'),
               "one-session Play grant": ('src/mcp/background_session.rs', 'fn authorized_background_play_start_binds_one_session()'),
               "separate Luau permission": ('src/mcp/background_session.rs', '"run_luau" => permissions.local_play_luau_authorized'),
+              "Team Create place-bound identity": ('src/mcp/background_session.rs', 'self.team_create_ids != ctx.team_create_ids'),
+              "Team Create separate permission": ('src/mcp/background_session.rs', 'permissions.live_team_create_authorized'),
+              "Team Create context gate": ('src/mcp/mod.rs', 'allows_tool_in_context('),
+              "Team Create explicit UI opt-in": ('src/mcp/ui.rs', 'Team Create background access (current joined place only; shared writes still require Live group)'),
               "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
               "one-client background cap": ('src/app.rs', 'self.ui.server_client_count = 1;'),
               "retained GPU preview": ('src/mcp/exec.rs', 'Background capture used direct readback of the retained GPU 3D viewport target.'),
@@ -196,11 +200,11 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: rustudio-v24-1004022
-          name: RuStudio V24 — Background MCP
+          name: RuStudio V25 — Team Create Background MCP
           body: |
             ARM64 Android release for updating RuStudio V23.
-            versionCode: 1004022 (V23: 1004021).
-            Adds a separate default-off local permission for starting one-client Playtest in the background; the grant binds to that one Play session and is revoked on Stop, lock, document change, service stop or permission change.
+            versionCode: 1004023 (V24: 1004022).
+            Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. The grant is revoked on lock, place/session change, service stop or permission change.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
             The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
