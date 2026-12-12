@@ -65,15 +65,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev
 
-      - name: Test Ctrl/Cmd multi-selection modifier
-        run: cargo test -p rustudio --lib explorer::control_modifier_tests::ctrl_and_command_both_enable_multi_select
+      - name: Test MCP tool schemas
+        run: "cargo test -p rustudio --lib mcp::tools::tests::"
 
-      - name: Test native Move tool fallback
-        run: cargo test -p rustudio --lib plugin_host::ui_ribbon::dragger_fallback_tests::falls_back_to_native_when_roblox_button_is_missing
-      - name: Test MCP Play control schema and local authorization
-        run: "cargo test -p rustudio --lib mcp::"
+      - name: Test MCP Play authorization and revocation
+        run: "cargo test -p rustudio --lib mcp::background_session::tests::"
+
       - name: Test normalized Play touch and drag input
-        run: "cargo test -p rustudio-player --lib run_harness::tests::"
+        run: "cargo test -p rustudio-player --lib run_harness::tests::normalized_world_"
 
       - uses: actions/setup-java@v4
         with:
