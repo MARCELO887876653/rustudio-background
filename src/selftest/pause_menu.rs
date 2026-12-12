@@ -51,6 +51,7 @@ impl SelfTest {
             254 if self.pmenu.started == 0 => {
                 ed.set_document(Document::new_place());
                 ed.start_play(rustudio_engine::runtime::RunMode::Play);
+                ed.game.play_shows_client = true;
                 if let Some(play) = ed.game.play.as_mut() {
                     play.game.core_scripts_active = false;
                 }

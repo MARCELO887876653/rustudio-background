@@ -120,6 +120,16 @@ fn set(ed: &mut Editor, r: Ref, name: &str, v: Variant) {
     }
 }
 
+fn set_calibration_camera(ed: &mut Editor) {
+    // Studio's calibration view: from (4, 9, 22) toward (4, 2, 0), FOV 70.
+    ed.game.cam = rustudio_render::camera::Camera::default();
+    ed.game.view_render_size = Some(STUDIO_VIEW);
+    ed.game.cam.pos = Vec3::new(4.0, 9.0, 22.0);
+    ed.game.cam.yaw = 0.0;
+    ed.game.cam.pitch = (-7.0f32).atan2(22.0);
+    ed.game.cam.fov_deg = 70.0;
+}
+
 fn build(ed: &mut Editor, scene: &LightScene) {
     ed.set_document(Document::new_place());
     ed.show_grid = false;
@@ -286,14 +296,7 @@ fn build(ed: &mut Editor, scene: &LightScene) {
             ),
         );
     }
-    // Studio's calibration view: from (4, 9, 22) toward (4, 2, 0), FOV 70.
-    // Reset all camera state so a previous view tween cannot move this scene.
-    ed.game.cam = rustudio_render::camera::Camera::default();
-    ed.game.view_render_size = Some(STUDIO_VIEW);
-    ed.game.cam.pos = Vec3::new(4.0, 9.0, 22.0);
-    ed.game.cam.yaw = 0.0;
-    ed.game.cam.pitch = (-7.0f32).atan2(22.0);
-    ed.game.cam.fov_deg = 70.0;
+    set_calibration_camera(ed);
 }
 
 /// The view size of Studio's captures.
@@ -460,6 +463,13 @@ impl SelfTest {
             if f.saturating_sub(self.r6.started) % 10 == 0 {
                 ed.game.lighting.refresh_lightgrid_now();
             }
+            return false;
+        }
+        // Camera input can change the view while the light grid/sky load.
+        // Re-pin the calibration view and wait one frame before sampling it.
+        set_calibration_camera(ed);
+        if !self.r6.camera_reset {
+            self.r6.camera_reset = true;
             return false;
         }
         let frame = ed.game

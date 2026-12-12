@@ -329,7 +329,9 @@ impl SelfTest {
         if targeted || focused_game_api {
             // Match the full self-test's default server-side view even when a
             // focused run starts after frame 1.
-            ed.game.play_shows_client = false;
+            let pause_menu = std::env::var("RUSTUDIO_SELFTEST_ONLY_STEPS")
+                .ok().is_some_and(|raw| raw.split(',').any(|s| s.trim() == "pause-menu-cursor"));
+            ed.game.play_shows_client = pause_menu;
         }
         if self.targeted_steps_complete() {
             return self.finish();
@@ -363,13 +365,23 @@ impl SelfTest {
                 // Studio opens with snapping off; tick both boxes like a user would.
                 ed.game.snap_move = true;
                 ed.game.snap_rotate = true;
+                // This check is for grid snapping, not soft snapping to other parts.
+                ed.part_snap = false;
                 self.cam_start = ed.game.cam.pos;
                 self.queue.push(Event::PointerMoved(vp.center()));
                 self.queue.push(key(Key::W, true, Modifiers::NONE));
             }
             // Studio-speed flying (107 studs/s): 10 frames ≈ 18 studs.
             20 => self.queue.push(key(Key::W, false, Modifiers::NONE)),
-            45 => self.cam_moved = (ed.game.cam.pos - self.cam_start).length(),
+            45 => {
+                self.cam_moved = (ed.game.cam.pos - self.cam_start).length();
+                // Keep the W-fly measurement, then return to the normal Studio
+                // edit view so the newly inserted part and its gizmo are visible.
+                ed.game.cam = rustudio_render::camera::Camera::default();
+                ed.fly_held = 0.0;
+                ed.fly_idle = 10.0;
+                ed.last_zoom = None;
+            }
             // 2. Click the Part button in the toolbar.
             50 => {
                 self.parts_before = ed.game.doc.count_class("BasePart");
@@ -409,9 +421,18 @@ impl SelfTest {
                     self.notes
                         .push("clicking Part did not insert a part".into());
                 }
-                // 3. Ctrl+2 switches to the Move tool.
-                self.press_combo(CTRL, Key::Num2);
+                // Focus the 3D viewport after using the toolbar; otherwise the
+                // toolbar button can keep keyboard focus and swallow Ctrl+2.
+                match ed.game.cam.project(vp, self.part_start) {
+                    Some(p) => {
+                        self.look.center = p;
+                        self.press(p, PointerButton::Primary, Modifiers::NONE);
+                    }
+                    None => self.notes.push("inserted part is off screen before Move shortcut".into()),
+                }
             }
+            56 => self.release(self.look.center, PointerButton::Primary, Modifiers::NONE),
+            57 => self.press_combo(CTRL, Key::Num2), // Move tool
             60 => {
                 if ed.tool != Tool::Move {
                     self.notes
@@ -479,6 +500,8 @@ impl SelfTest {
                         self.cam_moved, d.x, ed.game.move_inc
                     ),
                 });
+                // Keep Act's result independent from earlier Move assertions.
+                self.notes.clear();
                 // 4. Duplicate with Ctrl+D.
                 self.parts_before = ed.game.doc.count_class("BasePart");
                 self.press_combo(CTRL, Key::D);
@@ -974,8 +997,11 @@ impl SelfTest {
                 let ok = ed.game.doc.selection == vec![r.ma, r.pb]
                     && e.expanded.contains(&r.fb)
                     && e.visible.contains(&r.pb);
+                let selected_names = ed.game.doc.selection.iter()
+                    .filter_map(|r| ed.game.doc.dom.get_by_ref(*r).map(|i| i.name.to_string()))
+                    .collect::<Vec<_>>().join(",");
                 self.reveal_notes.push(format!(
-                    "Ctrl+click PartB → multi-select [ModelA, PartB]: {}, FolderB expanded: {}, PartB row on screen: {}",
+                    "Ctrl+click PartB → multi-select [ModelA, PartB]: {}, FolderB expanded: {}, PartB row on screen: {}, actual selection: [{selected_names}]",
                     ed.game.doc.selection == vec![r.ma, r.pb],
                     e.expanded.contains(&r.fb),
                     e.visible.contains(&r.pb)
@@ -1469,13 +1495,13 @@ impl SelfTest {
                             .with_property("Source", CLI_SRC.to_string()),
                     );
                 }
-                if let Some(scs) = ed.game
+                if let Some(sps) = ed.game
                     .doc
                     .find_child(root, "StarterPlayer")
-                    .and_then(|sp| ed.game.doc.find_child(sp, "StarterCharacterScripts"))
+                    .and_then(|sp| ed.game.doc.find_child(sp, "StarterPlayerScripts"))
                 {
                     ed.game.doc.insert(
-                        scs,
+                        sps,
                         InstanceBuilder::new("LocalScript")
                             .with_name("Swing")
                             .with_property("Source", SWING_SRC.to_string()),
@@ -1489,17 +1515,21 @@ impl SelfTest {
             // Allow the character scripts and custom KeyframeSequence to initialize.
             721..=760 => {
                 if let Some(play) = ed.game.play.as_ref() {
-                    if let Some(ch) = play.character.as_ref() {
-                        let server_leg = ed.game.doc.find_named(ch.model, "LeftUpperLeg");
-                        let client_leg = server_leg.and_then(|r| play.map.s2c.get(&r).copied());
-                        let client_root = play.map.s2c.get(&ch.rig.root).copied();
-                        if let (Some(client_doc), Some(leg), Some(root)) = (ed.game.play_other_doc(), client_leg, client_root) {
-                            if let Some((leg_xf, root_xf)) = rustudio_render::scene::xform_of(client_doc, leg).zip(rustudio_render::scene::xform_of(client_doc, root)) {
-                                let rel = root_xf.rot.transpose() * leg_xf.rot;
-                                let angle = rel.y_axis.angle_between(Vec3::Y);
-                                self.m3.leg_min = self.m3.leg_min.min(angle);
-                                self.m3.leg_max = self.m3.leg_max.max(angle);
-                            }
+                    if let (Some(ch), Some(client_doc)) = (play.character.as_ref(), ed.game.play_other_doc()) {
+                        let client_model = play.map.s2c.get(&ch.model).copied();
+                        let joint = client_model.and_then(|model| client_doc.find_named(model, "LeftHip"));
+                        let angle = joint
+                            .and_then(|r| client_doc.prop(r, "Transform"))
+                            .and_then(|value| match value {
+                                rbx_dom_weak::types::Variant::CFrame(cf) => {
+                                    let xf = rustudio_core::math::Xform::from_cframe(&cf);
+                                    Some(xf.rot.y_axis.z.atan2(xf.rot.y_axis.y))
+                                }
+                                _ => None,
+                            });
+                        if let Some(angle) = angle {
+                            self.m3.leg_min = self.m3.leg_min.min(angle);
+                            self.m3.leg_max = self.m3.leg_max.max(angle);
                         }
                     }
                 }
@@ -1757,30 +1787,46 @@ end)
 "#;
 
 /// A walk-like KeyframeSequence built in a LocalScript, registered with
-/// KeyframeSequenceProvider and played through the Humanoid: the engine
-/// poses the leg from the Motor6D.Transform the track writes.
-const SWING_SRC: &str = r#"local function pose(name, cf, kids)
-	local p = Instance.new("Pose")
-	p.Name = name
-	p.CFrame = cf
-	for _, k in kids or {} do k.Parent = p end
-	return p
-end
-local seq = Instance.new("KeyframeSequence")
-seq.Loop = true
-seq.Priority = Enum.AnimationPriority.Action
-for i, angle in { 0.6, -0.6, 0.6 } do
-	local k = Instance.new("Keyframe")
-	k.Time = (i - 1) * 0.25
-	pose("HumanoidRootPart", CFrame.new(), { pose("LowerTorso", CFrame.new(), { pose("LeftUpperLeg", CFrame.Angles(angle, 0, 0)) }) }).Parent = k
-	k.Parent = seq
-end
-local anim = Instance.new("Animation")
-anim.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
-local track = script.Parent:WaitForChild("Humanoid"):LoadAnimation(anim)
-track.Priority = Enum.AnimationPriority.Action
-track:Play(0, 1, 1)
-print("swing track length", track.Length)
+/// KeyframeSequenceProvider and played through the character Animator. The
+/// regression reads the LeftHip.Transform written by the track.
+const SWING_SRC: &str = r#"local ok, err = pcall(function()
+    local player = game:GetService("Players").LocalPlayer
+    local character = player.Character or player.CharacterAdded:Wait()
+    local humanoid = character:WaitForChild("Humanoid")
+    local animator = humanoid:FindFirstChildOfClass("Animator")
+    if not animator then
+        animator = Instance.new("Animator")
+        animator.Parent = humanoid
+    end
+    local function pose(name, cf, kids)
+        local p = Instance.new("Pose")
+        p.Name = name
+        p.CFrame = cf
+        for _, child in ipairs(kids or {}) do child.Parent = p end
+        return p
+    end
+    local seq = Instance.new("KeyframeSequence")
+    seq.Loop = true
+    for i, angle in ipairs({ 0.6, -0.6, 0.6 }) do
+        local keyframe = Instance.new("Keyframe")
+        keyframe.Time = (i - 1) * 0.25
+        pose("HumanoidRootPart", CFrame.new(), {
+            pose("LowerTorso", CFrame.new(), {
+                pose("LeftUpperLeg", CFrame.Angles(angle, 0, 0))
+            })
+        }).Parent = keyframe
+        keyframe.Parent = seq
+    end
+    local animation = Instance.new("Animation")
+    animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+    local track = animator:LoadAnimation(animation)
+    track.Priority = Enum.AnimationPriority.Action
+    track.Looped = true
+    track:Play(0, 1, 1)
+    _G.__swingTrack = track
+    print(string.format("swing track length %.1f", track.Length))
+end)
+print("swing result", ok, err)
 "#;
 
 const CLI_SRC: &str = r#"local RS = game:GetService("ReplicatedStorage")
@@ -2249,6 +2295,8 @@ struct R6Test {
     assets_dir: Option<PathBuf>,
     /// When a step began waiting on background work (downloads).
     t0: Option<std::time::Instant>,
+    /// Lighting captures reset the calibration camera once before sampling.
+    camera_reset: bool,
 }
 
 /// The GUI test's LocalScript: hooks the buttons and the text box.

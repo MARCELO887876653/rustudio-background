@@ -3782,6 +3782,11 @@ impl Editor {
                 };
                 let hit = gui_hit.or_else(|| self.pick(rect, p, alt));
                 let add_mode = ctrl || shift || (touch_look_mode && self.mobile_ui.multi_select_add);
+                if std::env::var_os("RUSTUDIO_PICK_TRACE").is_some() {
+                    let hit_name = hit.and_then(|r| self.game.doc.dom.get_by_ref(r).map(|i| format!("{}:{}", i.name, i.class)));
+                    eprintln!("[viewport click] pos={p:?} ctrl={ctrl} shift={shift} hit={hit_name:?} selection_before={:?}",
+                        self.game.doc.selection.iter().filter_map(|r| self.game.doc.dom.get_by_ref(*r).map(|i| i.name.to_string())).collect::<Vec<_>>());
+                }
                 let is_double_tap = touch_look_mode
                     && self.mobile_ui.layout.double_tap_focus
                     && hit.is_some()

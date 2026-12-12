@@ -1549,7 +1549,9 @@ impl Editor {
     /// Starts a Transform of what `at` holds, unless one is going on that
     /// nothing else has changed since.
     fn lift_region(&mut self, at: RegionBox) {
-        if self.terrain_ed.lift.as_ref().is_some_and(|l| l.revision == self.game.doc.revision) {
+        if self.terrain_ed.lift.as_ref().is_some_and(|l| {
+            l.revision == self.game.doc.revision && l.from == Some(at)
+        }) {
             return;
         }
         let base = self.terrain_ref().and_then(|t| self.game.doc.prop(t, "SmoothGrid"));
@@ -1584,14 +1586,14 @@ impl Editor {
         if lift.revision != self.game.doc.revision || lift.preview == Some((to, rot)) {
             return;
         }
-        let source = self.game.terrain_drawn.take().or_else(|| {
-            // The first region drag can arrive before the viewport has
-            // produced its first terrain draw. The document grid is the
-            // authoritative source for that initial preview.
-            let workspace = self.game.doc.workspace()?;
-            let terrain = self.game.doc.find_child(workspace, "Terrain")?;
-            let voxels = Voxels::from_dom(&self.game.doc.dom)?.ok()?;
-            Some((self.game.doc.id, terrain, voxels))
+        // The document is authoritative after undo/redo and after a previous
+        // live preview. A stale/empty drawn grid must not replace its contents.
+        let source = self.terrain_ref().and_then(|terrain| {
+            Voxels::from_dom(&self.game.doc.dom)?
+                .ok()
+                .map(|voxels| (self.game.doc.id, terrain, voxels))
+        }).or_else(|| {
+            self.game.terrain_drawn.take().filter(|(_, _, voxels)| voxels.count() > 0)
         });
         let Some((id, r, mut v)) = source else {
             return;

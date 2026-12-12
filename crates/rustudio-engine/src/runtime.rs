@@ -9405,9 +9405,11 @@ impl Runtime {
             let held = |x: Ref| {
                 pinned(x)
                     || c.slots.get(&x).is_some_and(|slot| {
-                        // Slots contain only userdata or nil. Luau's
-                        // truth test avoids rooting each checked userdata.
-                        c.weak.as_ref().is_some_and(|t| t.raw_get::<bool>(*slot).unwrap_or(false))
+                        // The weak cache stores Instance userdata, not booleans.
+                        // A failed bool conversion must never collect a Lua-held Instance.
+                        c.weak.as_ref().is_some_and(|t| {
+                            matches!(t.raw_get::<Value>(*slot), Ok(Value::UserData(_)))
+                        })
                     })
             };
             looked += 1;

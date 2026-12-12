@@ -1,0 +1,238 @@
+name: RuStudio V22 Playtest targeted regression self-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Git ref to test
+        required: true
+        default: v22-fix2
+        type: string
+      test_mode:
+        description: Full suite, all V21 regressions, only the remaining failures, or focused game API
+        required: true
+        default: failed-only
+        type: choice
+        options:
+          - full
+          - targeted
+          - failed-only
+          - game-api-only
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-v22-playtest-targeted-selftest
+  cancel-in-progress: false
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_INCREMENTAL: 0
+  RUSTUDIO_NO_AUDIO: 1
+  RUSTUDIO_NO_UPDATE_CHECK: 1
+  RUSTUDIO_VISIBLE_TESTS: 1
+  RUSTUDIO_BUILTIN_PLUGINS: 1
+  RUSTUDIO_TEST_QUALITY: 21
+  RUSTUDIO_LIGHT_DUMP: artifacts/debug
+  RUSTUDIO_PICK_TRACE: 1
+  V22_TEST_MODE: ${{ inputs.test_mode }}
+  WGPU_BACKEND: gl
+  LIBGL_ALWAYS_SOFTWARE: 1
+  XDG_RUNTIME_DIR: /tmp
+
+jobs:
+  play-runtime-selftest:
+    name: Interactive Play runtime self-test (Xvfb)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref }}
+      - name: Add QA-only right-click assertion to the Play harness
+        if: ${{ inputs.test_mode == 'full' || inputs.test_mode == 'game-api-only' }}
+        run: |
+          mkdir -p artifacts
+          python3 - <<'PY'
+          p = "src/selftest.rs"
+          with open(p, encoding="utf-8") as f:
+              s = f.read()
+          replacements = [
+              (
+                  'button.ClickDetector.MouseHoverEnter:Connect(function(player) print("hover " .. player.Name) end)\n',
+                  'button.ClickDetector.MouseHoverEnter:Connect(function(player) print("hover " .. player.Name) end)\nbutton.ClickDetector.RightMouseClick:Connect(function(player) print("right clicked by " .. player.Name) end)\n',
+              ),
+              (
+                  '                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));\n',
+                  '                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 1));\n                            s.game.input.clicks.push((b, Vec3::new(6.0, 2.0, 0.0), 2));\n',
+              ),
+              (
+                  '                    "clicked by Player",\n                    "hover Player",\n',
+                  '                    "clicked by Player",\n                    "right clicked by Player",\n                    "hover Player",\n',
+              ),
+              (
+                  'in Play: ClickDetector MouseClick + MouseHoverEnter with the player,',
+                  'in Play: ClickDetector MouseClick + RightMouseClick + MouseHoverEnter with the player,',
+              ),
+              (
+                  '                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
+                  '                    if std::env::var_os("RUSTUDIO_SELFTEST_ONLY_GAME_API").is_some() {\n                        return self.finish();\n                    }\n                    self.r4.phase = 10;\n                }\n            }\n            // Round 6: GUI drawing and clicking, an FBX pack, the lobby camera.\n',
+              ),
+          ]
+          for old, new in replacements:
+              if s.count(old) != 1:
+                  raise SystemExit(f"Expected exactly one occurrence, got {s.count(old)}: {old[:90]!r}")
+              s = s.replace(old, new, 1)
+          with open(p, "w", encoding="utf-8") as f:
+              f.write(s)
+          print("Applied 5 QA-only right-click and focused game-api patches to src/selftest.rs")
+          PY
+          git diff --check
+          git diff -- src/selftest.rs > artifacts/qa-selftest.patch
+          grep -q 'RightMouseClick' artifacts/qa-selftest.patch
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: recovery
+      - name: Install headless graphics and audio build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libasound2-dev libudev-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libx11-dev libx11-xcb-dev \
+            libxi-dev libxrandr-dev libxcursor-dev libxinerama-dev \
+            libxcb-xfixes0-dev libxcb-shape0-dev libxcb-xkb-dev \
+            libgl1-mesa-dev libgl1-mesa-dri libegl1-mesa-dev \
+            libvulkan1 mesa-vulkan-drivers xvfb xauth
+      - name: Build Rustudio once (separate from runtime timeout)
+        run: |
+          mkdir -p artifacts
+          set -o pipefail
+          timeout 40m cargo build --locked --bin rustudio 2>&1 | tee artifacts/build.log
+      - name: Install Roblox Studio content for real Play scripts
+        if: ${{ inputs.test_mode == 'full' || inputs.test_mode == 'targeted' || inputs.test_mode == 'failed-only' }}
+        run: |
+          set +e
+          timeout 20m ./target/debug/rustudio --install-studio-content 2>&1 | tee artifacts/studio-content-install.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            echo "::warning::Studio content installer exited $status; runtime self-test will record the resulting limitations."
+          fi
+          mkdir -p artifacts/debug
+          if [ -d "$HOME/.local/share/rustudio/studio" ]; then
+            find "$HOME/.local/share/rustudio/studio" -type f -iname 'studs.dds' -exec cp -f {} artifacts/debug/studs.dds \; -quit
+          fi
+          exit 0
+      - name: Run Rustudio editor self-test (full or focused Play API)
+        if: ${{ inputs.test_mode == 'full' || inputs.test_mode == 'game-api-only' }}
+        run: |
+          set -o pipefail
+          if [ "${{ inputs.test_mode }}" = "game-api-only" ]; then
+            export RUSTUDIO_SELFTEST_FROM=2
+            export RUSTUDIO_SELFTEST_ONLY_GAME_API=1
+          fi
+          timeout 35m xvfb-run -a -s "-screen 0 1265x867x24" \
+            ./target/debug/rustudio --demo --self-test artifacts/v20-playtest-selftest.json \
+            2>&1 | tee artifacts/v20-playtest-selftest.log
+      - name: Run targeted V21 regressions (no full-suite rerun)
+        if: ${{ inputs.test_mode == 'targeted' || inputs.test_mode == 'failed-only' }}
+        run: |
+          set -u
+          mkdir -p artifacts/targeted artifacts/debug
+          run_case() {
+            name="$1"; mode="$2"; start="$3"; steps="$4"; max_frame="$5"
+            out="artifacts/targeted/${name}.json"
+            rm -f "$out"
+            unset RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME RUSTUDIO_SELFTEST_ONLY_GAME_API
+            export RUSTUDIO_SELFTEST_ONLY_STEPS="$steps"
+            export RUSTUDIO_SELFTEST_MAX_FRAMES="$max_frame"
+            if [ "$mode" = frame ]; then
+              export RUSTUDIO_SELFTEST_FROM_FRAME="$start"
+            else
+              export RUSTUDIO_SELFTEST_FROM="$start"
+            fi
+            set +e
+            timeout 6m xvfb-run -a -s "-screen 0 1265x867x24" \
+              ./target/debug/rustudio --demo --self-test "$out" \
+              2>&1 | tee "artifacts/targeted/${name}.log"
+            status=${PIPESTATUS[0]}
+            set -e
+            echo "${name} exit=${status}" >> artifacts/targeted/run-status.txt
+            unset RUSTUDIO_SELFTEST_ONLY_STEPS RUSTUDIO_SELFTEST_MAX_FRAMES RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME
+          }
+          if [ "${{ inputs.test_mode }}" = "failed-only" ]; then
+            # Nine prior failures plus lighting-day, which shares the camera
+            # calibration code changed for night/soft. Other passing checks stay skipped.
+            run_case tools frame 1 'move,act' 500
+            run_case explorer frame 190 'explorer-reveal' 500
+            run_case character frame 680 'character' 1100
+            run_case lighting-day phase 40 'lighting-day' 2000
+            run_case lighting-night phase 42 'lighting-night' 2000
+            run_case lighting-soft phase 46 'lighting-soft' 2000
+            run_case gc phase 240 'gc' 5000
+            run_case terrain phase 116 'terrain-region' 2500
+            run_case pause-menu phase 254 'pause-menu-cursor' 2000
+          else
+            run_case tools frame 1 'move,act' 500
+            run_case explorer frame 190 'explorer-reveal' 500
+            run_case character frame 680 'character' 1100
+            run_case lighting phase 40 'lighting-day,lighting-night,lighting-soft' 4500
+            run_case material phase 70 'material-textures' 1600
+            run_case cloud phase 90 'cloud-place' 2500
+            run_case bloom phase 114 'bloom-smooth' 2000
+            run_case terrain phase 116 'terrain-region' 2500
+            run_case gc phase 240 'gc' 5000
+            run_case pause-menu phase 254 'pause-menu-cursor' 2000
+          fi
+          python3 - <<'PY'
+          import glob, json, os, sys
+          if os.environ.get("V22_TEST_MODE") == "failed-only":
+              expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "gc", "terrain-region"]
+          else:
+              expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "material-textures", "bloom-smooth", "cloud-place", "gc", "terrain-region"]
+          found = {}
+          timed_out = []
+          for path in glob.glob("artifacts/targeted/*.json"):
+              try:
+                  data = json.load(open(path, encoding="utf-8"))
+              except Exception as exc:
+                  print(f"INVALID {path}: {exc}")
+                  continue
+              for step in data.get("steps", []):
+                  name = step.get("step")
+                  if name == "targeted-timeout": timed_out.append((path, step.get("detail", "")))
+                  if name in expected: found[name] = step
+          missing = [name for name in expected if name not in found]
+          failed = [name for name in expected if name in found and not found[name].get("passed", False)]
+          passed = len(expected) - len(missing) - len(failed)
+          print(f"targeted={len(expected)} passed={passed} failed={len(failed)} missing={len(missing)}")
+          for name in expected:
+              if name not in found: print(f"MISSING {name}")
+              else: print(("PASS " if found[name].get("passed") else "FAIL ") + name + ": " + found[name].get("detail", ""))
+          for path, detail in timed_out: print(f"TIMEOUT {path}: {detail}")
+          if missing or failed or timed_out: sys.exit(1)
+          PY
+      - name: Require every self-test step to pass
+        if: ${{ inputs.test_mode == 'full' || inputs.test_mode == 'game-api-only' }}
+        run: |
+          python3 - <<'PY'
+          import json, sys
+          path = "artifacts/v20-playtest-selftest.json"
+          with open(path, encoding="utf-8") as f:
+              result = json.load(f)
+          steps = result.get("steps", [])
+          failed = [s for s in steps if not s.get("passed", False)]
+          print(f"steps={len(steps)} passed={len(steps)-len(failed)} failed={len(failed)}")
+          for step in steps:
+              print(("PASS" if step.get("passed") else "FAIL") + " " + step.get("step", "unknown") + ": " + step.get("detail", ""))
+          if not steps or failed:
+              sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v22-playtest-regression-results
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14

@@ -30,6 +30,8 @@ local kept = Instance.new("Part")
 kept.Name = "KeptOut"
 kept.Parent = workspace
 kept.Parent = nil
+-- Keep a strong Lua reference while the script yields between GC waves.
+_G.__gc_kept = kept
 for w = 1, WAVES do
 	for i = 1, N do
 		local p = Instance.new("Part")
@@ -65,10 +67,10 @@ for w = 1, WAVES do
 end
 task.wait(3)
 print(string.format("GCTEST done kb=%.0f kept=%s", gcinfo(), tostring(kept.Name)))
-task.wait(1.5)
-kept.Parent = workspace
-task.wait(0.2)
-print("GCTEST back=" .. tostring(workspace:FindFirstChild("KeptOut") ~= nil))
+local alive, name = pcall(function() return kept.Name end)
+local parented, err = pcall(function() kept.Parent = workspace end)
+local back = parented and workspace:FindFirstChild("KeptOut") ~= nil
+print("GCTEST back=" .. tostring(back) .. " alive=" .. tostring(alive) .. " name=" .. tostring(name) .. " err=" .. tostring(err))
 "#;
 
 #[derive(Default)]
