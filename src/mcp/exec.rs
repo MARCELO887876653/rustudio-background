@@ -731,16 +731,21 @@ impl Editor {
         #[cfg(target_os = "android")]
         if self.app_suspended {
             if target == "edit" {
-                return Err("Background Playtest Luau is limited to the running client or server; edit-mode execution requires the foreground.".into());
-            }
-            if !matches!(target, "client" | "server") {
-                return Err("Background Playtest Luau target must be client or server.".into());
+                if !self.mcp_is_live()
+                    || !self.mcp.background_permissions.live_team_create_authorized
+                {
+                    return Err("Background edit-mode Luau requires the separate approval for the currently joined Team Create place.".into());
+                }
+            } else {
+                if !matches!(target, "client" | "server") {
+                    return Err("Background Playtest Luau target must be client or server.".into());
+                }
+                if !self.mcp.background_permissions.local_play_luau_authorized {
+                    return Err("Play client/server Luau requires its separate Local Background Session opt-in.".into());
+                }
             }
             if code.len() > 16 * 1024 {
-                return Err("Background Playtest Luau is limited to 16 KiB per call.".into());
-            }
-            if !self.mcp.background_permissions.local_play_luau_authorized {
-                return Err("Play client/server Luau requires its separate Local Background Session opt-in.".into());
+                return Err("Background Luau is limited to 16 KiB per call.".into());
             }
         }
         #[cfg(target_os = "android")]
