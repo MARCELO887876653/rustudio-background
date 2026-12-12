@@ -441,6 +441,8 @@ mod tests {
         ctx.local_document = false;
         ctx.team_create_ids = Some((100, 200));
         ctx.permissions.live_team_create_authorized = true;
+        // Team Create approval must not implicitly enable the independent preview scope.
+        ctx.permissions.experimental_remote_preview = false;
 
         assert!(!allows_tool_in_context("play", false, true, ctx.permissions));
         assert!(!allows_tool_in_context("screenshot", false, true, ctx.permissions));
