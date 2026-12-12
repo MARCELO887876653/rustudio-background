@@ -390,6 +390,8 @@ pub const FILE: &[M] = &[
     S,
     I("Import", "Ctrl+M", "import_3d"),
     I("Import Roblox Model", "", "import_model"),
+    #[cfg(target_os = "android")]
+    I("Importar arquivos / ZIP", "", "android_storage_import"),
     I("Export as .obj", "", "export_obj"),
     I("Export as glTF", "", "export_gltf"),
     S,

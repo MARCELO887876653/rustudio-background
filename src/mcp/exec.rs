@@ -79,6 +79,22 @@ fn path_arg(a: &J, k: &str) -> R<PathBuf> {
     if !p.is_absolute() {
         return Err(format!("\"{k}\" must be an absolute path (rustudio's working folder isn't the agent's)"));
     }
+    #[cfg(target_os = "android")]
+    {
+        if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err("Parent traversal is not allowed in Android MCP paths.".into());
+        }
+        // Resolve even a not-yet-created output through its closest existing ancestor.
+        let mut existing = p.as_path();
+        while !existing.exists() {
+            existing = existing.parent().ok_or("Invalid path")?;
+        }
+        let resolved = existing.canonicalize().map_err(|_| "Cannot resolve Android MCP path")?;
+        let roots = [rustudio_core::android_ffi::files_dir(), rustudio_core::android_ffi::cache_dir()];
+        if !roots.into_iter().flatten().any(|root| root.canonicalize().is_ok_and(|r| resolved.starts_with(r))) {
+            return Err("Android shared storage is local-user-only. Use the in-app importer to stage selected files.".into());
+        }
+    }
     Ok(p)
 }
 
@@ -1435,6 +1451,9 @@ impl Editor {
         let name = req(a, "action")?;
         #[cfg(target_os = "android")]
         {
+            if name == "android_storage_import" {
+                return Err("Open the Android storage importer manually in the File menu.".into());
+            }
             if name == "remote-view" {
                 return self.mcp_remote_view();
             }

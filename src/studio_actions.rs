@@ -117,6 +117,8 @@ impl Editor {
         match a {
             "new" | "open" | "open_roblox" | "open_folder" | "close_place" => (edit, None),
             "import_model" => (true, None),
+            #[cfg(target_os = "android")]
+            "android_storage_import" => (edit && !self.dialogs.busy(), None),
             "export_obj" | "export_gltf" => (edit && sel, None),
             "import_3d" => {
                 if self.builtin_tools.plugins_enabled {
@@ -541,6 +543,8 @@ impl Editor {
                 self.cloud.refresh(client, tab);
             }
             "import_model" => self.insert_from_file(),
+            #[cfg(target_os = "android")]
+            "android_storage_import" => self.start_android_storage_import(),
             "export_obj" => self.export_obj_selection(),
             "export_gltf" => self.export_gltf_selection(),
             "import_3d" => {

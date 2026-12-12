@@ -1,6 +1,10 @@
 //! The editor: state shared by every panel, menus, toolbar, shortcuts and
 //! the docked layout.
 
+#[cfg(target_os = "android")]
+#[path = "android_storage_import.rs"]
+mod android_storage_import;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use rustudio_core::time::{Duration, Instant};
@@ -462,6 +466,8 @@ pub struct Editor {
     model_imports_tx: std::sync::mpsc::Sender<PendingModelImport>,
     model_imports_rx: std::sync::mpsc::Receiver<PendingModelImport>,
     pending_model_imports: usize,
+    #[cfg(target_os = "android")]
+    storage_import: Option<android_storage_import::ImportPlan>,
     #[cfg(target_arch = "wasm32")]
     pending_web_drop_target: Option<crate::toolbox::insert::Target>,
 }
@@ -929,6 +935,8 @@ impl RustudioApp {
             model_imports_tx,
             model_imports_rx,
             pending_model_imports: 0,
+            #[cfg(target_os = "android")]
+            storage_import: None,
             #[cfg(target_arch = "wasm32")]
             pending_web_drop_target: None,
         });
@@ -1830,6 +1838,12 @@ impl Editor {
         if let Some((purpose, paths)) = self.dialogs.poll_multi() {
             if !paths.is_empty() {
                 match purpose {
+                    #[cfg(target_os = "android")]
+                    Purpose::AndroidStorageImport { document } => {
+                        if let Some(path) = paths.first() {
+                            self.receive_android_storage_import(path, document);
+                        }
+                    }
                     Purpose::AssetManagerImport => self.asset_manager_import_files(paths),
                     Purpose::ImportLocalPlugins => {
                         let mut imported: Vec<String> = Vec::new();
@@ -1936,6 +1950,8 @@ impl Editor {
                 self.save_to(target);
             }
             Purpose::InsertModel => self.insert_model_file(path),
+            #[cfg(target_os = "android")]
+            Purpose::AndroidStorageImport { .. } => {},
             Purpose::SaveSelection { selection, document } => {
                 if self.game.doc.id != document {
                     self.error("Model export cancelled: document changed");
@@ -5756,6 +5772,8 @@ impl RustudioApp {
         }
         ed.poll_file_dialogs();
         ed.poll_model_imports();
+        #[cfg(target_os = "android")]
+        ed.android_storage_import_tick(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(result) = ed.export_jobs.poll(&ctx) {
             match result {

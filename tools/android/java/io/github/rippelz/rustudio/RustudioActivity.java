@@ -88,6 +88,7 @@ public class RustudioActivity extends NativeActivity {
     private final Object fileDialogLock = new Object();
     private CountDownLatch fileDialogLatch = null;
     private volatile String fileDialogResult = null;
+    private StorageImport storageImport;
     private volatile String pendingSaveDefaultName = "place.rbxl";
 
     // Hardware mouse pointer capture (Android API 26+ OnCapturedPointerListener)
@@ -1735,7 +1736,13 @@ public class RustudioActivity extends NativeActivity {
 
         runOnUiThread(() -> {
             try {
-                if (mode == 3) {
+                if (mode == 4) {
+                    storageImport = new StorageImport(this, result -> {
+                        storageImport = null;
+                        finishFileDialog(result);
+                    });
+                    storageImport.open();
+                } else if (mode == 3) {
                     Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                     intent.addCategory(Intent.CATEGORY_OPENABLE);
                     intent.setType("application/octet-stream");
@@ -1774,6 +1781,10 @@ public class RustudioActivity extends NativeActivity {
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == StorageImport.SETTINGS || requestCode == StorageImport.PICK) {
+            if (storageImport != null) storageImport.result(requestCode, resultCode, data);
+            return;
+        }
         if (requestCode == REQ_SAVE_DIALOG) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 finishFileDialog(null);

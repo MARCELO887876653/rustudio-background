@@ -22,6 +22,8 @@ pub enum Purpose {
     OpenFolder,
     SaveAs,
     InsertModel,
+    #[cfg(target_os = "android")]
+    AndroidStorageImport { document: u64 },
     /// The selection when the dialog opened.
     SaveSelection { selection: Vec<Ref>, document: u64 },
     ExportObj { selection: Vec<Ref>, document: u64 },
@@ -93,6 +95,20 @@ impl Dialogs {
             return true;
         }
         self.pending.is_some() || self.pending_multi.is_some()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn start_android_storage_import(&mut self, document: u64) -> bool {
+        if self.busy() { return false; }
+        let (tx, rx) = channel();
+        let ctx = self.ctx.clone();
+        if std::thread::Builder::new().name("storage-import-dialog".into()).spawn(move || {
+            let paths = rustudio_core::android_ffi::file_dialog(4, "Importar arquivos", "", "");
+            let _ = tx.send(paths);
+            if let Some(c) = ctx { c.request_repaint(); }
+        }).is_err() { return false; }
+        self.pending_multi = Some((Purpose::AndroidStorageImport { document }, rx));
+        true
     }
 
     /// Returns true if a single-file dialog is currently pending for `purpose`.
