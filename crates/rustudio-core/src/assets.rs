@@ -5908,24 +5908,41 @@ mod tests {
             job();
         }
         std::thread::scope(|scope| {
-            let (send, receive) = channel();
-            let scheduler = &scheduler;
+            let (needed_send, needed_receive) = channel();
+            let needed_scheduler = &scheduler;
             scope.spawn(move || {
-                let (job, priority) = scheduler.next();
+                let (job, priority) = needed_scheduler.next();
                 job();
-                send.send(priority).unwrap();
+                needed_send.send(priority).unwrap();
             });
             assert!(
-                receive.recv_timeout(Duration::from_millis(200)).is_err(),
-                "a fifth preload started while four were running"
+                needed_receive.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a preload started while all preload slots were occupied"
             );
-            // A needed download still goes through at once.
+            // The blocked worker, not a competing caller, takes the needed job.
             scheduler.push(Priority::Needed, note("needed-late"));
-            let (job, priority) = scheduler.next();
-            assert_eq!(priority, Priority::Needed);
-            job();
+            assert_eq!(
+                needed_receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Priority::Needed
+            );
+
+            // A separate worker remains blocked until a preload slot is freed.
+            let (preload_send, preload_receive) = channel();
+            let preload_scheduler = &scheduler;
+            scope.spawn(move || {
+                let (job, priority) = preload_scheduler.next();
+                job();
+                preload_send.send(priority).unwrap();
+            });
+            assert!(
+                preload_receive.recv_timeout(Duration::from_millis(200)).is_err(),
+                "a preload started before a slot was freed"
+            );
             scheduler.finished(Priority::Preload);
-            assert_eq!(receive.recv_timeout(Duration::from_secs(5)).unwrap(), Priority::Preload);
+            assert_eq!(
+                preload_receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Priority::Preload
+            );
         });
         assert_eq!(order.lock().unwrap().len(), MAX_PRELOAD_DOWNLOADS + 3);
     }
