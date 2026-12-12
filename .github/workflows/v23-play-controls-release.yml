@@ -85,6 +85,8 @@ jobs:
               "Team Create context gate": ('src/mcp/mod.rs', 'allows_tool_in_context('),
               "Team Create explicit UI opt-in": ('src/mcp/ui.rs', 'Team Create background access (current joined place only; shared writes still require Live group)'),
               "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
+              "background grant revalidation is suspension-aware": ('src/mcp/mod.rs', 'g.validate_if_suspended(&context, self.app_suspended)'),
+              "foreground resume preserves background grant": ('src/mcp/background_session.rs', 'pub fn validate_if_suspended('),
               "one-client background cap": ('src/app.rs', 'self.ui.server_client_count = 1;'),
               "retained GPU preview": ('src/mcp/exec.rs', 'Background capture used direct readback of the retained GPU 3D viewport target.'),
               "preview permission recheck": ('src/mcp/exec.rs', 'self.mcp.background_permissions.experimental_remote_preview'),
