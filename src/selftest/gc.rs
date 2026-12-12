@@ -24,6 +24,9 @@ const PER_PART: usize = 6;
 const SRC: &str = r#"local N, WAVES = ...
 local Debris = game:GetService("Debris")
 print(string.format("GCTEST base kb=%.0f", gcinfo()))
+-- Yield so the editor can sample the live Play baseline after runtime startup
+-- but before this script creates the 1,080 temporary instances.
+task.wait(0.1)
 local kept = Instance.new("Part")
 kept.Name = "KeptOut"
 kept.Parent = workspace
@@ -77,10 +80,8 @@ pub(super) struct GcTest {
     t0: Option<std::time::Instant>,
     settled_at: Option<std::time::Instant>,
     mark: usize,
-    /// DataModel size before Play starts; the synchronous script can finish
-    /// before its first log line is observed by the editor.
-    tree_base: usize,
-    /// Lua slots and heap at the script's baseline log line.
+    /// DataModel instances, Lua slots and heap sampled while the script
+    /// yields immediately after its baseline log line.
     base: Option<(usize, usize, f64)>,
     done: Option<(usize, usize, usize, u64, f64)>,
 }
@@ -112,11 +113,9 @@ impl SelfTest {
                     .with_property("Source", src),
             );
             ed.set_document(doc);
-            let tree_base = ed.game.doc.dom.descendants().count();
             self.gc = GcTest {
                 t0: Some(std::time::Instant::now()),
                 mark: ed.game.log.len(),
-                tree_base,
                 ..Default::default()
             };
             ed.start_play(rustudio_engine::runtime::RunMode::Run);
@@ -132,7 +131,7 @@ impl SelfTest {
         let counts = ed.game.play.as_ref().map(|s| s.gc_counts());
         if self.gc.base.is_none() {
             if let (Some(l), Some((_, _, slots))) = (lines.iter().find(|l| l.contains("base")), counts) {
-                self.gc.base = Some((self.gc.tree_base, slots, kb(l)));
+                self.gc.base = Some((tree, slots, kb(l)));
             }
         }
         let back = lines.iter().find(|l| l.contains("back=")).cloned();

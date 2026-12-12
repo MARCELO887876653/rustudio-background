@@ -17,12 +17,13 @@ on:
       test_mode:
         description: Full suite, all V21 regressions, only the remaining failures, or focused game API
         required: true
-        default: failed-only
+        default: gc-only
         type: choice
         options:
           - full
           - targeted
           - failed-only
+          - gc-only
           - game-api-only
 
 permissions:
@@ -42,7 +43,7 @@ env:
   RUSTUDIO_TEST_QUALITY: 21
   RUSTUDIO_LIGHT_DUMP: artifacts/debug
   RUSTUDIO_PICK_TRACE: 1
-  V22_TEST_MODE: ${{ inputs.test_mode || 'failed-only' }}
+  V22_TEST_MODE: ${{ inputs.test_mode || 'gc-only' }}
   WGPU_BACKEND: gl
   LIBGL_ALWAYS_SOFTWARE: 1
   XDG_RUNTIME_DIR: /tmp
@@ -117,7 +118,7 @@ jobs:
           set -o pipefail
           timeout 40m cargo build --locked --bin rustudio 2>&1 | tee artifacts/build.log
       - name: Install Roblox Studio content for real Play scripts
-        if: ${{ env.V22_TEST_MODE == 'full' || env.V22_TEST_MODE == 'targeted' || env.V22_TEST_MODE == 'failed-only' }}
+        if: ${{ env.V22_TEST_MODE == 'full' || env.V22_TEST_MODE == 'targeted' || env.V22_TEST_MODE == 'failed-only' || env.V22_TEST_MODE == 'gc-only' }}
         run: |
           set +e
           timeout 20m ./target/debug/rustudio --install-studio-content 2>&1 | tee artifacts/studio-content-install.log
@@ -142,7 +143,7 @@ jobs:
             ./target/debug/rustudio --demo --self-test artifacts/v20-playtest-selftest.json \
             2>&1 | tee artifacts/v20-playtest-selftest.log
       - name: Run targeted V21 regressions (no full-suite rerun)
-        if: ${{ env.V22_TEST_MODE == 'targeted' || env.V22_TEST_MODE == 'failed-only' }}
+        if: ${{ env.V22_TEST_MODE == 'targeted' || env.V22_TEST_MODE == 'failed-only' || env.V22_TEST_MODE == 'gc-only' }}
         run: |
           set -u
           mkdir -p artifacts/targeted artifacts/debug
@@ -167,7 +168,10 @@ jobs:
             echo "${name} exit=${status}" >> artifacts/targeted/run-status.txt
             unset RUSTUDIO_SELFTEST_ONLY_STEPS RUSTUDIO_SELFTEST_MAX_FRAMES RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME
           }
-          if [ "${{ env.V22_TEST_MODE }}" = "failed-only" ]; then
+          if [ "${{ env.V22_TEST_MODE }}" = "gc-only" ]; then
+            # Terrain passed in the preceding run; only GC remains.
+            run_case gc phase 240 'gc' 5000
+          elif [ "${{ env.V22_TEST_MODE }}" = "failed-only" ]; then
             # Move, Explorer and Character passed; only GC and Terrain remain.
             run_case gc phase 240 'gc' 5000
             run_case terrain phase 116 'terrain-region' 2500
@@ -185,7 +189,9 @@ jobs:
           fi
           python3 - <<'PY'
           import glob, json, os, sys
-          if os.environ.get("V22_TEST_MODE") == "failed-only":
+          if os.environ.get("V22_TEST_MODE") == "gc-only":
+              expected = ["gc"]
+          elif os.environ.get("V22_TEST_MODE") == "failed-only":
               expected = ["gc", "terrain-region"]
           else:
               expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "material-textures", "bloom-smooth", "cloud-place", "gc", "terrain-region"]
