@@ -614,6 +614,12 @@ pub enum HarnessAction {
     WorldClick(f32, f32),
     /// A normalized viewport click with an explicit mouse button.
     WorldButton(f32, f32, egui::PointerButton),
+    /// A one-finger touch tap at normalized viewport coordinates.
+    WorldTouch(f32, f32),
+    /// Move the pointer to normalized viewport coordinates.
+    WorldPointerAt(f32, f32),
+    /// Press/release the primary pointer button at normalized viewport coordinates.
+    WorldLeftButton(f32, f32, bool),
     Key(egui::Key, egui::Modifiers),
     /// A key held down (true) or let go (false): `--key [MOD+]NAME@S:HOLD`.
     KeyState(egui::Key, egui::Modifiers, bool),
@@ -952,6 +958,31 @@ impl HarnessInput {
                         }
                     }
                 }
+                HarnessAction::WorldTouch(u, v) => {
+                    if let Some(p) = world_click_position(vp, u, v) {
+                        let device_id = egui::TouchDeviceId(0);
+                        let id = egui::TouchId(9000);
+                        raw.events.push(egui::Event::Touch { device_id, id, phase: egui::TouchPhase::Start, pos: p, force: None });
+                        raw.events.push(egui::Event::PointerMoved(p));
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+                        raw.events.push(egui::Event::Touch { device_id, id, phase: egui::TouchPhase::End, pos: p, force: None });
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+                    }
+                }
+                HarnessAction::WorldPointerAt(u, v) => {
+                    if !locked {
+                        if let Some(p) = world_click_position(vp, u, v) {
+                            raw.events.push(egui::Event::PointerMoved(p));
+                        }
+                    }
+                }
+                HarnessAction::WorldLeftButton(u, v, pressed) => {
+                    if let Some(target) = world_click_position(vp, u, v) {
+                        let p = if locked { held_at } else { target };
+                        if !locked { raw.events.push(egui::Event::PointerMoved(p)); }
+                        raw.events.push(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    }
+                }
                 HarnessAction::Click(x, y) => {
                     let p = if locked { held_at } else { vp.min + egui::vec2(x, y) * view_scale };
                     if !locked {
@@ -1208,6 +1239,51 @@ mod tests {
         assert_eq!(buttons.len(), 2);
         assert_eq!(buttons[0], (pos2(300.0, 150.0), PointerButton::Secondary, true));
         assert_eq!(buttons[1], (pos2(300.0, 150.0), PointerButton::Secondary, false));
+    }
+
+    #[test]
+    fn normalized_world_touch_emits_one_finger_start_and_end() {
+        let viewport = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        let mut input = HarnessInput::default();
+        input.actions.push((0.0, HarnessAction::WorldTouch(0.5, 0.5)));
+        let mut raw = RawInput::default();
+        input.inject(viewport, 1.0, false, Some(0.0), &mut raw, |_, _| {});
+        let touches: Vec<_> = raw.events.iter().filter_map(|event| match event {
+            Event::Touch { device_id, id, phase, pos, .. } => Some((*device_id, *id, *phase, *pos)),
+            _ => None,
+        }).collect();
+        assert_eq!(touches.len(), 2);
+        assert_eq!(touches[0].0, egui::TouchDeviceId(0));
+        assert_eq!(touches[0].1, egui::TouchId(9000));
+        assert_eq!(touches[0].2, egui::TouchPhase::Start);
+        assert_eq!(touches[1].2, egui::TouchPhase::End);
+        assert_eq!(touches[0].3, pos2(300.0, 150.0));
+        assert_eq!(touches[1].3, pos2(300.0, 150.0));
+        let buttons: Vec<_> = raw.events.iter().filter_map(|event| match event {
+            Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+            _ => None,
+        }).collect();
+        assert_eq!(buttons, vec![(pos2(300.0, 150.0), true), (pos2(300.0, 150.0), false)]);
+    }
+
+    #[test]
+    fn normalized_world_drag_dispatches_press_move_and_release() {
+        let viewport = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 200.0));
+        let mut input = HarnessInput::default();
+        input.actions.extend([
+            (0.0, HarnessAction::WorldPointerAt(0.2, 0.3)),
+            (0.05, HarnessAction::WorldLeftButton(0.2, 0.3, true)),
+            (0.10, HarnessAction::WorldPointerAt(0.8, 0.7)),
+            (0.15, HarnessAction::WorldLeftButton(0.8, 0.7, false)),
+        ]);
+        let mut raw = RawInput::default();
+        input.inject(viewport, 1.0, false, Some(0.15), &mut raw, |_, _| {});
+        let buttons: Vec<_> = raw.events.iter().filter_map(|event| match event {
+            Event::PointerButton { pos, pressed, .. } => Some((*pos, *pressed)),
+            _ => None,
+        }).collect();
+        assert_eq!(buttons, vec![(pos2(180.0, 110.0), true), (pos2(420.0, 190.0), false)]);
+        assert!(raw.events.iter().any(|event| matches!(event, Event::PointerMoved(p) if *p == pos2(420.0, 190.0))));
     }
 
     #[test]

@@ -94,6 +94,9 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("play_status", Read, false, false,
         "Reports the current edit/play/run mode and active simulation sides without changing the game.",
         "{}", []),
+    tool!("play_test_report", Read, false, false,
+        "Returns a compact live Playtest report: shown side, player spawn/death state, camera, selected Explorer paths, active editor tool, and recent Output errors/warnings. Read-only; requires an active Play or Run session.",
+        "{}", []),
     tool!("list_plugins", Read, false, false,
         "The Studio plugins loaded in this window: id, name, file, whether running, errors.",
         "{}", []),
@@ -189,11 +192,17 @@ pub static TOOLS: &[ToolDef] = &[
         r#"{"mode": {"enum": ["play", "run"]}}"#, []),
     tool!("stop", Play, true, false, "Stops Play / Run and waits until the editor is back in edit mode.", "{}", []),
     tool!("send_input", Play, true, false,
-        "Sends bounded input to a local Playtest. Foreground: key/hold, pixel click, normalized world_click [u,v] (optional button left/right), type, wheel or relative mouse move. Android background: WASD/arrows/Space need the movement opt-in; hotbar, interaction and chat keys plus typing into a focused TextBox need the separate GUI/tool/chat opt-in; normalized world clicks/right-click (a primary click also serves as a one-finger tap), wheel and mouse-look need the pointer opt-in. Absolute window clicks stay foreground-only; multi-touch gestures are not exposed yet. Bounded to 128 foreground / 16 background steps, 30-second action window and 10-second key holds.",
+        "Sends bounded input to a local Playtest. Supports movement/jump keys, pixel clicks, normalized world_click [u,v], one-finger tap [u,v], normalized drag [u1,v1,u2,v2], type, wheel and relative mouse-look. Android background movement, GUI interaction and pointer/tap/drag each require their separate local opt-in. Absolute pixel clicks remain foreground-only. Bounded to 128 foreground / 16 background steps, 30-second action window and 10-second key holds.",
         r#"{"steps": {"type": "array", "items": {"type": "object"}}}"#, ["steps"]),
     tool!("play_gui_click", Play, true, false,
         "Fires a bounded mouse click (left/right) or one-finger touch tap on one GuiButton in the running Play client, by its DataModel path (for example Players.PlayerName.PlayerGui.ScreenGui.StartButton). Mouse dispatches InputBegan/Ended and MouseButton signals; touch dispatches InputBegan/Ended, TouchTap and Activated. Android background requires the separate Local Playtest GUI/tool/chat opt-in.",
         r#"{"path": {"type": "string", "description": "GuiButton path in the Play Client DataModel"}, "input": {"enum": ["mouse", "touch"], "default": "mouse"}, "button": {"enum": ["left", "right"], "default": "left"}}"#, ["path"]),
+    tool!("play_select", Play, true, false,
+        "Selects one or more instances in the currently shown Play DataModel and synchronizes the selection to Explorer. Supports replace, add and toggle for multi-selection; it does not edit instance properties or persist changes. Android background requires the separate Local Playtest editor-selection opt-in.",
+        r#"{"paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","description":"Instance path or get_tree id"}},"mode":{"enum":["replace","add","toggle"],"default":"replace"}}"#, ["paths"]),
+    tool!("play_move_tool", Play, true, false,
+        "Activates the Move tool in the current Play view (idempotent). This only changes the active editor tool; any drag is separately bounded through send_input and affects only the temporary Play DataModel. Android background requires the separate Local Playtest editor-selection opt-in.",
+        "{}", []),
     tool!("play_gui_text", Play, true, false,
         "Writes up to 512 bytes into one TextBox in the running Play client, updating Text, CursorPosition and SelectionStart through the engine TextBox event path. Optional focus (default true) and submit (default false) dispatch Focused/FocusLost. Android background requires the separate Local Playtest GUI/tool/chat opt-in.",
         r#"{"path": {"type": "string", "description": "TextBox path in the Play Client DataModel"}, "text": {"type": "string", "maxLength": 512}, "focus": {"type": "boolean", "default": true}, "submit": {"type": "boolean", "default": false}}"#, ["path", "text"]),
@@ -357,14 +366,19 @@ mod tests {
             .filter(|t| t.group == Group::Read)
             .all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
-        for name in ["play_gui_click", "play_gui_text", "play_chat"] {
+        for name in ["play_gui_click", "play_gui_text", "play_chat", "play_select", "play_move_tool"] {
             assert!(
                 find(name).is_some_and(|t| t.group == Group::Play && t.write && !t.doc_write),
                 "{name} must be a Play-only mutation"
             );
         }
+        assert!(find("play_test_report").is_some_and(|t| t.group == Group::Read && !t.write));
         let gui_click = find("play_gui_click").unwrap();
         let click_props: J = serde_json::from_str(gui_click.props).unwrap();
         assert_eq!(click_props["input"]["enum"], json!(["mouse", "touch"]));
+        let select = find("play_select").unwrap();
+        let select_props: J = serde_json::from_str(select.props).unwrap();
+        assert_eq!(select_props["mode"]["enum"], json!(["replace", "add", "toggle"]));
+        assert_eq!(select_props["paths"]["maxItems"], 32);
     }
 }

@@ -687,6 +687,9 @@ pub mod run_harness {
     #[derive(Debug, Clone)]
     pub enum HarnessAction {
         WorldClick(f32, f32),
+        WorldTouch(f32, f32),
+        WorldPointerAt(f32, f32),
+        WorldLeftButton(f32, f32, bool),
         UiAction(String),
         PointerAt(f32, f32),
         Shift(bool),

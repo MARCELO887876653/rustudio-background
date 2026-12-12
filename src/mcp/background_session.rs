@@ -9,6 +9,7 @@ pub struct BackgroundPermissions {
     pub local_play_input_authorized: bool,
     pub local_play_pointer_authorized: bool,
     pub local_play_gui_authorized: bool,
+    pub local_play_editor_authorized: bool,
     pub local_play_luau_authorized: bool,
     pub private_recovery_export: bool,
 }
@@ -80,7 +81,7 @@ impl SessionGrant {
 pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions) -> bool {
     if playing {
         return match name {
-            "session_info" | "play_status" | "read_output" | "stop" => true,
+            "session_info" | "play_status" | "play_test_report" | "read_output" | "stop" => true,
             "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
                 permissions.experimental_remote_preview
             }
@@ -92,6 +93,7 @@ pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions
             "play_gui_click" | "play_gui_text" | "play_chat" => {
                 permissions.local_play_gui_authorized
             }
+            "play_select" | "play_move_tool" => permissions.local_play_editor_authorized,
             "run_luau" => permissions.local_play_luau_authorized,
             _ => false,
         };
@@ -145,6 +147,7 @@ mod tests {
                 local_play_input_authorized: false,
                 local_play_pointer_authorized: false,
                 local_play_gui_authorized: false,
+                local_play_editor_authorized: false,
                 local_play_luau_authorized: false,
                 private_recovery_export: false,
             },
@@ -208,6 +211,9 @@ mod tests {
         assert!(grant.validate(&ctx));
         assert!(allows_tool("read_output", true, ctx.permissions));
         assert!(allows_tool("play_status", true, ctx.permissions));
+        assert!(allows_tool("play_test_report", true, ctx.permissions));
+        assert!(!allows_tool("play_select", true, ctx.permissions));
+        assert!(!allows_tool("play_move_tool", true, ctx.permissions));
         assert!(!allows_tool("send_input", true, ctx.permissions));
         assert!(!allows_tool("recovery_list", false, ctx.permissions));
         assert!(!allows_tool("recovery_export", false, ctx.permissions));
@@ -225,6 +231,12 @@ mod tests {
         play_pointer.local_play_pointer_authorized = true;
         assert!(allows_tool("send_input", true, play_pointer));
         assert!(!allows_tool("send_input", false, play_pointer));
+        let mut play_editor = ctx.permissions;
+        play_editor.local_play_editor_authorized = true;
+        for name in ["play_select", "play_move_tool"] {
+            assert!(allows_tool(name, true, play_editor), "{name} needs the editor-selection opt-in");
+            assert!(!allows_tool(name, false, play_editor));
+        }
         let mut play_gui = ctx.permissions;
         play_gui.local_play_gui_authorized = true;
         assert!(allows_tool("send_input", true, play_gui));
@@ -293,6 +305,13 @@ mod tests {
         assert!(grant.validate(&ctx));
         ctx.permissions.local_play_luau_authorized = true;
         assert!(!grant.validate(&ctx));
+
+        let mut ctx = context();
+        ctx.play_document_id = Some(42);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        ctx.permissions.local_play_editor_authorized = true;
+        assert!(!grant.validate(&ctx));
     }
 
     #[test]
@@ -348,6 +367,8 @@ mod tests {
         ));
         assert!(allows_tool("bulk_set_properties", false, ctx.permissions));
         assert!(!allows_tool("send_input", true, ctx.permissions));
+        assert!(!allows_tool("play_select", true, ctx.permissions));
+        assert!(!allows_tool("play_move_tool", true, ctx.permissions));
     }
 
     #[test]

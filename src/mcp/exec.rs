@@ -232,6 +232,9 @@ impl Editor {
             "play_gui_click" => self.mcp_play_gui_click(a).map(Into::into),
             "play_gui_text" => self.mcp_play_gui_text(a).map(Into::into),
             "play_chat" => self.mcp_play_chat(a).map(Into::into),
+            "play_select" => self.mcp_play_select(a).map(Into::into),
+            "play_move_tool" => self.mcp_play_move_tool().map(Into::into),
+            "play_test_report" => self.mcp_play_test_report().map(Into::into),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
@@ -1303,6 +1306,30 @@ impl Editor {
                         }
                     }
                 }
+                H::WorldTouch(u, v) if pointer_allowed => {
+                    if let Some(pos) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
+                        let device_id = egui::TouchDeviceId(0);
+                        let id = egui::TouchId(9000);
+                        events.push(egui::Event::Touch { device_id, id, phase: egui::TouchPhase::Start, pos, force: None });
+                        events.push(egui::Event::PointerMoved(pos));
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+                        events.push(egui::Event::Touch { device_id, id, phase: egui::TouchPhase::End, pos, force: None });
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+                    }
+                }
+                H::WorldPointerAt(u, v) if pointer_allowed => {
+                    if let Some(target) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
+                        let pos = if self.game.lock_center_held() && viewport.is_positive() { viewport.center() } else { target };
+                        events.push(egui::Event::PointerMoved(pos));
+                    }
+                }
+                H::WorldLeftButton(u, v, pressed) if pointer_allowed => {
+                    if let Some(target) = rustudio_player::run_harness::world_click_position(viewport, u, v) {
+                        let pos = if self.game.lock_center_held() && viewport.is_positive() { viewport.center() } else { target };
+                        events.push(egui::Event::PointerMoved(pos));
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    }
+                }
                 H::Wheel(n, _)
                     if pointer_allowed
                         && viewport.is_positive()
@@ -1453,6 +1480,118 @@ impl Editor {
             "datamodel": self.mcp_datamodel(),
             "sides": self.game.play_sides().iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>(),
         })
+    }
+
+    /// Read-only snapshot for quick MCP-driven Play verification.
+    fn mcp_play_test_report(&self) -> R<ToolResult> {
+        if !self.game.is_playing() {
+            return Err("Play report requires an active Play or Run session.".into());
+        }
+        let selection: Vec<J> = self.game.doc.selection.iter().filter_map(|r| {
+            let class = self.game.doc.class_of(*r)?;
+            Some(json!({"path": tree::path(&self.game.doc, *r), "class": class, "id": tree::id(*r)}))
+        }).collect();
+        let output: Vec<J> = self.game.log.iter().rev().take(20).rev().map(|line| {
+            json!({"at": line.at, "level": format!("{:?}", line.level).to_lowercase(), "text": line.text})
+        }).collect();
+        let errors = self.game.log.iter().filter(|line| line.level == crate::app::Level::Error).count();
+        let warnings = self.game.log.iter().filter(|line| line.level == crate::app::Level::Warn).count();
+        let character = self.game.play.as_ref().and_then(|play| play.character.as_ref()).map(|c| {
+            let p = c.body.pos;
+            json!({"position": [p.x, p.y, p.z], "dead": c.dead})
+        });
+        let client_camera = self.game.play.as_ref().and_then(|play| {
+            let d = if play.showing == Side::Client { Some(&self.game.doc) } else { self.game.play_other_doc() }?;
+            let ws = d.workspace()?;
+            let cam = match d.prop(ws, "CurrentCamera") {
+                Some(Variant::Ref(cam)) => cam,
+                _ => return None,
+            };
+            let cf = rustudio_render::scene::xform_of(d, cam)?;
+            let focus = match d.prop(cam, "Focus") {
+                Some(Variant::CFrame(f)) => glam::Vec3::new(f.position.x, f.position.y, f.position.z),
+                _ => glam::Vec3::ZERO,
+            };
+            Some(json!({"position": [cf.pos.x, cf.pos.y, cf.pos.z], "focus": [focus.x, focus.y, focus.z], "distance": (cf.pos - focus).length()}))
+        });
+        let camera = &self.game.cam;
+        let move_tool_active = self.tool == crate::app::Tool::Move
+            || self.active_roblox_dragger_stem() == Some("MoveDragger");
+        let character_alive = character.as_ref().is_some_and(|c| !c["dead"].as_bool().unwrap_or(true));
+        Ok(ToolResult::json(&json!({
+            "running": true,
+            "mode": self.mcp_mode(),
+            "datamodel": self.mcp_datamodel(),
+            "sides": self.game.play_sides().iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>(),
+            "status": self.game.play_status(),
+            "character": character,
+            "client_camera": client_camera,
+            "editor_camera": {"position": [camera.pos.x, camera.pos.y, camera.pos.z], "yaw_degrees": camera.yaw.to_degrees(), "pitch_degrees": camera.pitch.to_degrees(), "fov_degrees": camera.fov_deg},
+            "active_tool": self.tool.label(),
+            "selection": selection,
+            "selection_count": self.game.doc.selection.len(),
+            "errors": errors,
+            "warnings": warnings,
+            "checks": {"play_running": true, "character_alive": character_alive, "client_camera_available": client_camera.is_some(), "no_output_errors": errors == 0, "move_tool_active": move_tool_active, "selection_nonempty": !self.game.doc.selection.is_empty()},
+            "recent_output": output
+        })))
+    }
+
+    /// Selects instances in the currently shown Play DataModel; the normal
+    /// editor frame then expands and scrolls the Explorer to the selection.
+    fn mcp_play_select(&mut self, a: &J) -> R<ToolResult> {
+        if !self.game.is_playing() {
+            return Err("Explorer selection requires an active Play or Run session.".into());
+        }
+        let paths = a.get("paths").and_then(|v| v.as_array()).ok_or("paths must be an array of instance paths")?;
+        if paths.is_empty() || paths.len() > 32 {
+            return Err("paths must contain 1 to 32 instance paths".into());
+        }
+        let mode = s(a, "mode").unwrap_or("replace");
+        if !matches!(mode, "replace" | "add" | "toggle") {
+            return Err("mode must be replace, add or toggle".into());
+        }
+        let mut requested = Vec::with_capacity(paths.len());
+        for value in paths {
+            let path = value.as_str().ok_or("each paths item must be a string")?;
+            let r = tree::resolve(&self.game.doc, path)?;
+            if r == self.game.doc.dom.root_ref() {
+                return Err("The DataModel root cannot be selected".into());
+            }
+            if !requested.contains(&r) { requested.push(r); }
+        }
+        let mut next = if mode == "replace" { Vec::new() } else { self.game.doc.selection.clone() };
+        for r in requested {
+            match mode {
+                "replace" | "add" => { if !next.contains(&r) { next.push(r); } },
+                "toggle" => {
+                    if let Some(i) = next.iter().position(|v| *v == r) { next.remove(i); }
+                    else { next.push(r); }
+                }
+                _ => unreachable!(),
+            }
+        }
+        if next.len() > 32 {
+            return Err("The resulting Play selection is limited to 32 instances".into());
+        }
+        self.select(next.clone());
+        let selected: Vec<J> = next.iter().filter_map(|r| {
+            let class = self.game.doc.class_of(*r)?;
+            Some(json!({"path": tree::path(&self.game.doc, *r), "class": class, "id": tree::id(*r)}))
+        }).collect();
+        Ok(ToolResult::json(&json!({"mode": mode, "selected": selected, "count": next.len(), "datamodel": self.mcp_datamodel()})))
+    }
+
+    /// Activates Move without toggling it off when already selected.
+    fn mcp_play_move_tool(&mut self) -> R<ToolResult> {
+        if !self.game.is_playing() {
+            return Err("Move tool control requires an active Play or Run session.".into());
+        }
+        let active = self.tool == crate::app::Tool::Move || self.active_roblox_dragger_stem() == Some("MoveDragger");
+        if !active { self.run_action("tool_move"); }
+        let active = self.tool == crate::app::Tool::Move || self.active_roblox_dragger_stem() == Some("MoveDragger");
+        if !active { return Err("The Move tool could not be activated in this Play view.".into()); }
+        Ok(ToolResult::json(&json!({"tool": "Move", "active": true, "selection_count": self.game.doc.selection.len(), "scope": "temporary Play DataModel; Stop discards Play-only changes"})))
     }
 
     /// A targeted click on a GuiButton in the local Play client's PlayerGui.
@@ -1718,6 +1857,44 @@ impl Editor {
                     return Err(bad("click coordinates must be finite and within +/-8192 pixels"));
                 }
                 out.push((at, H::Click(x as f32, y as f32)));
+            } else if let Some(uv) = st.get("tap").and_then(|c| c.as_array()) {
+                #[cfg(target_os = "android")]
+                if background && !self.mcp.background_permissions.local_play_pointer_authorized {
+                    return Err(bad("normalized viewport tap requires the separate background pointer opt-in"));
+                }
+                let [u, v] = uv.as_slice() else { return Err(bad("tap must be [u, v] normalized from 0 to 1")) };
+                let u = u.as_f64().ok_or_else(|| bad("tap u must be a number"))? as f32;
+                let v = v.as_f64().ok_or_else(|| bad("tap v must be a number"))? as f32;
+                if rustudio_player::run_harness::world_click_position(self.game.viewport_rect, u, v).is_none() {
+                    return Err(bad("tap requires a visible game viewport and normalized coordinates from 0 to 1"));
+                }
+                out.push((at, H::WorldTouch(u, v)));
+            } else if let Some(drag) = st.get("drag").and_then(|c| c.as_array()) {
+                #[cfg(target_os = "android")]
+                if background && !self.mcp.background_permissions.local_play_pointer_authorized {
+                    return Err(bad("normalized viewport drag requires the separate background pointer opt-in"));
+                }
+                let [u1, v1, u2, v2] = drag.as_slice() else { return Err(bad("drag must be [u1, v1, u2, v2] normalized from 0 to 1")) };
+                let u1 = u1.as_f64().ok_or_else(|| bad("drag u1 must be a number"))? as f32;
+                let v1 = v1.as_f64().ok_or_else(|| bad("drag v1 must be a number"))? as f32;
+                let u2 = u2.as_f64().ok_or_else(|| bad("drag u2 must be a number"))? as f32;
+                let v2 = v2.as_f64().ok_or_else(|| bad("drag v2 must be a number"))? as f32;
+                if rustudio_player::run_harness::world_click_position(self.game.viewport_rect, u1, v1).is_none()
+                    || rustudio_player::run_harness::world_click_position(self.game.viewport_rect, u2, v2).is_none() {
+                    return Err(bad("drag endpoints must be normalized viewport coordinates from 0 to 1"));
+                }
+                let duration = num(st, "duration").unwrap_or(0.6);
+                if !duration.is_finite() || !(0.1..=2.0).contains(&duration) || delay + duration + 0.05 > MAX_AT_SECONDS + MAX_HOLD_SECONDS {
+                    return Err(bad("drag duration must be 0.1 to 2 seconds and fit the 30-second action window"));
+                }
+                out.push((at, H::WorldPointerAt(u1, v1)));
+                out.push((at + 0.05, H::WorldLeftButton(u1, v1, true)));
+                for k in 1..=6 {
+                    let f = k as f32 / 6.0;
+                    out.push((at + 0.05 + duration as f32 * f, H::WorldPointerAt(u1 + (u2 - u1) * f, v1 + (v2 - v1) * f)));
+                }
+                out.push((at + 0.05 + duration as f32, H::WorldLeftButton(u2, v2, false)));
+                until = until.max(at + 0.05 + duration as f32);
             } else if let Some(uv) = st.get("world_click").and_then(|c| c.as_array()) {
                 #[cfg(target_os = "android")]
                 if background && !self.mcp.background_permissions.local_play_pointer_authorized {
@@ -1773,7 +1950,7 @@ impl Editor {
                 }
                 out.push((at, H::MouseMotion(dx as f32, dy as f32)));
             } else {
-                return Err(bad("each step needs key, click, world_click, type, wheel or move"));
+                return Err(bad("each step needs key, click, world_click, tap, drag, type, wheel or move"));
             }
             until = until.max(at);
         }

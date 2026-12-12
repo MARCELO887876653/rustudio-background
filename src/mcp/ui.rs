@@ -918,7 +918,7 @@ impl Editor {
         #[cfg(target_os = "android")]
         {
             section_heading(ui, "Local Background Session");
-            ui.label("Approve in Edit for local reads and bounded edits, or during a running local Playtest. Play input, GUI/chat interaction and client/server Luau are separate opt-ins. Luau runs with Command Bar privileges inside the local Play DataModel. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, service stop or revocation.");
+            ui.label("Approve in Edit for local reads and bounded edits, or during a running local Playtest. Movement, pointer/tap/drag, GUI/chat, Explorer selection/Move tool and client/server Luau have separate opt-ins. Luau runs with Command Bar privileges inside the local Play DataModel. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, service stop or revocation.");
             let mut permission_changed = false;
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_checkpoint,
@@ -938,11 +938,15 @@ impl Editor {
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_pointer_authorized,
-                "Local Playtest viewport pointer, wheel and normalized world clicks",
+                "Local Playtest viewport pointer, wheel, normalized clicks/taps and drags",
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_gui_authorized,
                 "Local Playtest GUI, tool, hotbar and chat interaction (targeted clicks/text/chat)",
+            ).changed();
+            permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.local_play_editor_authorized,
+                "Local Playtest Explorer selection and Move tool (Play session only; discarded on Stop)",
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_luau_authorized,
