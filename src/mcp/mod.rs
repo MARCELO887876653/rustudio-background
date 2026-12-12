@@ -807,10 +807,13 @@ impl crate::app::Editor {
             document_id: edit_doc.id,
             // Use the saved edit document ID; the visible Play DataModel can swap sides.
             play_document_id: self.game.play.as_ref().map(|_| edit_doc.id),
+            team_create_ids: self.live_team_create_ids(),
             token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
             local_document: !self.start.visible && !self.place_loading()
                 && edit_doc.cloud.is_none() && self.game.doc.cloud.is_none()
-                && !self.mcp_is_live() && self.project.is_none(),
+                && self.live_team_create_ids().is_none()
+                && !self.mcp_live_activity().is_some_and(|l| l.joined)
+                && self.project.is_none(),
             unlocked: rustudio_core::android_ffi::background_mcp_environment_ready(),
             service_available: self.mcp.settings.enabled
                 && rustudio_core::rustudio_settings::performance_value("background") != "pause",
@@ -1008,9 +1011,10 @@ impl crate::app::Editor {
     fn mcp_gate(&mut self, job: &Job) -> Result<bool, String> {
         #[cfg(target_os = "android")]
         if self.app_suspended && (!self.background_grant_valid()
-            || !background_session::allows_tool(
+            || !background_session::allows_tool_in_context(
                 &job.tool,
                 self.game.play.is_some(),
+                self.mcp_is_live(),
                 self.mcp.background_permissions,
             ))
         {
