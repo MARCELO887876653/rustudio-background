@@ -1,0 +1,130 @@
+name: RuStudio V22 signed ARM64 build only
+
+on:
+  push:
+    branches: [v22-fix2]
+    paths:
+      - '.github/workflows/v22-build-only.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-v22-build-only
+  cancel-in-progress: false
+
+env:
+  ANDROID_VERSION_CODE: "1004020"
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+jobs:
+  android-arm64-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Restore and validate existing V19 release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_KEYSTORE_BASE64"
+          test -n "$RELEASE_STORE_PASSWORD"
+          test -n "$RELEASE_KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
+          python3 - "$keystore" <<'PY'
+          import base64, os, pathlib, sys
+          compact = ''.join(os.environ['RELEASE_KEYSTORE_BASE64'].split())
+          pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(compact, validate=True))
+          PY
+          chmod 600 "$keystore"
+          ANDROID_KEYSTORE_PASS="$(printf '%s' "$RELEASE_STORE_PASSWORD" | tr -d '\r\n')"
+          ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
+          test -n "$ANDROID_KEYSTORE_PASS"
+          test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
+          printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
+          keytool -list -keystore "$keystore" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release >/dev/null
+          echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build V22 Playtest ARM64 APK
+        env:
+          ANDROID_KEY_ALIAS: rustudio-v19-release
+        run: |
+          set -euo pipefail
+          bash tools/android/build-apk.sh --arm64
+
+      - name: Verify package, version, V19 signing certificate and alignment
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="target/android/rustudio-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-arm64-v8a.apk"
+          test -s "$apk"
+          "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
+          version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
+          test "$version_code" = "1004020"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'lib/arm64-v8a/librustudio_android.so' "$RUNNER_TEMP/apk-entries.txt"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signature.txt"
+          "$sdk/zipalign" -c -P 16 4 "$apk"
+          expected=$(keytool -list -v -keystore "$ANDROID_KEYSTORE" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release 2>/dev/null \
+            | awk '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')
+          actual=$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")
+          test -n "$expected"
+          test "$expected" = "$actual"
+          mkdir -p release-dist
+          cp "$apk" release-dist/RuStudio-V22-Playtest-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V22-Playtest-arm64.apk > SHA256SUMS)
+          printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V22-Playtest-arm64.apk
+          cat release-dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v22-playtest-arm64
+          path: release-dist/
+          retention-days: 30
+          if-no-files-found: error
