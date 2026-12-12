@@ -1,4 +1,5 @@
 name: RuStudio V23 MCP Play Controls signed ARM64 release
+# This workflow is registered on the default branch and builds the selected V23 source ref.
 
 on:
   workflow_dispatch:
@@ -70,9 +71,9 @@ jobs:
       - name: Test native Move tool fallback
         run: cargo test -p rustudio --lib plugin_host::ui_ribbon::dragger_fallback_tests::falls_back_to_native_when_roblox_button_is_missing
       - name: Test MCP Play control schema and local authorization
-        run: cargo test -p rustudio --lib mcp::
+        run: "cargo test -p rustudio --lib mcp::"
       - name: Test normalized Play touch and drag input
-        run: cargo test -p rustudio-player --lib run_harness::tests::
+        run: "cargo test -p rustudio-player --lib run_harness::tests::"
 
       - uses: actions/setup-java@v4
         with:
