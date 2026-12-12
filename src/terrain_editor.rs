@@ -1586,8 +1586,10 @@ impl Editor {
         // sync_terrain consumes terrain_brushed after uploading a preview. A
         // matching cached transform is reusable only while that preview is
         // still queued; once consumed, queue it again for the next held-drag frame.
+        let preview_queued = self.game.terrain_brushed.as_ref()
+            .is_some_and(|(voxels, _, _)| voxels.count() > 0);
         if lift.revision != self.game.doc.revision
-            || (lift.preview == Some((to, rot)) && self.game.terrain_brushed.is_some())
+            || (lift.preview == Some((to, rot)) && preview_queued)
         {
             return;
         }

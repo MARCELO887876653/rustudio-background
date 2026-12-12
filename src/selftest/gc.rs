@@ -170,7 +170,10 @@ impl SelfTest {
             _ => false,
         };
         // Allow incremental sweeps to finish, but keep the regression bounded.
-        if !collected && settled_secs < 8.0 {
+        // A busy sweep can finish first, then Luau switches to its 8s idle
+        // cycle to clear the remaining weak-cache slots. Include that cycle
+        // plus the final orphan pass, while keeping the test bounded.
+        if !collected && settled_secs < 20.0 {
             return false;
         }
 
