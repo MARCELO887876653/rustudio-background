@@ -1,0 +1,44 @@
+name: Windows asset scheduler regression
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Branch containing the isolated regression fix
+        required: true
+        default: background
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-asset-scheduler-regression
+  cancel-in-progress: false
+
+jobs:
+  asset-scheduler-regression:
+    name: Isolated asset scheduler concurrency test
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-assets-regression
+      - name: Run only the previously stalled test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo test --locked --package rustudio-core --lib assets::tests::needed_downloads_go_before_preloads_which_keep_slots_free -- --exact --nocapture 2>&1 | Tee-Object -FilePath windows-assets-regression.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-assets-regression-log
+          path: windows-assets-regression.log
+          if-no-files-found: warn
+          retention-days: 14
