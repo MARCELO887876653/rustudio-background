@@ -26,9 +26,8 @@ jobs:
         with:
           ref: ${{ inputs.target_ref }}
       - uses: dtolnay/rust-toolchain@stable
+      # Match CI's default cache key to reuse the existing Windows build cache.
       - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows-assets-regression
       - name: Run only the previously stalled test
         shell: pwsh
         run: |
