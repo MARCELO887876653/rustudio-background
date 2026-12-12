@@ -917,8 +917,8 @@ impl Editor {
 
         #[cfg(target_os = "android")]
         {
-            section_heading(ui, "Local Background Session");
-            ui.label("Approve in Edit for local reads, bounded edits and an optional one-client Playtest start, or during a running local Playtest. Playtest start, movement, pointer/tap/drag, GUI/chat, Explorer selection/Move tool and client/server Luau have separate opt-ins. Luau runs with Command Bar privileges inside the local Play DataModel. Changing any option revokes the current approval. No automatic expiry; stops on lock, document change, Play Stop, service stop or revocation.");
+            section_heading(ui, "Background Session");
+            ui.label("Approve a local place or a currently joined Team Create place. Team Create approval is separate and bound to the exact universe/place; shared edits still require the Live tool group. Joining/leaving places, recovery/checkpoints and draft discard remain foreground-only. Playtest start, movement, pointer/tap/drag, GUI/chat, Explorer selection/Move tool, client/server Luau and 3D preview keep separate opt-ins. Changing any option revokes approval. No automatic expiry; stops on lock, place/session change, Play Stop, service stop or revocation.");
             let mut permission_changed = false;
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_checkpoint,
@@ -957,6 +957,10 @@ impl Editor {
                 "Local Playtest client/server Luau execution (16 KiB per call; max 30 seconds)",
             ).changed();
             permission_changed |= ui.checkbox(
+                &mut self.mcp.background_permissions.live_team_create_authorized,
+                "Team Create background access (current joined place only; shared writes still require Live group)",
+            ).changed();
+            permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.private_recovery_export,
                 "Private recovery export (MCP-Recovered; dead local Place files only)",
             ).changed();
@@ -981,7 +985,7 @@ impl Editor {
             } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
                 self.approve_background_session();
                 if self.mcp.background_grant.is_none() {
-                    self.warn("Open a local place or local Playtest, enable authenticated MCP and Keep-Alive, then retry.".to_string());
+                    self.warn("Open a local place / local Playtest, or join the intended Team Create place and enable its separate opt-in; also enable authenticated MCP and Keep-Alive.".to_string());
                 }
             }
             ui.add_space(12.0);
