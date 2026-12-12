@@ -233,19 +233,34 @@ pub struct BuiltinToolChoices {
     pub ui_editor: ToolImpl,
 }
 
+fn effective_tool_impl(configured: ToolImpl, plugins_enabled: bool, plugin_dir_available: bool) -> ToolImpl {
+    if plugins_enabled && !plugin_dir_available {
+        ToolImpl::Rustudio
+    } else {
+        configured
+    }
+}
+
 impl BuiltinToolChoices {
-    /// Reads the live settings (`env > saved > default`).
+    /// Reads live settings (`env > saved > default`). If Roblox's built-in
+    /// plugin payload is absent, use native implementations instead of
+    /// selecting tools that cannot be loaded.
     pub fn from_settings() -> Self {
+        let plugins_enabled = builtin_plugins();
+        let plugin_dir_available = plugins_enabled && crate::core_scripts::builtin_plugins_dir().is_some();
+        let tool_impl = |tool| {
+            effective_tool_impl(builtin_tool_impl(tool), plugins_enabled, plugin_dir_available)
+        };
         Self {
-            plugins_enabled: builtin_plugins(),
-            toolbox: builtin_tool_impl(BuiltinTool::Toolbox),
-            terrain_editor: builtin_tool_impl(BuiltinTool::TerrainEditor),
-            draggers: builtin_tool_impl(BuiltinTool::Draggers),
-            view_selector: builtin_tool_impl(BuiltinTool::ViewSelector),
-            rig_builder: builtin_tool_impl(BuiltinTool::RigBuilder),
-            material_picker: builtin_tool_impl(BuiltinTool::MaterialPicker),
-            animation_editor: builtin_tool_impl(BuiltinTool::AnimationEditor),
-            ui_editor: builtin_tool_impl(BuiltinTool::UiEditor),
+            plugins_enabled,
+            toolbox: tool_impl(BuiltinTool::Toolbox),
+            terrain_editor: tool_impl(BuiltinTool::TerrainEditor),
+            draggers: tool_impl(BuiltinTool::Draggers),
+            view_selector: tool_impl(BuiltinTool::ViewSelector),
+            rig_builder: tool_impl(BuiltinTool::RigBuilder),
+            material_picker: tool_impl(BuiltinTool::MaterialPicker),
+            animation_editor: tool_impl(BuiltinTool::AnimationEditor),
+            ui_editor: tool_impl(BuiltinTool::UiEditor),
         }
     }
 
@@ -2324,6 +2339,15 @@ mod tests {
         assert_eq!(resolve_tool_impl(Some("1"), None), ToolImpl::Roblox);
         assert_eq!(resolve_tool_impl(Some("0"), Some(&json!("roblox"))), ToolImpl::Rustudio);
         assert_eq!(resolve_tool_impl(Some("bogus"), Some(&json!("roblox"))), ToolImpl::Rustudio);
+    }
+
+    #[test]
+    fn builtin_tool_choices_fall_back_when_roblox_payload_is_missing() {
+        assert_eq!(effective_tool_impl(ToolImpl::Roblox, true, false), ToolImpl::Rustudio);
+        assert_eq!(effective_tool_impl(ToolImpl::Roblox, true, true), ToolImpl::Roblox);
+        // With the global Roblox plugin toggle off, use_roblox remains false
+        // regardless of the saved per-tool preference.
+        assert_eq!(effective_tool_impl(ToolImpl::Roblox, false, false), ToolImpl::Roblox);
     }
 
     #[test]

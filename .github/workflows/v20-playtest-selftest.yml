@@ -168,11 +168,8 @@ jobs:
             unset RUSTUDIO_SELFTEST_ONLY_STEPS RUSTUDIO_SELFTEST_MAX_FRAMES RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME
           }
           if [ "${{ env.V22_TEST_MODE }}" = "failed-only" ]; then
-            # Only the five failures left after the previous targeted run.
-            # Act, lighting, pause-menu and the other three checks already passed.
+            # Only the three remaining failures; Explorer and Character already passed.
             run_case tools frame 1 'move' 500
-            run_case explorer frame 190 'explorer-reveal' 500
-            run_case character frame 680 'character' 1100
             run_case gc phase 240 'gc' 5000
             run_case terrain phase 116 'terrain-region' 2500
           else
@@ -190,7 +187,7 @@ jobs:
           python3 - <<'PY'
           import glob, json, os, sys
           if os.environ.get("V22_TEST_MODE") == "failed-only":
-              expected = ["move", "explorer-reveal", "character", "gc", "terrain-region"]
+              expected = ["move", "gc", "terrain-region"]
           else:
               expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "material-textures", "bloom-smooth", "cloud-place", "gc", "terrain-region"]
           found = {}

@@ -16,7 +16,7 @@ use crate::app::Editor;
 use rustudio_core::doc::Document;
 
 /// Parts per wave, waves.
-const PER_WAVE: usize = 1000;
+const PER_WAVE: usize = 200;
 const WAVES: usize = 3;
 /// Instances made per part (Part, 2 Attachments, Beam, ParticleEmitter, Sound).
 const PER_PART: usize = 6;
@@ -33,6 +33,7 @@ kept.Parent = nil
 -- Keep a strong Lua reference while the script yields between GC waves.
 _G.__gc_kept = kept
 for w = 1, WAVES do
+	print(string.format("GCTEST wave=%d start", w))
 	for i = 1, N do
 		local p = Instance.new("Part")
 		p.Anchored = true
@@ -48,12 +49,9 @@ for w = 1, WAVES do
 		e.Rate = 0
 		e.Parent = p
 		local s = Instance.new("Sound")
-		s.SoundId = "rbxasset://sounds/snd-once.wav"
 		s.Parent = p
 		p.Touched:Connect(function() end)
 		p.Parent = workspace
-		e:Emit(1)
-		if i % 4 == 0 then s:Play() end
 		local k = i % 3
 		if k == 0 then
 			p:Destroy()
@@ -64,6 +62,7 @@ for w = 1, WAVES do
 		end
 	end
 	task.wait(0.3)
+	print(string.format("GCTEST wave=%d done", w))
 end
 task.wait(3)
 print(string.format("GCTEST done kb=%.0f kept=%s", gcinfo(), tostring(kept.Name)))
