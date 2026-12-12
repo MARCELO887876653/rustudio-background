@@ -93,6 +93,16 @@ impl SessionGrant {
         true
     }
 
+    /// Preserve an approved grant while the app is foregrounded. The Android
+    /// background environment can be temporarily unavailable during resume;
+    /// validate all bindings again only when the app is actually suspended.
+    pub fn validate_if_suspended(&mut self, ctx: &LocalContext, suspended: bool) -> bool {
+        if !suspended {
+            return !self.revoked;
+        }
+        self.validate(ctx)
+    }
+
     pub fn revoke(&mut self) {
         self.revoked = true;
     }
@@ -296,6 +306,26 @@ mod tests {
         assert!(!grant.validate(&ctx));
         ctx.play_document_id = Some(ctx.document_id);
         assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn foreground_resume_does_not_revoke_approved_background_play_scope() {
+        let mut ctx = context();
+        ctx.permissions.local_play_start_authorized = true;
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+
+        // Play begins on the same edit document, then Android resumes the UI.
+        ctx.play_document_id = Some(ctx.document_id);
+        assert!(grant.validate_if_suspended(&ctx, true));
+        let mut foreground = ctx;
+        foreground.unlocked = false;
+        foreground.service_available = false;
+        assert!(grant.validate_if_suspended(&foreground, false));
+
+        // Re-entering background validates the same approved Play session again.
+        assert!(grant.validate_if_suspended(&ctx, true));
+        assert!(!grant.validate_if_suspended(&LocalContext { document_id: 10, ..ctx }, true));
     }
 
     #[test]
