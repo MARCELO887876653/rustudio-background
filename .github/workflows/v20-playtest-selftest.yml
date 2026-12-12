@@ -1,6 +1,12 @@
 name: RuStudio V22 Playtest targeted regression self-test
 
 on:
+  push:
+    branches: [v22-fix2]
+    paths:
+      - '.github/workflows/v20-playtest-selftest.yml'
+      - 'src/**'
+      - 'crates/**'
   workflow_dispatch:
     inputs:
       target_ref:
