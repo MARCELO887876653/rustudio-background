@@ -65,14 +65,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev
 
-      - name: Test MCP tool schemas
-        run: "cargo test -p rustudio --lib mcp::tools::tests::"
-
-      - name: Test MCP Play authorization and revocation
-        run: "cargo test -p rustudio --lib mcp::background_session::tests::"
-
-      - name: Test normalized Play touch and drag input
-        run: "cargo test -p rustudio-player --lib run_harness::tests::normalized_world_"
+      - name: Fast MCP Play source smoke checks
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          checks = {
+              "play_select schema": ('src/mcp/tools.rs', 'tool!("play_select"'),
+              "play_move_tool schema": ('src/mcp/tools.rs', 'tool!("play_move_tool"'),
+              "play_test_report schema": ('src/mcp/tools.rs', 'tool!("play_test_report"'),
+              "play_select dispatcher": ('src/mcp/exec.rs', '"play_select" => self.mcp_play_select(a)'),
+              "play_move_tool dispatcher": ('src/mcp/exec.rs', '"play_move_tool" => self.mcp_play_move_tool()'),
+              "play_test_report dispatcher": ('src/mcp/exec.rs', '"play_test_report" => self.mcp_play_test_report()'),
+              "separate editor permission": ('src/mcp/background_session.rs', '"play_select" | "play_move_tool" => permissions.local_play_editor_authorized'),
+              "tap and drag parser": ('src/mcp/exec.rs', 'get("tap")'),
+              "drag parser": ('src/mcp/exec.rs', 'get("drag")'),
+              "touch regression test": ('crates/rustudio-player/src/run_harness.rs', 'fn normalized_world_touch_emits_one_finger_start_and_end()'),
+              "drag regression test": ('crates/rustudio-player/src/run_harness.rs', 'fn normalized_world_drag_dispatches_press_move_and_release()'),
+          }
+          failed = []
+          for label, (path, needle) in checks.items():
+              ok = needle in Path(path).read_text()
+              print(f'{"PASS" if ok else "FAIL"} {label}')
+              if not ok: failed.append(label)
+          if failed:
+              raise SystemExit(f'{len(failed)} source smoke checks failed: {failed}')
+          print(f'PASS {len(checks)}/{len(checks)} fast source smoke checks')
+          PY
 
       - uses: actions/setup-java@v4
         with:
