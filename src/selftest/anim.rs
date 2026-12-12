@@ -31,9 +31,20 @@ local function playing()
     table.sort(out)
     return out
 end
+local expectedIdle = rig == "R15" and { "507766388", "507766666" } or { "180435571", "180435792" }
+local function hasExpectedIdle(tracks)
+    for _, entry in ipairs(tracks) do
+        local id = entry:match("%((%d+)")
+        if id == expectedIdle[1] or id == expectedIdle[2] then return true end
+    end
+    return false
+end
 local t0 = os.clock()
-repeat RunService.Heartbeat:Wait() until #playing() > 0 or os.clock() - t0 > 90
-local idle = playing()
+local idle = {}
+repeat
+    RunService.Heartbeat:Wait()
+    idle = playing()
+until hasExpectedIdle(idle) or os.clock() - t0 > 45
 local joint = rig == "R15" and char:FindFirstChild("RightShoulder", true) or char:FindFirstChild("Right Shoulder", true)
 local moved = 0
 for _ = 1, 30 do
@@ -50,11 +61,16 @@ local walk = {}
 repeat
     RunService.Heartbeat:Wait()
     walk = playing()
-until table.concat(walk, " "):lower():find("walk", 1, true) or os.clock() - t1 > 60
+until table.concat(walk, " "):lower():find("walk", 1, true) or os.clock() - t1 > 30
 print("anim-release-w")
 -- Layering: an Action track at weight 0.5 over the idle.
 local action = Instance.new("Animation")
-action.AnimationId = "rbxassetid://" .. (idle[1] and idle[1]:match("%((%d+)") or "0")
+local actionId
+for _, entry in ipairs(idle) do
+    local id = entry:match("%((%d+)")
+    if id == expectedIdle[1] or id == expectedIdle[2] then actionId = id; break end
+end
+action.AnimationId = "rbxassetid://" .. (actionId or expectedIdle[1])
 local tr = animator:LoadAnimation(action)
 tr.Priority = Enum.AnimationPriority.Action
 tr:Play(0, 0.5)
@@ -162,7 +178,7 @@ impl SelfTest {
         let line = find("anim-report");
         let kfs = find("anim-kfs").unwrap_or_default();
         let waited = self.r6.t0.map_or(0, |t| t.elapsed().as_secs());
-        if line.is_none() && waited < 200 {
+        if line.is_none() && waited < 60 {
             return false;
         }
         let installed = rustudio_core::default_scripts::studio_dir().is_some();

@@ -151,7 +151,7 @@ impl SelfTest {
                 .and_then(|r| r.split_whitespace().next())
                 .and_then(|v| v.parse::<u32>().ok())
                 .is_some_and(|n| n >= 3)
-            && region_end.is_some_and(|t| t < 0.4)
+            && region_end.is_some_and(|t| t > 0.45 && t < 0.75)
             && line.contains("idem paused=true") // (its 1 s clip has ended: not Playing)
             && starts == [1, 2, 1]
             && fetches == 1

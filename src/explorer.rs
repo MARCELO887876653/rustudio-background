@@ -22,6 +22,11 @@ const MOBILE_ROW_H: f32 = 34.0;
 const INDENT: f32 = 14.0;
 
 #[inline]
+pub(crate) fn control_modifier(m: egui::Modifiers) -> bool {
+    m.command || m.ctrl
+}
+
+#[inline]
 fn explorer_row_h() -> f32 {
     if rustudio_core::rustudio_settings::mobile_ui() {
         MOBILE_ROW_H
@@ -1500,7 +1505,7 @@ impl Editor {
                 actions.push(RowAction::Toggle(r));
             } else {
                 let m = ui.input(|i| i.modifiers);
-                let toggle = m.command || (mobile && self.explorer.multi_select);
+                let toggle = control_modifier(m) || (mobile && self.explorer.multi_select);
                 actions.push(RowAction::Click(r, toggle, m.shift));
             }
         }
@@ -2134,5 +2139,18 @@ mod tests {
         assert!(contrast_ratio(dark_fg, dark_sel_bg) >= 7.0);
         let dark_caret = selection_dim_fg_for(dark_sel_bg, Color32::WHITE, theme::defaults::TEXT, theme::defaults::TEXT_DIM);
         assert!(contrast_ratio(dark_caret, dark_sel_bg) >= 4.5);
+    }
+}
+
+
+#[cfg(test)]
+mod control_modifier_tests {
+    use super::control_modifier;
+
+    #[test]
+    fn ctrl_and_command_both_enable_multi_select() {
+        assert!(control_modifier(egui::Modifiers { ctrl: true, ..Default::default() }));
+        assert!(control_modifier(egui::Modifiers { command: true, ..Default::default() }));
+        assert!(!control_modifier(egui::Modifiers::NONE));
     }
 }

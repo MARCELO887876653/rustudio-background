@@ -2343,7 +2343,7 @@ impl Editor {
             (
                 i.smooth_scroll_delta.y,
                 i.modifiers.alt,
-                i.modifiers.command,
+                crate::explorer::control_modifier(i.modifiers),
                 i.modifiers.shift,
                 i.pointer.delta(),
             )

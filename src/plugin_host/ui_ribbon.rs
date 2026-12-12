@@ -43,6 +43,11 @@ use crate::plugin_host::api::toolbar::{self, RibbonButton, RibbonGroup};
 use rustudio_engine::runtime::Side;
 use rustudio_engine::theme;
 
+#[inline]
+fn native_dragger_fallback_needed(use_roblox: bool, plugin_triggered: bool, native_loaded: bool) -> bool {
+    native_loaded && (!use_roblox || !plugin_triggered)
+}
+
 use super::{Trigger, UiKind};
 
 /// Studio's ribbon cell metrics (px at 100 % scale, measured).
@@ -724,10 +729,24 @@ impl Editor {
     /// Switches a Select/Move/Scale/Rotate tool using either Roblox's dragger
     /// plugin or rustudio's native `Tool`.
     pub fn trigger_dragger_or_native(&mut self, tool: Tool, stem: &str) {
-        if self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers) {
+        let use_roblox = self.builtin_tools.use_roblox(
+            rustudio_core::rustudio_settings::BuiltinTool::Draggers,
+        );
+        let plugin_triggered = if use_roblox {
+            let (enabled, _) = self.promoted_button_state(stem);
+            enabled && self.trigger_promoted_plugin_button(stem)
+        } else {
+            false
+        };
+        if plugin_triggered {
             self.tool = Tool::None;
-            self.trigger_promoted_plugin_button(stem);
-        } else if self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
+            return;
+        }
+        if native_dragger_fallback_needed(
+            use_roblox,
+            plugin_triggered,
+            self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID),
+        ) {
             self.tool = self.tool.toggle(tool);
         }
     }
@@ -1267,4 +1286,18 @@ pub(super) fn snapshot(lua: &mlua::Lua, doc: &rustudio_core::doc::Document) -> U
         (m, items)
     });
     UiModel { at: None, groups, actions, menus: menus.collect() }
+}
+
+
+#[cfg(test)]
+mod dragger_fallback_tests {
+    use super::native_dragger_fallback_needed;
+
+    #[test]
+    fn falls_back_to_native_when_roblox_button_is_missing() {
+        assert!(native_dragger_fallback_needed(true, false, true));
+        assert!(!native_dragger_fallback_needed(true, true, true));
+        assert!(native_dragger_fallback_needed(false, false, true));
+        assert!(!native_dragger_fallback_needed(true, false, false));
+    }
 }

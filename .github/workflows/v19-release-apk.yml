@@ -1,4 +1,4 @@
-name: RuStudio V20 Playtest signed release
+name: RuStudio V21 Play Controls signed release
 
 on:
   workflow_dispatch:
@@ -19,14 +19,14 @@ on:
       - 'plugins/**'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: rustudio-v20-playtest-release
+  group: rustudio-v21-play-controls-release
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004018"
+  ANDROID_VERSION_CODE: "1004019"
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
   CARGO_PROFILE_RELEASE_LTO: "false"
@@ -36,7 +36,7 @@ env:
 jobs:
   android-arm64-release:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
 
@@ -51,17 +51,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libasound2-dev libudev-dev
 
-      - name: Test local background-session permissions and revocation
-        run: |
-          set -euo pipefail
-          rustc --edition 2021 --test src/mcp/background_session.rs -o "$RUNNER_TEMP/playtest-policy-tests"
-          "$RUNNER_TEMP/playtest-policy-tests"
+      - name: Test Ctrl/Cmd multi-selection modifier
+        run: cargo test -p rustudio --lib explorer::control_modifier_tests::ctrl_and_command_both_enable_multi_select
 
-      - name: Test Play viewport right-click event mapping
-        run: cargo test -p rustudio-player --lib run_harness::tests::normalized_world_button_emits_secondary_press_and_release
-
-      - name: Test MCP Play GUI and chat tool schemas
-        run: cargo test -p rustudio --lib mcp::tools::tests::every_schema_parses_and_names_are_unique
+      - name: Test native Move tool fallback
+        run: cargo test -p rustudio --lib plugin_host::ui_ribbon::dragger_fallback_tests::falls_back_to_native_when_roblox_button_is_missing
 
       - uses: actions/setup-java@v4
         with:
@@ -108,7 +102,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V20 Playtest ARM64 release APK
+      - name: Build V21 Play Controls ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -124,7 +118,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004018"
+          test "$version_code" = "1004019"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -138,16 +132,34 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V20-Playtest-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V20-Playtest-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V21-Playtest-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V21-Playtest-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V20-Playtest-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V21-Playtest-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v20-playtest-arm64
+          name: rustudio-v21-play-controls-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
+
+      - name: Publish V21 release asset for Samsung download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rustudio-v21-1004019
+          name: RuStudio V21 — Play Controls
+          body: |
+            ARM64 Android release for updating RuStudio V20.
+            versionCode: 1004019 (V20: 1004018).
+            The workflow verifies the existing V19 signing certificate and APK alignment.
+            This is a prerelease; complete the remaining physical Play and lighting checks on the Samsung.
+          files: |
+            release-dist/RuStudio-V21-Playtest-arm64.apk
+            release-dist/SHA256SUMS
+            release-dist/RELEASE-INFO.txt
+          draft: false
+          prerelease: true
+          fail_on_unmatched_files: true

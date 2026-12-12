@@ -165,6 +165,8 @@ fn build(ed: &mut Editor, scene: &LightScene) {
         ("EnvironmentSpecularScale", Variant::Float32(0.0)),
         ("ExposureCompensation", Variant::Float32(0.0)),
         ("GlobalShadows", Variant::Bool(true)),
+        ("Technology", Variant::Enum(Enum::from_u32(4))),
+        ("PrioritizeLightingQuality", Variant::Bool(true)),
         ("ColorShift_Top", grey(0.0)),
         ("FogEnd", Variant::Float32(100_000.0)),
         (
@@ -282,9 +284,9 @@ fn build(ed: &mut Editor, scene: &LightScene) {
             ),
         );
     }
-    // Studio's calibration view: from (4, 9, 22) toward (4, 2, 0), FOV 70,
-    // rendered at Studio's 863×675 (glow and anything else that follows the
-    // view's size come out as in its captures).
+    // Studio's calibration view: from (4, 9, 22) toward (4, 2, 0), FOV 70.
+    // Reset all camera state so a previous view tween cannot move this scene.
+    ed.game.cam = rustudio_render::camera::Camera::default();
     ed.game.view_render_size = Some(STUDIO_VIEW);
     ed.game.cam.pos = Vec3::new(4.0, 9.0, 22.0);
     ed.game.cam.yaw = 0.0;

@@ -410,6 +410,8 @@ pub struct Editor {
     pub confirm_saving: Option<PendingAfterSave>,
     /// Selection as of the last Explorer sync.
     pub last_selection: Vec<Ref>,
+    /// Recent delete selections, keyed by the undo history position they create.
+    delete_selection_history: Vec<(usize, Vec<Ref>)>,
     /// CPU time of the last frame's update + draw submission (ms).
     pub last_work_ms: f32,
     /// The open project folder (files are the truth; src/project_sync.rs).
@@ -900,6 +902,7 @@ impl RustudioApp {
             confirm_discard: None,
             confirm_saving: None,
             last_selection: Vec::new(),
+            delete_selection_history: Vec::new(),
             last_work_ms: 0.0,
             project: None,
             project_choice: None,
@@ -1489,6 +1492,7 @@ impl Editor {
         self.props.ref_pick = None;
         self.part_comments.reset_for_document();
         self.last_selection.clear();
+        self.delete_selection_history.clear();
         self.marquee_base.clear();
         self.ui.dock_moves.clear();
         self.ui.panel_requests.retain(|(tab, _)| !matches!(tab, Tab::Script(_)));
@@ -2646,8 +2650,17 @@ impl Editor {
     }
 
     pub fn undo(&mut self) {
+        let undo_len = self.game.doc.undo_len();
         match self.game.doc.undo() {
             Some(l) => {
+                let restore = self.delete_selection_history.last()
+                    .filter(|(len, _)| *len == undo_len)
+                    .map(|(_, refs)| refs.clone());
+                if let Some(refs) = restore {
+                    self.delete_selection_history.pop();
+                    let refs = refs.into_iter().filter(|r| self.game.doc.exists(*r)).collect();
+                    self.select(refs);
+                }
                 self.info(format!("Undo: {l}"));
                 self.show_mobile_toast(
                     "arrow-back-up",
@@ -2823,6 +2836,12 @@ impl Editor {
     pub fn delete(&mut self) {
         let sel = self.game.doc.selection.clone();
         let n = self.game.doc.remove(&sel);
+        if n > 0 {
+            self.delete_selection_history.push((self.game.doc.undo_len(), sel.clone()));
+            if self.delete_selection_history.len() > 32 {
+                self.delete_selection_history.remove(0);
+            }
+        }
         if n == 0 && !sel.is_empty() {
             self.warn("Services and the root cannot be deleted");
             self.show_mobile_toast(
