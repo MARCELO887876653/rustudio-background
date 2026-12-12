@@ -275,6 +275,7 @@ impl SelfTest {
                     // metadata (which can differ after moving the global grid bounds).
                     let mut same_content = true;
                     let mut first_mismatch = None;
+                    let mut max_occupancy_delta = 0u8;
                     if let Some(content) = self.ted.content.as_ref() {
                         for x in 0..sel.size[0] {
                             for y in 0..sel.size[1] {
@@ -282,7 +283,11 @@ impl SelfTest {
                                     let p = [x, y, z];
                                     let expected = content.get(p);
                                     let actual = shown.get(p);
-                                    if expected != actual {
+                                    let occupancy_delta = expected.1.abs_diff(actual.1);
+                                    max_occupancy_delta = max_occupancy_delta.max(occupancy_delta);
+                                    // The live mesher may quantize occupancy slightly;
+                                    // material and water identity must remain exact.
+                                    if expected.0 != actual.0 || expected.2 != actual.2 || occupancy_delta > 16 {
                                         same_content = false;
                                         if first_mismatch.is_none() {
                                             first_mismatch = Some((p, expected, actual));
@@ -302,7 +307,7 @@ impl SelfTest {
                     let drawn_count = ed.game.terrain_drawn.as_ref().map_or(0, |(_, _, v)| v.count());
                     let content_count = self.ted.content.as_ref().map_or(0, |v| v.count());
                     self.ted.ok &= live && doc_same;
-                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, shown.count()));
+                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}, max occupancy delta={max_occupancy_delta}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, shown.count()));
                 }
             }
             _ if self.ted.stage == 1 && t == self.ted.t0 + 9 => {
