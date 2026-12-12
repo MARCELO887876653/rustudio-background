@@ -198,6 +198,11 @@ impl SelfTest {
                 for k in [Key::W, Key::A, Key::S, Key::D, Key::Q, Key::E] {
                     self.queue.push(super::key(k, false, Modifiers::NONE));
                 }
+                // Earlier editor steps can leave the fly camera displaced.
+                // Reset it before the screen-space selection drag so the
+                // rectangle spans terrain on X/Z rather than collapsing to a
+                // narrow vertical slice.
+                look_down(ed);
                 ed.terrain_ed.tool = Some(Tool::Select);
                 ed.terrain_ed.selection = None;
                 button(&mut self.queue, start, true);
