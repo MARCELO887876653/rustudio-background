@@ -827,7 +827,7 @@ impl crate::app::Editor {
     fn background_grant_valid(&mut self) -> bool {
         if self.mcp.background_grant.is_none() { return false; }
         let context = self.background_context();
-        let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate(&context));
+        let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate_if_suspended(&context, self.app_suspended));
         if !valid {
             self.mcp.background_grant = None;
             self.mcp.remote_view = None;
