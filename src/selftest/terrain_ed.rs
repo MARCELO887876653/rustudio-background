@@ -279,7 +279,7 @@ impl SelfTest {
                     let drawn_count = ed.game.terrain_drawn.as_ref().map_or(0, |(_, _, v)| v.count());
                     let content_count = self.ted.content.as_ref().map_or(0, |v| v.count());
                     self.ted.ok &= live && doc_same;
-                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, document untouched {doc_same}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", shown.count()));
+                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, document untouched {doc_same}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, shown.count()));
                 }
             }
             _ if self.ted.stage == 1 && t == self.ted.t0 + 9 => {

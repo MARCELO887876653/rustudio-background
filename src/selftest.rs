@@ -760,7 +760,7 @@ impl SelfTest {
                     ),
                 });
             }
-            151.. => return self.tick_more(f, ed),
+            151.. => return self.tick_more(f, ed, ctx),
             _ => {}
         }
         false
@@ -836,7 +836,7 @@ impl SelfTest {
     }
 
     /// Regression checks for the playtest notes, then the play-mode checks.
-    fn tick_more(&mut self, f: u64, ed: &mut Editor) -> bool {
+    fn tick_more(&mut self, f: u64, ed: &mut Editor, ctx: &egui::Context) -> bool {
         let vp = ed.game.viewport_rect;
         match f {
             // ---- camera look direction + cursor grab (right-drag) ----
@@ -1459,7 +1459,7 @@ impl SelfTest {
                     ),
                 });
             }
-            813.. => return self.tick_r4(f, ed, ctx),
+            813.. => return self.tick_r4(f, ed),
             680.. => return self.tick_m3(f, ed),
             _ => {}
         }
@@ -1998,7 +1998,7 @@ tool.Activated:Connect(function() print("activated " .. tool.Name) end)
 "#;
 
 impl SelfTest {
-    fn tick_r4(&mut self, f: u64, ed: &mut Editor, ctx: &egui::Context) -> bool {
+    fn tick_r4(&mut self, f: u64, ed: &mut Editor) -> bool {
         use rustudio_core::doc::new_part;
         use rbx_dom_weak::types::{ContentId, Enum};
         let has = |ed: &Editor, mark: usize, needle: &str| {
