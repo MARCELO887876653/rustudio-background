@@ -1580,16 +1580,25 @@ impl Editor {
     /// dragged, in the drawn grid only (just the touched chunks re-mesh).
     pub(crate) fn preview_lift(&mut self, to: RegionBox, rot: Rot) {
         let merge_empty = self.terrain_ed.merge_empty;
+        // Undo/redo or another document edit can advance the revision during a
+        // held transform. Refresh the lift from its original box before using it.
+        let stale_from = self.terrain_ed.lift.as_ref()
+            .filter(|lift| lift.revision != self.game.doc.revision)
+            .and_then(|lift| lift.from);
+        if let Some(from) = stale_from {
+            self.lift_region(from);
+        }
         let Some(lift) = self.terrain_ed.lift.as_ref() else {
             return;
         };
-        // sync_terrain consumes terrain_brushed after uploading a preview. A
-        // matching cached transform is reusable only while that preview is
-        // still queued; once consumed, queue it again for the next held-drag frame.
+        // The renderer consumes terrain_brushed into terrain_drawn. Either state
+        // means the matching transform is already present for this frame.
         let preview_queued = self.game.terrain_brushed.as_ref()
             .is_some_and(|(voxels, _, _)| voxels.count() > 0);
+        let preview_drawn = self.game.terrain_drawn.as_ref()
+            .is_some_and(|(id, _, voxels)| *id == self.game.doc.id && voxels.count() > 0);
         if lift.revision != self.game.doc.revision
-            || (lift.preview == Some((to, rot)) && preview_queued)
+            || (lift.preview == Some((to, rot)) && (preview_queued || preview_drawn))
         {
             return;
         }

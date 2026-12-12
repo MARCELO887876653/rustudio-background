@@ -58,8 +58,12 @@ for w = 1, WAVES do
 		else
 			p.Parent = nil
 		end
+		-- Do not let the script's loop locals masquerade as live game owners.
+		p, a0, a1, b, e, s = nil, nil, nil, nil, nil, nil
 	end
 	print(string.format("GCTEST wave=%d done", w))
+	-- Debris uses legacy delay(); give its zero-lifetime callbacks a scheduler turn.
+	task.wait(0.1)
 end
 print(string.format("GCTEST done kb=%.0f kept=%s", gcinfo(), tostring(kept.Name)))
 local alive, name = pcall(function() return kept.Name end)

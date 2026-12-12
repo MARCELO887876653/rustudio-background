@@ -305,8 +305,13 @@ impl SelfTest {
                     } else {
                         same_content = false;
                     }
-                    let live_preview = ed.game.terrain_brushed.as_ref().is_some_and(|(v, _, _)| v.count() > 0)
-                        && ed.game.terrain_drawn.as_ref().is_some_and(|(_, _, v)| v.count() == 0);
+                    let preview_marker = ed.terrain_ed.lift.as_ref()
+                        .is_some_and(|lift| lift.preview == Some((sel, region::IDENTITY)));
+                    let preview_queued = ed.game.terrain_brushed.as_ref()
+                        .is_some_and(|(v, _, _)| v.count() > 0);
+                    let preview_drawn = ed.game.terrain_drawn.as_ref()
+                        .is_some_and(|(_, _, v)| v.count() > 0);
+                    let live_preview = preview_marker && (preview_queued || preview_drawn);
                     let live = ed.region_dragging()
                         && sel.lo[0] > self.ted.region.lo[0]
                         && same_content
@@ -316,7 +321,9 @@ impl SelfTest {
                     let drawn_count = ed.game.terrain_drawn.as_ref().map_or(0, |(_, _, v)| v.count());
                     let content_count = self.ted.content.as_ref().map_or(0, |v| v.count());
                     self.ted.ok &= live && doc_same;
-                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, live preview grid active={live_preview}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}, max occupancy delta={max_occupancy_delta}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, shown.count()));
+                    let lift_state = ed.terrain_ed.lift.as_ref()
+                        .map(|lift| (lift.revision, lift.from, lift.preview));
+                    self.ted.notes.push(format!("mid-drag at {:?}: terrain shown in the box {live}, live preview grid active={live_preview}, marker={preview_marker}, lift={lift_state:?}, doc_revision={}, document untouched {doc_same}; cell content matches={same_content}, first mismatch={first_mismatch:?}, max occupancy delta={max_occupancy_delta}; preview grids brushed={brushed_count}, drawn={drawn_count}, content={content_count}, shown={}", sel.lo, ed.game.doc.revision, shown.count()));
                 }
             }
             _ if self.ted.stage == 1 && t == self.ted.t0 + 9 => {
