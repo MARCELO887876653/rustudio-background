@@ -46,6 +46,10 @@ impl LocalContext {
 pub struct SessionGrant {
     document_id: u64,
     play_document_id: Option<u64>,
+    /// The one explicitly authorized background Play session has been consumed.
+    /// Returning to the same Edit document keeps the grant; another Play needs
+    /// a fresh foreground approval.
+    play_session_consumed: bool,
     team_create_ids: Option<(u64, u64)>,
     token_digest: [u8; 32],
     permissions: BackgroundPermissions,
@@ -59,6 +63,7 @@ impl SessionGrant {
         ctx.eligible().then_some(Self {
             document_id: ctx.document_id,
             play_document_id: ctx.play_document_id,
+            play_session_consumed: ctx.play_document_id.is_some(),
             team_create_ids: ctx.team_create_ids,
             token_digest: ctx.token_digest,
             permissions: ctx.permissions,
@@ -66,21 +71,26 @@ impl SessionGrant {
         })
     }
 
-    /// No timer. Validate trusted local state at each background tick and
-    /// before mutations. A failed gate revokes the grant permanently.
-    /// The editor checks scope and tool permissions independently.
-    pub fn validate(&mut self, ctx: &LocalContext) -> bool {
-        // An Edit-approved grant may enter exactly one Play session only when
-        // the person separately enabled background Playtest start. Stop revokes it.
-        let starting_authorized_play = self.play_document_id.is_none()
+    /// Validate the exact document, Team Create identity, token and permissions.
+    /// A grant can enter one separately authorized Play session and return to
+    /// the same Edit document without losing its background scope.
+    fn validate_bindings(&mut self, ctx: &LocalContext, require_background_environment: bool) -> bool {
+        let starting_authorized_play = !self.play_session_consumed
+            && self.play_document_id.is_none()
             && ctx.play_document_id.is_some()
             && self.permissions.local_play_start_authorized
             && ctx.permissions.local_play_start_authorized;
+        let ending_authorized_play = self.play_session_consumed
+            && self.play_document_id.is_some()
+            && ctx.play_document_id.is_none();
+
         if self.revoked
-            || !ctx.eligible()
+            || (require_background_environment && !ctx.eligible())
             || self.document_id != ctx.document_id
             || self.team_create_ids != ctx.team_create_ids
-            || (self.play_document_id != ctx.play_document_id && !starting_authorized_play)
+            || (self.play_document_id != ctx.play_document_id
+                && !starting_authorized_play
+                && !ending_authorized_play)
             || self.token_digest != ctx.token_digest
             || self.permissions != ctx.permissions
         {
@@ -89,18 +99,24 @@ impl SessionGrant {
         }
         if starting_authorized_play {
             self.play_document_id = ctx.play_document_id;
+            self.play_session_consumed = true;
+        }
+        if ending_authorized_play {
+            self.play_document_id = None;
         }
         true
     }
 
-    /// Preserve an approved grant while the app is foregrounded. The Android
-    /// background environment can be temporarily unavailable during resume;
-    /// validate all bindings again only when the app is actually suspended.
+    /// Validate trusted Android background eligibility only while suspended.
+    /// Foreground ticks still track Play start/return and immediately revoke
+    /// on document, Team Create, token or permission changes, but ignore
+    /// transient background-service/unlock signals during UI transitions.
+    pub fn validate(&mut self, ctx: &LocalContext) -> bool {
+        self.validate_bindings(ctx, true)
+    }
+
     pub fn validate_if_suspended(&mut self, ctx: &LocalContext, suspended: bool) -> bool {
-        if !suspended {
-            return !self.revoked;
-        }
-        self.validate(ctx)
+        self.validate_bindings(ctx, suspended)
     }
 
     pub fn revoke(&mut self) {
@@ -301,30 +317,41 @@ mod tests {
         assert!(grant.validate(&ctx));
         assert!(!allows_tool("play", true, ctx.permissions));
 
-        // Stop ends the approved Play session and permanently revokes this grant.
+        // Returning to the same Edit document preserves the approved grant.
         ctx.play_document_id = None;
-        assert!(!grant.validate(&ctx));
-        ctx.play_document_id = Some(ctx.document_id);
+        assert!(grant.validate(&ctx));
+
+        // A second Play session is outside this one-session approval.
+        ctx.play_document_id = Some(ctx.document_id + 1);
         assert!(!grant.validate(&ctx));
     }
 
     #[test]
-    fn foreground_resume_does_not_revoke_approved_background_play_scope() {
+    fn foreground_resume_and_play_return_preserve_approved_background_scope() {
         let mut ctx = context();
         ctx.permissions.local_play_start_authorized = true;
         let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
         assert!(grant.validate(&ctx));
 
-        // Play begins on the same edit document, then Android resumes the UI.
+        // Start Play while the foreground UI transition makes background
+        // service/unlock signals temporarily unavailable.
         ctx.play_document_id = Some(ctx.document_id);
-        assert!(grant.validate_if_suspended(&ctx, true));
-        let mut foreground = ctx;
-        foreground.unlocked = false;
-        foreground.service_available = false;
-        assert!(grant.validate_if_suspended(&foreground, false));
+        ctx.unlocked = false;
+        ctx.service_available = false;
+        assert!(grant.validate_if_suspended(&ctx, false));
 
-        // Re-entering background validates the same approved Play session again.
+        // Stop Play and return to the same Edit document in the foreground.
+        ctx.play_document_id = None;
+        assert!(grant.validate_if_suspended(&ctx, false));
+
+        // Once Android suspends again, the same grant is still valid.
+        ctx.unlocked = true;
+        ctx.service_available = true;
         assert!(grant.validate_if_suspended(&ctx, true));
+
+        // The consumed one-session grant cannot silently authorize another Play.
+        ctx.play_document_id = Some(ctx.document_id + 1);
+        assert!(!grant.validate_if_suspended(&ctx, true));
         assert!(!grant.validate_if_suspended(&LocalContext { document_id: 10, ..ctx }, true));
     }
 
