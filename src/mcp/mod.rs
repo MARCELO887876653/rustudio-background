@@ -26,7 +26,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
 mod exec;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod background_session;
 #[cfg(any(target_os = "android", test))]
 mod remote_view;
@@ -524,6 +524,15 @@ impl Mcp {
         false
     }
 
+    /// True only while the approved local session and its separate Play-start
+    /// permission remain active. The Android hidden tick uses this to consume
+    /// a queued start request; it never authorizes a request by itself.
+    #[cfg(target_os = "android")]
+    pub(crate) fn background_play_start_authorized(&self) -> bool {
+        self.background_grant.is_some()
+            && self.background_permissions.local_play_start_authorized
+    }
+
     /// True when MCP has incoming jobs or in-flight ops that should be ticked
     /// immediately rather than waiting for the idle background poll cadence.
     pub fn has_urgent_work(&self) -> bool {
@@ -796,7 +805,8 @@ impl crate::app::Editor {
         let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         background_session::LocalContext {
             document_id: edit_doc.id,
-            play_document_id: self.game.play.as_ref().map(|_| self.game.doc.id),
+            // Use the saved edit document ID; the visible Play DataModel can swap sides.
+            play_document_id: self.game.play.as_ref().map(|_| edit_doc.id),
             token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
             local_document: !self.start.visible && !self.place_loading()
                 && edit_doc.cloud.is_none() && self.game.doc.cloud.is_none()

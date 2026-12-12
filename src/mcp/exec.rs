@@ -141,7 +141,13 @@ impl Editor {
                     if s(a, "path").is_some() {
                         Err("Saving a screenshot to a file requires the foreground; background returns only the cached preview.".into())
                     } else {
-                        self.mcp_cached_preview_result().map(Into::into)
+                        Ok(Step::Wait(Op::Shot {
+                            preview_doc: Some(self.game.doc.id),
+                            save: None,
+                            requested: false,
+                            settled: false,
+                            asked: Instant::now(),
+                        }, Duration::from_secs(20)))
                     }
                 } else {
                     Ok(Step::Wait(
@@ -177,7 +183,10 @@ impl Editor {
             "viewport_preview" => {
                 #[cfg(target_os = "android")]
                 if self.app_suspended {
-                    self.mcp_cached_preview_result().map(Into::into)
+                    Ok(Step::Wait(Op::Shot {
+                        preview_doc: Some(self.game.doc.id), save: None, requested: false,
+                        settled: false, asked: Instant::now(),
+                    }, Duration::from_secs(20)))
                 } else if self.start.visible || self.place_loading() {
                     Err("Open a visible place to capture a preview.".into())
                 } else {
@@ -1462,6 +1471,10 @@ impl Editor {
             }
             m => return Err(format!("mode must be play, run, or server_clients (not {m:?})")),
         };
+        #[cfg(target_os = "android")]
+        if self.app_suspended && !matches!(t, RunType::Test) {
+            return Err("Background Playtest start is limited to mode \"play\" with one local client; server-only Run requires the foreground.".into());
+        }
         self.start_run(t);
         Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
     }
@@ -2886,7 +2899,7 @@ impl Editor {
                 r
             }
             Op::Shot { .. } => ToolResult::error(if self.app_suspended {
-                "The screenshot didn't come back because Rustudio is in the background; bring Rustudio to the foreground and retry"
+                "The retained 3D viewport frame could not be read while Rustudio was in the background; return to the foreground and render once before retrying"
             } else {
                 "The screenshot didn't come back"
             }),
@@ -2954,13 +2967,30 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_poll_preview(&mut self, ctx: &egui::Context, asked: Instant) -> Option<ToolResult> {
         // Read only the editor's rendered 3D target, not the OS display or UI.
-        // A preview is never produced from a missing/suspended GPU surface.
-        if self.app_suspended || self.start.visible || self.place_loading()
-            || !self.mcp.wanted() || !self.mcp.settings.groups.allows(super::settings::Group::Read)
+        // Android background capture can read the retained target, but cannot
+        // request a new redraw after the Activity surface has been suspended.
+        #[cfg(target_os = "android")]
+        let background_capture = self.app_suspended;
+        #[cfg(not(target_os = "android"))]
+        let background_capture = false;
+        #[cfg(target_os = "android")]
+        if background_capture
+            && (!self.background_grant_valid()
+                || !self.mcp.background_permissions.experimental_remote_preview)
+        {
+            return Some(ToolResult::error("Background 3D preview requires its separate local permission and an approved session."));
+        }
+        if (!background_capture && (self.app_suspended || self.start.visible))
+            || self.place_loading()
+            || !self.mcp.wanted()
+            || !self.mcp.settings.groups.allows(super::settings::Group::Read)
         {
             return Some(ToolResult::error("Preview cancelled: viewport or read permission unavailable"));
         }
         if !self.game.viewport_rect.is_positive() {
+            if background_capture {
+                return Some(ToolResult::error("No retained 3D viewport frame is available; render the viewport once in the foreground and retry."));
+            }
             ctx.request_repaint();
             return None;
         }
@@ -2972,10 +3002,17 @@ impl Editor {
             return None;
         }
         let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref())
-            .and_then(|(r, rs)| r.read_frame(rs));
+            .and_then(|(r, rs)| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r.read_frame(rs)))
+                    .ok()
+                    .flatten()
+            });
         match direct {
             Some((w, h, rgba)) => {
-                let result = preview_result(w, h, rgba, ready);
+                let mut result = preview_result(w, h, rgba, ready);
+                if background_capture {
+                    result.content.push(json!({"type":"text","text":"Background capture used direct readback of the retained GPU 3D viewport target. No MCP preview cache or OS screenshot was used. This is the last completed render frame, not a new background redraw; simulation or edits after suspension may not be reflected."}));
+                }
                 #[cfg(target_os = "android")]
                 if !result.is_error && self.background_grant_valid() {
                     self.mcp.cached_preview = Some((self.game.doc.id, self.game.doc.revision,
@@ -2983,6 +3020,9 @@ impl Editor {
                 }
                 Some(result)
             }
+            None if background_capture => Some(ToolResult::error(
+                "The retained GPU 3D viewport target could not be read while backgrounded. Return to the foreground, render once, then retry."
+            )),
             None => {
                 ctx.request_repaint();
                 None

@@ -1,5 +1,5 @@
-name: RuStudio V23 MCP Play Controls signed ARM64 release
-# This workflow is registered on the default branch and builds the selected V23 source ref.
+name: RuStudio V24 Background MCP signed ARM64 release
+# This workflow builds the selected V24 source ref and signs with the existing V19 certificate.
 
 on:
   workflow_dispatch:
@@ -29,11 +29,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v23-play-controls-release
+  group: rustudio-v24-background-mcp-release
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004021"
+  ANDROID_VERSION_CODE: "1004022"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -77,6 +77,14 @@ jobs:
               "play_move_tool dispatcher": ('src/mcp/exec.rs', '"play_move_tool" => self.mcp_play_move_tool()'),
               "play_test_report dispatcher": ('src/mcp/exec.rs', '"play_test_report" => self.mcp_play_test_report()'),
               "separate editor permission": ('src/mcp/background_session.rs', '"play_select" | "play_move_tool" => permissions.local_play_editor_authorized'),
+              "separate Play-start permission": ('src/mcp/background_session.rs', '"play" => permissions.local_play_start_authorized'),
+              "one-session Play grant": ('src/mcp/background_session.rs', 'fn authorized_background_play_start_binds_one_session()'),
+              "separate Luau permission": ('src/mcp/background_session.rs', '"run_luau" => permissions.local_play_luau_authorized'),
+              "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
+              "one-client background cap": ('src/app.rs', 'self.ui.server_client_count = 1;'),
+              "retained GPU preview": ('src/mcp/exec.rs', 'Background capture used direct readback of the retained GPU 3D viewport target.'),
+              "preview permission recheck": ('src/mcp/exec.rs', 'self.mcp.background_permissions.experimental_remote_preview'),
+              "screenshot no-cache path": ('src/mcp/exec.rs', 'preview_doc: Some(self.game.doc.id)'),
               "tap and drag parser": ('src/mcp/exec.rs', 'get("tap")'),
               "drag parser": ('src/mcp/exec.rs', 'get("drag")'),
               "touch regression test": ('crates/rustudio-player/src/run_harness.rs', 'fn normalized_world_touch_emits_one_finger_start_and_end()'),
@@ -91,6 +99,9 @@ jobs:
               raise SystemExit(f'{len(failed)} source smoke checks failed: {failed}')
           print(f'PASS {len(checks)}/{len(checks)} fast source smoke checks')
           PY
+
+      - name: Run focused background MCP permission tests
+        run: cargo test --lib mcp::background_session::tests -- --quiet
 
       - uses: actions/setup-java@v4
         with:
@@ -153,7 +164,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004021"
+          test "$version_code" = "1004022"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -167,32 +178,33 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V23-Playtest-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V23-Playtest-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V24-Background-MCP-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V24-Background-MCP-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V23-Playtest-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V24-Background-MCP-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v23-play-controls-arm64
+          name: rustudio-v24-background-mcp-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V23 release asset for Samsung download
+      - name: Publish V24 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v23-1004021
-          name: RuStudio V23 — MCP Play Controls
+          tag_name: rustudio-v24-1004022
+          name: RuStudio V24 — Background MCP
           body: |
-            ARM64 Android release for updating RuStudio V22.
-            versionCode: 1004021 (V22: 1004020).
-            The workflow runs focused MCP/input regressions, then verifies the existing V19 signing certificate and APK alignment.
-            Adds MCP Play movement/jump, normalized viewport tap/drag, Explorer multi-selection, Move tool activation and a read-only Play report. The new Android Explorer/Move permission is off by default and must be enabled in the local MCP panel. Physical Samsung interaction remains a separate final check.
+            ARM64 Android release for updating RuStudio V23.
+            versionCode: 1004022 (V23: 1004021).
+            Adds a separate default-off local permission for starting one-client Playtest in the background; the grant binds to that one Play session and is revoked on Stop, lock, document change, service stop or permission change.
+            Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
+            The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V23-Playtest-arm64.apk
+            release-dist/RuStudio-V24-Background-MCP-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false

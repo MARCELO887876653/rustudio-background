@@ -5483,6 +5483,10 @@ impl RustudioApp {
         if !self.ed.app_suspended || urgent || now >= self.last_mcp_bg_tick + interval {
             self.last_mcp_bg_tick = now;
             self.ed.mcp_tick(&ctx);
+            #[cfg(target_os = "android")]
+            if self.ed.app_suspended && self.ed.mcp.background_play_start_authorized() {
+                self.ed.start_pending_play(true);
+            }
         }
         let has_work = self.ed.mcp.has_urgent_work() || self.ed.mcp.has_work();
         if !self.ed.app_suspended {
@@ -6912,14 +6916,22 @@ impl Editor {
 // ------------------------------------------------------------------ harness
 
 impl Editor {
-    #[cfg(target_arch = "wasm32")]
-    fn harness_tick(&mut self, _ctx: &egui::Context) {}
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn harness_tick(&mut self, ctx: &egui::Context) {
-        if self.harness.run.start_play && self.game.viewport_rect.is_positive() && self.game.frame_no >= 2 && !self.place_loading() {
+    /// Starts a queued test. The background path is called only after the MCP
+    /// grant and the separate one-client Play-start opt-in have been validated.
+    fn start_pending_play(&mut self, background_authorized: bool) {
+        if self.harness.run.start_play
+            && (background_authorized || self.game.viewport_rect.is_positive())
+            && (background_authorized || self.game.frame_no >= 2)
+            && !self.place_loading()
+        {
             self.harness.run.start_play = false;
-            if let Some(n) = self.harness.start_play_multi.take() {
+            if background_authorized {
+                // Keep background Play bounded on mobile: one local client only.
+                self.harness.start_play_multi = None;
+                self.ui.run_type = crate::studio_ui::RunType::Test;
+                self.ui.server_client_count = 1;
+                self.start_play(rustudio_engine::runtime::RunMode::Play);
+            } else if let Some(n) = self.harness.start_play_multi.take() {
                 self.ui.run_type = crate::studio_ui::RunType::ServerClients;
                 self.ui.server_client_count = n.min(8) as u8;
                 self.start_play_multi(n);
@@ -6935,6 +6947,14 @@ impl Editor {
             }
             self.harness.run.play_started = Some(rustudio_core::sim_clock::now());
         }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn harness_tick(&mut self, _ctx: &egui::Context) {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn harness_tick(&mut self, ctx: &egui::Context) {
+        self.start_pending_play(false);
         if let Some(reason) = self.harness.run.tick_before_shot(&mut self.game, self.last_work_ms) {
             self.finish_run(ctx, reason);
             return;

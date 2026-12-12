@@ -10,6 +10,7 @@ pub struct BackgroundPermissions {
     pub local_play_pointer_authorized: bool,
     pub local_play_gui_authorized: bool,
     pub local_play_editor_authorized: bool,
+    pub local_play_start_authorized: bool,
     pub local_play_luau_authorized: bool,
     pub private_recovery_export: bool,
 }
@@ -58,15 +59,24 @@ impl SessionGrant {
     /// before mutations. A failed gate revokes the grant permanently.
     /// The editor checks scope and tool permissions independently.
     pub fn validate(&mut self, ctx: &LocalContext) -> bool {
+        // An Edit-approved grant may enter exactly one Play session only when
+        // the person separately enabled background Playtest start. Stop revokes it.
+        let starting_authorized_play = self.play_document_id.is_none()
+            && ctx.play_document_id.is_some()
+            && self.permissions.local_play_start_authorized
+            && ctx.permissions.local_play_start_authorized;
         if self.revoked
             || !ctx.eligible()
             || self.document_id != ctx.document_id
-            || self.play_document_id != ctx.play_document_id
+            || (self.play_document_id != ctx.play_document_id && !starting_authorized_play)
             || self.token_digest != ctx.token_digest
             || self.permissions != ctx.permissions
         {
             self.revoke();
             return false;
+        }
+        if starting_authorized_play {
+            self.play_document_id = ctx.play_document_id;
         }
         true
     }
@@ -102,6 +112,7 @@ pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions
         "checkpoint_list" | "checkpoint_create" => permissions.private_checkpoint,
         "recovery_list" | "recovery_export" => permissions.private_recovery_export,
         "insert_model" => permissions.staged_visual_import,
+        "play" => permissions.local_play_start_authorized,
         "ui_action" => permissions.experimental_remote_preview,
         "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
             permissions.experimental_remote_preview
@@ -148,6 +159,7 @@ mod tests {
                 local_play_pointer_authorized: false,
                 local_play_gui_authorized: false,
                 local_play_editor_authorized: false,
+                local_play_start_authorized: false,
                 local_play_luau_authorized: false,
                 private_recovery_export: false,
             },
@@ -201,6 +213,27 @@ mod tests {
         ] {
             assert!(!allows_tool(name, false, context().permissions));
         }
+    }
+
+    #[test]
+    fn authorized_background_play_start_binds_one_session() {
+        let mut ctx = context();
+        assert!(!allows_tool("play", false, ctx.permissions));
+        ctx.permissions.local_play_start_authorized = true;
+        assert!(allows_tool("play", false, ctx.permissions));
+        assert!(!allows_tool("run_luau", true, ctx.permissions));
+
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        assert!(grant.validate(&ctx));
+        ctx.play_document_id = Some(ctx.document_id);
+        assert!(grant.validate(&ctx));
+        assert!(!allows_tool("play", true, ctx.permissions));
+
+        // Stop ends the approved Play session and permanently revokes this grant.
+        ctx.play_document_id = None;
+        assert!(!grant.validate(&ctx));
+        ctx.play_document_id = Some(ctx.document_id);
+        assert!(!grant.validate(&ctx));
     }
 
     #[test]
@@ -348,7 +381,7 @@ mod tests {
         let ctx = context();
         let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
         let mut changed = ctx;
-        changed.permissions.staged_visual_import = false;
+        changed.permissions.local_play_start_authorized = true;
         assert!(!grant.validate(&changed));
         assert!(!grant.validate(&ctx));
     }
