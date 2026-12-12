@@ -1580,7 +1580,7 @@ impl Editor {
     /// dragged, in the drawn grid only (just the touched chunks re-mesh).
     fn preview_lift(&mut self, to: RegionBox, rot: Rot) {
         let merge_empty = self.terrain_ed.merge_empty;
-        let Some(lift) = self.terrain_ed.lift.as_mut() else {
+        let Some(lift) = self.terrain_ed.lift.as_ref() else {
             return;
         };
         if lift.revision != self.game.doc.revision || lift.preview == Some((to, rot)) {
@@ -1588,6 +1588,7 @@ impl Editor {
         }
         // The document is authoritative after undo/redo and after a previous
         // live preview. A stale/empty drawn grid must not replace its contents.
+        // Read the source before taking the mutable lift borrow below.
         let source = self.terrain_ref().and_then(|terrain| {
             Voxels::from_dom(&self.game.doc.dom)?
                 .ok()
@@ -1596,6 +1597,9 @@ impl Editor {
             self.game.terrain_drawn.take().filter(|(_, _, voxels)| voxels.count() > 0)
         });
         let Some((id, r, mut v)) = source else {
+            return;
+        };
+        let Some(lift) = self.terrain_ed.lift.as_mut() else {
             return;
         };
         let base = lift.base_grid.get_or_insert_with(|| grid_of(lift.base.as_ref()));
