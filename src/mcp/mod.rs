@@ -802,12 +802,17 @@ impl crate::app::Editor {
     #[cfg(target_os = "android")]
     fn background_context(&self) -> background_session::LocalContext {
         use sha2::{Digest, Sha256};
-        let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let saved_edit = self.game.play_saved_doc();
+        let edit_doc = saved_edit.unwrap_or(&self.game.doc);
+        let team_create_ids = background_session::edit_team_create_ids(
+            self.game.doc.id, saved_edit.map(|doc| doc.id),
+            |id| self.live_team_create_ids_for_document(id),
+        );
         background_session::LocalContext {
             document_id: edit_doc.id,
             // Use the saved edit document ID; the visible Play DataModel can swap sides.
             play_document_id: self.game.play.as_ref().map(|_| edit_doc.id),
-            team_create_ids: self.live_team_create_ids(),
+            team_create_ids,
             token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
             local_document: !self.start.visible && !self.place_loading()
                 && edit_doc.cloud.is_none() && self.game.doc.cloud.is_none()
@@ -1010,15 +1015,19 @@ impl crate::app::Editor {
     /// Whether a call may run: Err(why not), Ok(needs the person's OK).
     fn mcp_gate(&mut self, job: &Job) -> Result<bool, String> {
         #[cfg(target_os = "android")]
-        if self.app_suspended && (!self.background_grant_valid()
-            || !background_session::allows_tool_in_context(
+        if self.app_suspended {
+            if !self.background_grant_valid() {
+                return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
+            }
+            let team_create = self.background_context().team_create_ids.is_some();
+            if !background_session::allows_tool_in_context(
                 &job.tool,
                 self.game.play.is_some(),
-                self.mcp_is_live(),
+                team_create,
                 self.mcp.background_permissions,
-            ))
-        {
-            return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
+            ) {
+                return Err("Tool is not permitted in the approved background scope for this mode.".into());
+            }
         }
         #[cfg(target_os = "android")]
         if self.app_suspended && job.tool == "ui_action" {

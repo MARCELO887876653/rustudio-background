@@ -1405,7 +1405,11 @@ impl Editor {
         true
     }
     pub fn live_team_create_ids(&self)->Option<(u64,u64)> {
-        self.cloud.live.as_ref().filter(|l|l.document_id==Some(self.game.doc.id)).map(|l|(l.universe,l.place))
+        self.live_team_create_ids_for_document(self.game.doc.id)
+    }
+
+    pub(crate) fn live_team_create_ids_for_document(&self, document_id: u64) -> Option<(u64,u64)> {
+        self.cloud.live.as_ref().filter(|l| l.document_id == Some(document_id)).map(|l| (l.universe,l.place))
     }
 
     pub fn live_team_create_root_place_id(&self) -> Option<u64> {

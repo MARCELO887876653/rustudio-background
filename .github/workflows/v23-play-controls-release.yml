@@ -1,4 +1,4 @@
-name: RuStudio V25 Background Scope Resume Fix signed ARM64 release
+name: RuStudio V27 Team Create Play Scope Fix signed ARM64 release
 # This workflow builds the selected V25 source ref and signs with the existing V19 certificate.
 
 on:
@@ -29,11 +29,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v25-background-mcp-release-1004024
+  group: rustudio-v25-background-mcp-release-1004025
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004024"
+  ANDROID_VERSION_CODE: "1004025"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -82,6 +82,9 @@ jobs:
               "separate Luau permission": ('src/mcp/background_session.rs', '"run_luau" => permissions.local_play_luau_authorized'),
               "Team Create place-bound identity": ('src/mcp/background_session.rs', 'self.team_create_ids != ctx.team_create_ids'),
               "Team Create separate permission": ('src/mcp/background_session.rs', 'permissions.live_team_create_authorized'),
+              "Team Create saved Edit lookup": ('src/mcp/mod.rs', 'self.live_team_create_ids_for_document(id)'),
+              "Team Create stable background dispatch": ('src/mcp/mod.rs', 'let team_create = self.background_context().team_create_ids.is_some();'),
+              "Team Create Play regression": ('src/mcp/background_session.rs', 'fn team_create_background_scope_uses_saved_edit_identity_during_play()'),
               "Team Create context gate": ('src/mcp/mod.rs', 'allows_tool_in_context('),
               "Team Create explicit UI opt-in": ('src/mcp/ui.rs', 'Team Create background access (current joined place only; shared writes still require Live group)'),
               "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
@@ -155,7 +158,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V25 Background Scope Resume Fix ARM64 release APK
+      - name: Build V27 Team Create Play Scope Fix ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -171,7 +174,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004024"
+          test "$version_code" = "1004025"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -185,33 +188,33 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V26-Play-Return-Background-Scope-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V27-Team-Create-Play-Scope-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V27-Team-Create-Play-Scope-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V27-Team-Create-Play-Scope-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v26-play-return-background-scope-arm64
+          name: rustudio-v27-team-create-play-scope-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V25 release asset for Samsung download
+      - name: Publish V27 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v26-1004024
-          name: RuStudio V26 — Play Return Background Scope Fix
+          tag_name: rustudio-v27-1004025
+          name: RuStudio V27 — Team Create Play Scope Fix
           body: |
             ARM64 Android release for updating RuStudio V23.
-            versionCode: 1004024 (V26: 1004024).
+            versionCode: 1004025 (V27: 1004025).
             Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. The grant is revoked on lock, place/session change, service stop or permission change.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
             The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
+            release-dist/RuStudio-V27-Team-Create-Play-Scope-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false

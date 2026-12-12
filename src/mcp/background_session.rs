@@ -32,6 +32,16 @@ pub struct LocalContext {
     pub permissions: BackgroundPermissions,
 }
 
+/// Resolve Team Create against the original Edit document, never the temporary
+/// Play mirror. The lookup still requires an exact joined document identity.
+pub fn edit_team_create_ids(
+    visible_document_id: u64,
+    saved_edit_document_id: Option<u64>,
+    lookup: impl FnOnce(u64) -> Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    lookup(saved_edit_document_id.unwrap_or(visible_document_id))
+}
+
 impl LocalContext {
     fn eligible(&self) -> bool {
         (self.local_document
@@ -490,6 +500,36 @@ mod tests {
         };
         assert!(!grant.validate(&changed_place));
         assert!(!grant.validate(&ctx));
+    }
+
+    #[test]
+    fn team_create_background_scope_uses_saved_edit_identity_during_play() {
+        let mut ctx = context();
+        ctx.local_document = false;
+        ctx.permissions.live_team_create_authorized = true;
+        ctx.permissions.local_play_start_authorized = true;
+        let lookup = |id| (id == 9).then_some((100, 200));
+        ctx.team_create_ids = edit_team_create_ids(9, None, lookup);
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+        // The visible client/server DataModels have distinct IDs.
+        for visible_id in [42, 43] {
+            ctx.play_document_id = Some(9);
+            ctx.team_create_ids = edit_team_create_ids(visible_id, Some(9), lookup);
+            assert!(grant.validate_if_suspended(&ctx, true));
+            for tool in ["session_info", "play_status", "stop", "team_create_status", "team_create_wait"] {
+                assert!(allows_tool_in_context(tool, true, ctx.team_create_ids.is_some(), ctx.permissions), "{tool}");
+            }
+            assert!(!allows_tool_in_context("run_luau", true, true, ctx.permissions));
+        }
+        ctx.play_document_id = None;
+        ctx.team_create_ids = edit_team_create_ids(9, None, lookup);
+        assert!(grant.validate_if_suspended(&ctx, true));
+        assert!(allows_tool_in_context("team_create_wait", false, true, ctx.permissions));
+        // A real disconnect or different joined document still revokes.
+        ctx.team_create_ids = edit_team_create_ids(9, None, |_| None);
+        assert!(!grant.validate_if_suspended(&ctx, true));
+        ctx.team_create_ids = edit_team_create_ids(9, None, lookup);
+        assert!(!grant.validate_if_suspended(&ctx, true));
     }
 
     #[test]
