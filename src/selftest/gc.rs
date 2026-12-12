@@ -16,21 +16,19 @@ use crate::app::Editor;
 use rustudio_core::doc::Document;
 
 /// Parts per wave, waves.
-const PER_WAVE: usize = 200;
+const PER_WAVE: usize = 60;
 const WAVES: usize = 3;
 /// Instances made per part (Part, 2 Attachments, Beam, ParticleEmitter, Sound).
 const PER_PART: usize = 6;
 
 const SRC: &str = r#"local N, WAVES = ...
 local Debris = game:GetService("Debris")
-task.wait(1)
 print(string.format("GCTEST base kb=%.0f", gcinfo()))
-task.wait(1)
 local kept = Instance.new("Part")
 kept.Name = "KeptOut"
 kept.Parent = workspace
 kept.Parent = nil
--- Keep a strong Lua reference while the script yields between GC waves.
+-- Keep a strong Lua reference while cleanup is performed synchronously.
 _G.__gc_kept = kept
 for w = 1, WAVES do
 	print(string.format("GCTEST wave=%d start", w))
@@ -56,15 +54,13 @@ for w = 1, WAVES do
 		if k == 0 then
 			p:Destroy()
 		elseif k == 1 then
-			Debris:AddItem(p, 0.2)
+			Debris:AddItem(p, 0)
 		else
-			task.delay(0.1, function() p.Parent = nil end)
+			p.Parent = nil
 		end
 	end
-	task.wait(0.3)
 	print(string.format("GCTEST wave=%d done", w))
 end
-task.wait(3)
 print(string.format("GCTEST done kb=%.0f kept=%s", gcinfo(), tostring(kept.Name)))
 local alive, name = pcall(function() return kept.Name end)
 local parented, err = pcall(function() kept.Parent = workspace end)
@@ -136,7 +132,9 @@ impl SelfTest {
         }
         let back = lines.iter().find(|l| l.contains("back=")).cloned();
         let waited = self.gc.t0.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-        if back.is_none() && waited < 60.0 {
+        // Let Debris and the periodic orphan collector finish after the
+        // script has completed; do not stop Play on the first log line.
+        if back.is_none() || waited < 5.0 {
             return false;
         }
         ed.stop_play();

@@ -742,21 +742,14 @@ impl Editor {
             self.tool = Tool::None;
             return;
         }
-        // A Roblox dragger can be selected in settings while its individual
-        // button is absent/disabled (e.g. an incomplete Studio payload).
-        // Switch this session to the native implementation and load it so
-        // Move/Scale/Rotate never leave the editor without a working tool.
-        if use_roblox && !self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID) {
-            self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;
-            self.sync_native_builtins();
-        }
-        if native_dragger_fallback_needed(
-            use_roblox,
-            plugin_triggered,
-            self.native_tool_loaded(super::builtin_suite::DRAGGERS_ID),
-        ) {
-            self.tool = self.tool.toggle(tool);
-        }
+        // If the Roblox button did not actually fire, select the native
+        // editor tool directly. Persisted Built-in Suite preferences may
+        // have disabled the native module, but the editor's own gizmo path
+        // remains the guaranteed fallback for Select/Move/Scale/Rotate.
+        self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;
+        self.plugins.native_mut().set_suite_enabled_pref(super::builtin_suite::DRAGGERS_ID, true);
+        self.sync_native_builtins();
+        self.tool = self.tool.toggle(tool);
     }
 
     /// After the plugin tick: what the UI shows this frame (the toolbars of

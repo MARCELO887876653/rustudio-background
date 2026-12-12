@@ -1578,7 +1578,7 @@ impl Editor {
 
     /// Live Edit: the lifted terrain shown placed in `to` while a handle is
     /// dragged, in the drawn grid only (just the touched chunks re-mesh).
-    fn preview_lift(&mut self, to: RegionBox, rot: Rot) {
+    pub(crate) fn preview_lift(&mut self, to: RegionBox, rot: Rot) {
         let merge_empty = self.terrain_ed.merge_empty;
         let Some(lift) = self.terrain_ed.lift.as_ref() else {
             return;
