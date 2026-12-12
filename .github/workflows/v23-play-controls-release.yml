@@ -87,6 +87,7 @@ jobs:
               "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
               "background grant revalidation is suspension-aware": ('src/mcp/mod.rs', 'g.validate_if_suspended(&context, self.app_suspended)'),
               "foreground resume preserves background grant": ('src/mcp/background_session.rs', 'pub fn validate_if_suspended('),
+              "Play return preserves one-session background grant": ('src/mcp/background_session.rs', 'fn foreground_resume_and_play_return_preserve_approved_background_scope()'),
               "one-client background cap": ('src/app.rs', 'self.ui.server_client_count = 1;'),
               "retained GPU preview": ('src/mcp/exec.rs', 'Background capture used direct readback of the retained GPU 3D viewport target.'),
               "preview permission recheck": ('src/mcp/exec.rs', 'self.mcp.background_permissions.experimental_remote_preview'),
@@ -184,16 +185,16 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V25-Team-Create-Background-MCP-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V26-Play-Return-Background-Scope-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v25-team-create-background-mcp-arm64
+          name: rustudio-v26-play-return-background-scope-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
@@ -201,16 +202,16 @@ jobs:
       - name: Publish V25 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v25-1004024
-          name: RuStudio V25 — Team Create Background MCP
+          tag_name: rustudio-v26-1004024
+          name: RuStudio V26 — Play Return Background Scope Fix
           body: |
             ARM64 Android release for updating RuStudio V23.
-            versionCode: 1004024 (V25: 1004023).
+            versionCode: 1004024 (V26: 1004024).
             Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. The grant is revoked on lock, place/session change, service stop or permission change.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
             The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
+            release-dist/RuStudio-V26-Play-Return-Background-Scope-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false
