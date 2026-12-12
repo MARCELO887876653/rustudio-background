@@ -29,7 +29,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v25-background-mcp-release
+  group: rustudio-v25-background-mcp-release-1004024
   cancel-in-progress: false
 
 env:
