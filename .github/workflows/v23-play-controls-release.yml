@@ -199,7 +199,7 @@ jobs:
       - name: Publish V24 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v24-1004022
+          tag_name: rustudio-v25-1004023
           name: RuStudio V25 — Team Create Background MCP
           body: |
             ARM64 Android release for updating RuStudio V23.
