@@ -272,8 +272,7 @@ impl SelfTest {
                     // the handle is held; this verifies the rendered preview
                     // independently of pointer-event timing in headless Xvfb.
                     ed.terrain_ed.live_edit = true;
-                    let rot = ed.terrain_ed.lift.as_ref().map(|l| l.rot).unwrap_or(region::IDENTITY);
-                    ed.preview_lift(sel, rot);
+                    ed.preview_lift(sel, region::IDENTITY);
                     let shown = match (ed.game.terrain_brushed.as_ref(), ed.game.terrain_drawn.as_ref()) {
                         (Some((v, _, _)), _) | (None, Some((_, _, v))) => Region::copy(v, sel.lo, sel.size),
                         _ => Region::copy(&Voxels::empty(), sel.lo, sel.size),
