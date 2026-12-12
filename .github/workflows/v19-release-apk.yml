@@ -2,6 +2,12 @@ name: RuStudio V22 Play Controls signed release
 
 on:
   workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Tested source branch or commit to build
+        required: true
+        default: v22-fix2
+        type: string
   push:
     branches: [v19-manual-migration]
     paths:
@@ -42,6 +48,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref || github.ref_name }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
