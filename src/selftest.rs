@@ -241,13 +241,15 @@ impl SelfTest {
                 self.modifiers = *modifiers;
             }
         }
-        raw.modifiers = self.modifiers;
         raw.events.extend(self.queue.drain(..));
         // The scripted person has the window focused (the hidden test window
         // never gets focus; game cursor grabs need it, viewport.rs).
         raw.focused = true;
         if self.reset_modifiers_after_frame {
+            // RawInput has no modifier snapshot in this egui version. Keep the
+            // chord active for this pass, then send the release event next pass.
             self.modifiers = Modifiers::NONE;
+            self.queue.push(Event::ModifiersChanged(Modifiers::NONE));
             self.reset_modifiers_after_frame = false;
         }
     }
@@ -255,6 +257,7 @@ impl SelfTest {
     fn press_combo(&mut self, m: Modifiers, k: Key) {
         self.modifiers = m;
         self.reset_modifiers_after_frame = true;
+        self.queue.push(Event::ModifiersChanged(m));
         self.queue.push(key(k, true, m));
         self.queue.push(key(k, false, m));
     }

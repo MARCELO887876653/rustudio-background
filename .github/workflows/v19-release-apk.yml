@@ -28,6 +28,9 @@ concurrency:
 env:
   ANDROID_VERSION_CODE: "1004019"
   CARGO_INCREMENTAL: 0
+  # Keep the filtered regression builds quick; Android release settings below are unchanged.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
   CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -45,6 +48,8 @@ jobs:
           targets: aarch64-linux-android
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install Linux native dependencies for Rust tests
         run: |
