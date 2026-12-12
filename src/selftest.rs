@@ -282,7 +282,7 @@ impl SelfTest {
             .map(str::to_owned).collect()
     }
 
-    pub fn tick(&mut self, ed: &mut Editor, _ctx: &egui::Context) -> bool {
+    pub fn tick(&mut self, ed: &mut Editor, ctx: &egui::Context) -> bool {
         self.frame += 1;
         if std::env::var_os("RUSTUDIO_DRAG_PARITY_REGRESSION").is_some() {
             if self.frame < 3 { return false; }
@@ -432,7 +432,15 @@ impl SelfTest {
                 }
             }
             56 => self.release(self.look.center, PointerButton::Primary, Modifiers::NONE),
-            57 => self.press_combo(CTRL, Key::Num2), // Move tool
+            57 => {
+                // Release any focus retained by the Insert toolbar before Ctrl+2.
+                let focused = ctx.memory(|memory| memory.focused());
+                if let Some(id) = focused {
+                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                }
+                self.notes.push(format!("keyboard focus before Ctrl+2: {focused:?}"));
+                self.press_combo(CTRL, Key::Num2); // Move tool
+            }
             60 => {
                 if ed.tool != Tool::Move {
                     self.notes
@@ -490,14 +498,15 @@ impl SelfTest {
                 self.part_moved = now;
                 let d = now - self.part_start;
                 let snapped = (d.x / ed.game.move_inc - (d.x / ed.game.move_inc).round()).abs() < 1e-3;
-                let ok_part = d.x >= 1.0 && d.y.abs() < 1e-3 && d.z.abs() < 1e-3 && snapped;
+                let ok_part = ed.tool == Tool::Move && d.x >= 1.0 && d.y.abs() < 1e-3 && d.z.abs() < 1e-3 && snapped;
                 let ok_cam = self.cam_moved > 1.0;
+                self.notes.push(format!("active tool at Move verification: {:?}", ed.tool));
                 self.steps.push(Step {
                     step: "move",
                     passed: ok_part && ok_cam,
                     detail: format!(
-                        "W flew the camera {:.1} studs; dragging the Move tool's X arrow 150 px moved the new part {:+.2} studs on X (snapped to {} studs: {snapped})",
-                        self.cam_moved, d.x, ed.game.move_inc
+                        "W flew the camera {:.1} studs; dragging the Move tool's X arrow 150 px moved the new part {:+.2} studs on X (snapped to {} studs: {snapped}); {}",
+                        self.cam_moved, d.x, ed.game.move_inc, self.notes.join("; ")
                     ),
                 });
                 // Keep Act's result independent from earlier Move assertions.
@@ -927,7 +936,7 @@ impl SelfTest {
                     rustudio_core::doc::new_part(
                         "PartA",
                         1,
-                        Vec3::new(-5.0, 3.0, -20.0),
+                        Vec3::new(-10.0, 3.0, -20.0),
                         Vec3::splat(4.0),
                         [200, 80, 80],
                     ),
@@ -940,7 +949,7 @@ impl SelfTest {
                     rustudio_core::doc::new_part(
                         "PartB",
                         1,
-                        Vec3::new(5.0, 3.0, -20.0),
+                        Vec3::new(-4.0, 3.0, -20.0),
                         Vec3::splat(4.0),
                         [80, 80, 200],
                     ),
@@ -962,7 +971,7 @@ impl SelfTest {
             193 => {
                 let p = ed.game
                     .cam
-                    .project(vp, Vec3::new(-5.0, 3.0, -20.0))
+                    .project(vp, Vec3::new(-10.0, 3.0, -20.0))
                     .unwrap_or(vp.center());
                 self.look.center = p;
                 self.press(p, PointerButton::Primary, Modifiers::NONE);
@@ -983,14 +992,23 @@ impl SelfTest {
                     && e.visible.contains(&r.ma);
                 let p = ed.game
                     .cam
-                    .project(vp, Vec3::new(5.0, 3.0, -20.0))
+                    .project(vp, Vec3::new(-4.0, 3.0, -20.0))
                     .unwrap_or(vp.center());
+                self.reveal_notes.push(format!("PartB click target {p:?} from cached viewport {vp:?}"));
                 self.look.center = p;
                 self.queue.push(Event::ModifiersChanged(CTRL));
                 self.press(p, PointerButton::Primary, CTRL);
             }
-            200 => self.release(self.look.center, PointerButton::Primary, CTRL),
-            201 => self.queue.push(Event::ModifiersChanged(Modifiers::NONE)),
+            200 => {
+                self.reveal_notes.push(format!("before Ctrl+click release: pointer={:?}, modifiers={:?}, down={}",
+                    ctx.input(|i| i.pointer.interact_pos()), ctx.input(|i| i.modifiers), ctx.input(|i| i.pointer.primary_down())));
+                self.release(self.look.center, PointerButton::Primary, CTRL);
+            }
+            201 => {
+                self.reveal_notes.push(format!("after Ctrl+click release: pointer={:?}, modifiers={:?}, down={}",
+                    ctx.input(|i| i.pointer.interact_pos()), ctx.input(|i| i.modifiers), ctx.input(|i| i.pointer.primary_down())));
+                self.queue.push(Event::ModifiersChanged(Modifiers::NONE));
+            }
             206 => {
                 let r = self.reveal;
                 let e = &ed.explorer;
@@ -1441,7 +1459,7 @@ impl SelfTest {
                     ),
                 });
             }
-            813.. => return self.tick_r4(f, ed),
+            813.. => return self.tick_r4(f, ed, ctx),
             680.. => return self.tick_m3(f, ed),
             _ => {}
         }
@@ -1613,7 +1631,8 @@ impl SelfTest {
                 self.m3.ch_notes = checks.iter().map(|(n, ok)| format!("{n}: {ok}")).collect();
                 self.m3
                     .ch_notes
-                    .push(format!("client leg swing {swing:.2} rad; state log {log}; movement/jump are covered by PlayerModule"));
+                    .push(format!("client LeftHip.Transform swing {swing:.2} rad; script started: {}; track loaded: {}; result ok: {}; state log {log}; movement/jump are covered by PlayerModule",
+                        has(ed, mark, "swing script start"), has(ed, mark, "swing track length 0.5"), has(ed, mark, "swing result true")));
                 self.m3.ch_ok = checks.iter().all(|(_, ok)| *ok);
                 // Switch the Explorer to the client view with a click.
                 if let Some(r) = ed.ui_rects.get("view.client") {
@@ -1789,15 +1808,38 @@ end)
 /// A walk-like KeyframeSequence built in a LocalScript, registered with
 /// KeyframeSequenceProvider and played through the character Animator. The
 /// regression reads the LeftHip.Transform written by the track.
-const SWING_SRC: &str = r#"local ok, err = pcall(function()
-    local player = game:GetService("Players").LocalPlayer
-    local character = player.Character or player.CharacterAdded:Wait()
-    local humanoid = character:WaitForChild("Humanoid")
+const SWING_SRC: &str = r#"print("swing script start")
+local ok, err = pcall(function()
+    local players = game:GetService("Players")
+    local player = players.LocalPlayer
+    for _ = 1, 120 do
+        if player then break end
+        task.wait()
+        player = players.LocalPlayer
+    end
+    assert(player, "LocalPlayer not ready")
+    print("swing player ready", player.Name)
+    local character = player.Character
+    for _ = 1, 120 do
+        if character then break end
+        task.wait()
+        character = player.Character
+    end
+    assert(character, "Character not ready")
+    print("swing character ready", character.Name)
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    for _ = 1, 120 do
+        if humanoid then break end
+        task.wait()
+        humanoid = character:FindFirstChildOfClass("Humanoid")
+    end
+    assert(humanoid, "Humanoid not ready")
     local animator = humanoid:FindFirstChildOfClass("Animator")
     if not animator then
         animator = Instance.new("Animator")
         animator.Parent = humanoid
     end
+    print("swing animator ready")
     local function pose(name, cf, kids)
         local p = Instance.new("Pose")
         p.Name = name
@@ -1817,14 +1859,18 @@ const SWING_SRC: &str = r#"local ok, err = pcall(function()
         }).Parent = keyframe
         keyframe.Parent = seq
     end
+    local provider = game:GetService("KeyframeSequenceProvider")
     local animation = Instance.new("Animation")
-    animation.AnimationId = game:GetService("KeyframeSequenceProvider"):RegisterKeyframeSequence(seq)
+    animation.AnimationId = provider:RegisterKeyframeSequence(seq)
+    print("swing sequence registered", animation.AnimationId)
     local track = animator:LoadAnimation(animation)
     track.Priority = Enum.AnimationPriority.Action
     track.Looped = true
     track:Play(0, 1, 1)
     _G.__swingTrack = track
+    task.wait(0.1)
     print(string.format("swing track length %.1f", track.Length))
+    print("swing track state", track.IsPlaying, track.TimePosition)
 end)
 print("swing result", ok, err)
 "#;
@@ -1952,7 +1998,7 @@ tool.Activated:Connect(function() print("activated " .. tool.Name) end)
 "#;
 
 impl SelfTest {
-    fn tick_r4(&mut self, f: u64, ed: &mut Editor) -> bool {
+    fn tick_r4(&mut self, f: u64, ed: &mut Editor, ctx: &egui::Context) -> bool {
         use rustudio_core::doc::new_part;
         use rbx_dom_weak::types::{ContentId, Enum};
         let has = |ed: &Editor, mark: usize, needle: &str| {

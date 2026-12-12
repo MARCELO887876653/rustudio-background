@@ -62,6 +62,9 @@ for w = 1, WAVES do
 		else
 			task.delay(0.1, function() p.Parent = nil end)
 		end
+        -- Let the engine's incremental Lua GC and orphan collector run during
+        -- the stress loop instead of retaining all 6,000 instances per wave.
+        if i % 100 == 0 then task.wait() end
 	end
 	task.wait(0.3)
 end

@@ -2333,6 +2333,12 @@ impl Editor {
                 Sense::click_and_drag()
             },
         );
+        if std::env::var_os("RUSTUDIO_PICK_TRACE").is_some() {
+            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                eprintln!("[viewport pointer] pos={p:?} rect={rect:?} inside={} hovered={} over_ui_layer={over_ui_layer}",
+                    rect.contains(p), resp.hovered());
+            }
+        }
         let context_menu_open = self.ui.viewport_menu_pos.is_some();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
 

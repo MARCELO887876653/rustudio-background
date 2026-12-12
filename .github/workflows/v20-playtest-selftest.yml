@@ -162,17 +162,13 @@ jobs:
             unset RUSTUDIO_SELFTEST_ONLY_STEPS RUSTUDIO_SELFTEST_MAX_FRAMES RUSTUDIO_SELFTEST_FROM RUSTUDIO_SELFTEST_FROM_FRAME
           }
           if [ "${{ inputs.test_mode }}" = "failed-only" ]; then
-            # Nine prior failures plus lighting-day, which shares the camera
-            # calibration code changed for night/soft. Other passing checks stay skipped.
-            run_case tools frame 1 'move,act' 500
+            # Only the five failures left after the previous targeted run.
+            # Act, lighting, pause-menu and the other three checks already passed.
+            run_case tools frame 1 'move' 500
             run_case explorer frame 190 'explorer-reveal' 500
             run_case character frame 680 'character' 1100
-            run_case lighting-day phase 40 'lighting-day' 2000
-            run_case lighting-night phase 42 'lighting-night' 2000
-            run_case lighting-soft phase 46 'lighting-soft' 2000
             run_case gc phase 240 'gc' 5000
             run_case terrain phase 116 'terrain-region' 2500
-            run_case pause-menu phase 254 'pause-menu-cursor' 2000
           else
             run_case tools frame 1 'move,act' 500
             run_case explorer frame 190 'explorer-reveal' 500
@@ -188,7 +184,7 @@ jobs:
           python3 - <<'PY'
           import glob, json, os, sys
           if os.environ.get("V22_TEST_MODE") == "failed-only":
-              expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "gc", "terrain-region"]
+              expected = ["move", "explorer-reveal", "character", "gc", "terrain-region"]
           else:
               expected = ["move", "act", "explorer-reveal", "character", "pause-menu-cursor", "lighting-day", "lighting-night", "lighting-soft", "material-textures", "bloom-smooth", "cloud-place", "gc", "terrain-region"]
           found = {}
