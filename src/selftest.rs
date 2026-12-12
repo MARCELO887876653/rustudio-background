@@ -433,13 +433,19 @@ impl SelfTest {
             }
             56 => self.release(self.look.center, PointerButton::Primary, Modifiers::NONE),
             57 => {
-                // Release any focus retained by the Insert toolbar before Ctrl+2.
-                let focused = ctx.memory(|memory| memory.focused());
-                if let Some(id) = focused {
-                    ctx.memory_mut(|memory| memory.surrender_focus(id));
+                // Use the effective binding: the active addon keymap may rebind
+                // Move away from the built-in 2 / Ctrl+2 defaults.
+                let shortcut = ed.ui.shortcuts.effective_shortcut("tool_move");
+                self.notes.push(format!("active Move shortcut: {shortcut}"));
+                if let Some(binding) = crate::shortcuts::parse_shortcut(&shortcut) {
+                    let focused = ctx.memory(|memory| memory.focused());
+                    if let Some(id) = focused {
+                        ctx.memory_mut(|memory| memory.surrender_focus(id));
+                    }
+                    self.press_combo(binding.modifiers, binding.logical_key);
+                } else {
+                    self.notes.push("Move shortcut is unbound or invalid".into());
                 }
-                self.notes.push(format!("keyboard focus before Ctrl+2: {focused:?}"));
-                self.press_combo(CTRL, Key::Num2); // Move tool
             }
             60 => {
                 if ed.tool != Tool::Move {
