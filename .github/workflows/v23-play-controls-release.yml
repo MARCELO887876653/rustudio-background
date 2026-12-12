@@ -1,5 +1,5 @@
 name: RuStudio V25 Team Create Background MCP signed ARM64 release
-# This workflow builds the selected V24 source ref and signs with the existing V19 certificate.
+# This workflow builds the selected V25 source ref and signs with the existing V19 certificate.
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v24-background-mcp-release
+  group: rustudio-v25-background-mcp-release
   cancel-in-progress: false
 
 env:
@@ -152,7 +152,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V23 MCP Play Controls ARM64 release APK
+      - name: Build V25 Team Create Background MCP ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -168,7 +168,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004022"
+          test "$version_code" = "1004023"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -182,21 +182,21 @@ jobs:
           test -n "$expected"
           test "$expected" = "$actual"
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V24-Background-MCP-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V24-Background-MCP-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V25-Team-Create-Background-MCP-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V24-Background-MCP-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v24-background-mcp-arm64
+          name: rustudio-v25-team-create-background-mcp-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V24 release asset for Samsung download
+      - name: Publish V25 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
           tag_name: rustudio-v25-1004023
@@ -208,7 +208,7 @@ jobs:
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
             The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V24-Background-MCP-arm64.apk
+            release-dist/RuStudio-V25-Team-Create-Background-MCP-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false
