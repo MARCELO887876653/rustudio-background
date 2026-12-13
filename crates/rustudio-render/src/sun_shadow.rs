@@ -172,19 +172,40 @@ pub fn cascades(cam: Vec3, forward: Vec3, tan_half: [f32; 2], sun: Vec3, softnes
 }
 
 impl Cascade {
-    fn matrix(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+    /// Keep stationary receivers on the same shadow texels as the camera
+    /// moves. Only the near cascade follows the camera continuously.
+    pub fn stabilize_xy(&mut self, atlas_scale: u32) {
+        let step = 2.0 * self.radius as f64 / (self.tile / atlas_scale.max(1)).max(1) as f64;
+        if !step.is_finite() || step <= 0.0 { return; }
+        let centre = self.centre.as_dvec3();
+        let correction = |axis: Vec3| {
+            let a = axis.as_dvec3();
+            let offset = centre.dot(a);
+            a * ((offset / step).round() * step - offset)
+        };
+        self.centre = (centre + correction(self.right) + correction(self.up)).as_vec3();
+    }
+
+    fn matrix_at(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32, c: Vec3) -> Mat4 {
         let r = self.radius;
         let depth = 2.0 * r + toward_sun;
         let x = self.right * (sx / r);
         let y = self.up * (sy / r);
         let z = self.travel / depth;
-        let c = self.centre;
         Mat4::from_cols(
             Vec4::new(x.x, y.x, z.x, 0.0),
             Vec4::new(x.y, y.y, z.y, 0.0),
             Vec4::new(x.z, y.z, z.z, 0.0),
             Vec4::new(ox - x.dot(c), oy - y.dot(c), (r + toward_sun) / depth - z.dot(c), 1.0),
         )
+    }
+
+    fn matrix(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(toward_sun, sx, sy, ox, oy, self.centre)
+    }
+
+    fn matrix_rel(&self, toward_sun: f32, sx: f32, sy: f32, ox: f32, oy: f32) -> Mat4 {
+        self.matrix_at(toward_sun, sx, sy, ox, oy, Vec3::ZERO)
     }
 
     /// World to clip space: the box reaches SUN_CASCADE_PANCAKE studs
@@ -194,15 +215,31 @@ impl Cascade {
         self.matrix(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
     }
 
+    /// Cascade-relative (`p - self.centre`) to clip space, avoiding `f32`
+    /// cancellation far from the world origin.
+    pub fn view_proj_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 1.0, 1.0, 0.0, 0.0)
+    }
+
     /// The same box reaching SUN_CASCADE_CASTER_DEPTH toward the sun: what
     /// can cast into the cascade.
     pub fn caster_view_proj(&self) -> Mat4 {
         self.matrix(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
     }
 
+    /// Cascade-relative caster frustum matrix (`p - self.centre`).
+    pub fn caster_view_proj_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_CASTER_DEPTH, 1.0, 1.0, 0.0, 0.0)
+    }
+
     /// World to the tile's own (u, v, depth), 0..1 with v down.
     pub fn local(&self) -> Mat4 {
         self.matrix(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
+    }
+
+    /// Cascade-relative (`p - self.centre`) to the tile's own (u, v, depth).
+    pub fn local_rel(&self) -> Mat4 {
+        self.matrix_rel(mech::SUN_CASCADE_PANCAKE, 0.5, -0.5, 0.5, 0.5)
     }
 
     /// The tile in the atlas: corner and size in UV.
@@ -214,9 +251,11 @@ impl Cascade {
 }
 
 /// What the shaders read (Globals / the beams' constants).
+/// `sun_casc` is cascade-relative (`p - cascade.centre`) so sampling remains
+/// exact far from the world origin.
 pub fn uniforms(c: &[Cascade; CASCADES]) -> ([[[f32; 4]; 4]; CASCADES], [[f32; 4]; CASCADES], [[f32; 4]; CASCADES]) {
     (
-        c.map(|c| c.local().to_cols_array_2d()),
+        c.map(|c| c.local_rel().to_cols_array_2d()),
         c.map(|c| c.centre.extend(c.test_radius * c.test_radius).to_array()),
         c.map(|c| c.rect()),
     )
@@ -317,12 +356,14 @@ pub struct SunShadows {
     /// Group 1 of the depth pipelines: the cascade's SunPass.
     pub pass_layout: wgpu::BindGroupLayout,
     pass_bg: wgpu::BindGroup,
+    h_layout: wgpu::BindGroupLayout,
     h_bg: wgpu::BindGroup,
     v_bg: wgpu::BindGroup,
     h_pipe: wgpu::RenderPipeline,
     v_pipe: wgpu::RenderPipeline,
     drawn: [Option<Drawn>; CASCADES],
     last_tiles: Option<[u32; CASCADES]>,
+    had_moving: bool,
     needs_clear: bool,
     frame: u64,
 }
@@ -513,12 +554,14 @@ impl SunShadows {
             pass_buf,
             pass_layout,
             pass_bg,
+            h_layout,
             h_bg,
             v_bg,
             h_pipe,
             v_pipe,
             drawn: [None; CASCADES],
             last_tiles: None,
+            had_moving: false,
             needs_clear: true,
             frame: 0,
         }
@@ -541,23 +584,34 @@ impl SunShadows {
             self.drawn = [None; CASCADES];
             self.needs_clear = true;
         }
+        // Refresh once when the last dynamic caster leaves. Otherwise its
+        // shadow would stay in the atlas until the camera or scene moves.
+        if self.had_moving && !moving {
+            self.drawn = [None; CASCADES];
+        }
+        self.had_moving = moving;
         self.frame += 1;
         let f = self.frame;
         std::array::from_fn(|i| {
             let now = Drawn { cascade: cascades[i], scene };
+            let moved_or_edited = self.drawn[i] != Some(now);
             let due = if cfg!(target_arch = "wasm32") {
                 // Always redraw whenever a cascade's camera-relative projection
                 // or static scene changed so the shadow map never desyncs from
                 // the shader's cascade matrices when moving the camera (which
                 // caused shading flicker). Still stagger periodic moving-caster
                 // refreshes while stationary to save WebGL2 draw calls.
-                let prev = self.drawn[i];
-                let moved_or_edited = prev != Some(now);
                 let turn = moving && [f % 2 == 0, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
+                moved_or_edited || turn
+            } else if cfg!(any(target_os = "android", target_os = "ios")) {
+                // On mobile TBDR GPUs (Mali/Adreno/Apple), keep cascade 0 fresh
+                // whenever camera or casters move, stagger distant cascades for
+                // moving casters, and skip redundant redraws when fully static.
+                let turn = moving && [true, f % 4 == 1, f % 8 == 3, f % 16 == 7][i];
                 moved_or_edited || turn
             } else {
                 let turn = moving && [true, f % 2 == 0, f % 4 == 1, f % 8 == 3][i];
-                i == 0 || turn || self.drawn[i] != Some(now)
+                moved_or_edited || turn
             };
             if due {
                 self.drawn[i] = Some(now);
@@ -621,7 +675,7 @@ impl SunShadows {
             let ox = c.origin[0] / self.scale;
             let oy = c.origin[1] / self.scale;
             let mut raw = PassRaw {
-                vp: c.view_proj().to_cols_array_2d(),
+                vp: c.view_proj_rel().to_cols_array_2d(),
                 rect: [tile as f32, 0.0, ox as f32, oy as f32],
                 hw: [0.0; 12],
                 vw: [0.0; 8],
@@ -641,9 +695,44 @@ impl SunShadows {
         pass.set_bind_group(1, &self.pass_bg, &[(i as u64 * PASS_STRIDE) as u32]);
     }
 
+    /// Creates a horizontal-blur bind group reading an alternate depth map
+    /// (such as a `SunCache` slot's exact-sized `side x side` depth texture).
+    pub fn bind_depth(&self, device: &wgpu::Device, depth: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sun shadow blur across (cached)"),
+            layout: &self.h_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.pass_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(std::mem::size_of::<PassRaw>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+            ],
+        })
+    }
+
     /// Cascade `i`'s depth (in the depth map's corner) to blurred moments
     /// in its atlas tile.
     pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, c: &Cascade, i: usize) {
+        self.blur_from(encoder, c, i, None);
+    }
+
+    /// Like [`Self::blur`], reading `depth_bg` (from [`Self::bind_depth`]) when
+    /// provided instead of the shared depth map.
+    pub fn blur_from(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        c: &Cascade,
+        i: usize,
+        depth_bg: Option<&wgpu::BindGroup>,
+    ) {
         let offset = [(i as u64 * PASS_STRIDE) as u32];
         let tile = self.tile_side(c.tile);
         let ox = c.origin[0] / self.scale;
@@ -669,7 +758,7 @@ impl SunShadows {
             pass.set_viewport(0.0, 0.0, t, t, 0.0, 1.0);
             pass.set_scissor_rect(0, 0, tile, tile);
             pass.set_pipeline(&self.h_pipe);
-            pass.set_bind_group(0, &self.h_bg, &offset);
+            pass.set_bind_group(0, depth_bg.unwrap_or(&self.h_bg), &offset);
             pass.draw(0..3, 0..1);
         }
         let mut pass = begin(encoder, &self.atlas_view);
@@ -732,5 +821,34 @@ mod tests {
             let v = EVSM_V_WEIGHTS[k][0] + 2.0 * EVSM_V_WEIGHTS[k][1..].iter().sum::<f32>();
             assert!((h - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "level {}", k + 1);
         }
+    }
+
+    #[test]
+    fn mobile_near_shadow_grid_follows_whole_texels() {
+        let mut c = cascades(Vec3::ZERO, Vec3::NEG_Z, [0.9, 0.5], Vec3::Y, 0.2)[0];
+        c.stabilize_xy(2);
+        let origin = c.centre;
+        let step = 2.0 * c.radius / (c.tile / 2) as f32;
+        c.centre += 0.3 * step * c.right;
+        c.stabilize_xy(2);
+        assert!(c.centre.abs_diff_eq(origin, 1e-5));
+        c.centre += 0.8 * step * c.right;
+        c.stabilize_xy(2);
+        assert!(c.centre.abs_diff_eq(origin + step * c.right, 1e-5));
+    }
+
+    #[test]
+    fn cascade_relative_projection_stays_exact_at_one_million_studs() {
+        let sun = Vec3::new(-0.474_896, 0.822_544, 0.312_882).normalize();
+        let cam = Vec3::new(1_000_000.0, 100.0, -1_000_000.0);
+        let c = cascades(cam, Vec3::NEG_Z, [0.9, 0.5], sun, 0.2);
+        let rel_m = c[0].local_rel();
+        let at_centre = rel_m.project_point3(Vec3::ZERO);
+        assert!((at_centre.x - 0.5).abs() < 1e-6 && (at_centre.y - 0.5).abs() < 1e-6, "centre UV drifted: {at_centre:?}");
+        // Offset by 5 studs along cascade right: exact UV shift 5 * 0.5 / radius.
+        let p_rel = c[0].right * 5.0;
+        let uv = rel_m.project_point3(p_rel);
+        let want_u = 0.5 + 5.0 * 0.5 / c[0].radius;
+        assert!((uv.x - want_u).abs() < 1e-6, "UV error at 1M studs: got {}, want {want_u}", uv.x);
     }
 }

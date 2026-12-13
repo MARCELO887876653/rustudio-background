@@ -392,7 +392,7 @@ pub struct CloudUi {
     pub(crate) toasts: crate::publish_toast::PublishToasts,
 }
 
-const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 /// Fallback suspend duration when the transport hasn't recorded a server RX
 /// timestamp yet (e.g. still connecting). Past ~55 s exceeds both the iOS
 /// ~25–30 s background keepalive window and the 30 s QUIC idle timeout.
@@ -432,9 +432,11 @@ pub(super) struct LiveReconnect {
 
 fn auto_reconnect_backoff(attempt: u8) -> std::time::Duration {
     let ms = match attempt {
-        0 => 1_200,
-        1 => 3_000,
-        _ => 6_000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     std::time::Duration::from_millis(ms)
 }
@@ -821,7 +823,11 @@ impl CloudUi {
     ) {
         self.open_error = None;
         self.opening += 1;
-        self.join = Some(crate::join_ui::JoinProgress::new(place));
+        // A live session has no historical revision. Never silently switch
+        // to the latest place when a user is recovering an old version.
+        let progress = crate::join_ui::JoinProgress::opening(place, version, as_copy);
+        let as_copy = progress.as_copy;
+        self.join = Some(progress);
         let hint = self.open_hint.take().filter(|h| h.place_id == place);
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |a, tx| {
@@ -888,7 +894,7 @@ impl CloudUi {
                 let _ = tx.send(Msg::TeamCreateOn(Box::new(origin)));
                 return;
             }
-            origin.local_copy = as_copy && st.enabled == Some(true);
+            origin.local_copy = as_copy;
             let opened = match a.download(place, version) {
                 Ok((bytes, v)) => {
                     origin.version = v;
@@ -929,62 +935,41 @@ impl CloudUi {
         self.save_error = None;
         self.conflict = None;
         self.save_pending = true;
-        let (dom, roots) = doc.save_snapshot();
+        let snapshot = doc.save_snapshot_async();
         let avatar_type = (job.vt == VersionType::Published)
             .then(|| doc.explicit_avatar_type())
             .flatten();
         let cache = self.cache.clone();
         self.spawn(self.factory(client), move |api, tx| {
-            let result = (|| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let result = (|| {
                 let mut api = api.ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
                 api.session = api.session.with_timeout(std::time::Duration::from_secs(20));
+                rustudio_core::local_assets::validate_snapshot(&snapshot)?;
                 // Studio compresses uploaded place chunks with zstd
                 // (DFFlagStudioZstdPlaceUploadCompressionRollout).
-                let local_decal_count = dom
-                    .descendants()
-                    .filter(|inst| {
-                        rustudio_core::doc::is_a(inst.class.as_str(), "Decal")
-                            && inst.properties.iter().any(|(k, v)| {
-                                matches!(k.as_str(), "Texture" | "TextureContent")
-                                    && match v {
-                                        rbx_dom_weak::types::Variant::ContentId(c) => {
-                                            c.as_str().starts_with("rbxtemp://")
-                                        }
-                                        rbx_dom_weak::types::Variant::Content(c) => c
-                                            .as_uri()
-                                            .is_some_and(|u| u.starts_with("rbxtemp://")),
-                                        rbx_dom_weak::types::Variant::String(s) => {
-                                            s.starts_with("rbxtemp://")
-                                        }
-                                        _ => false,
-                                    }
-                            })
-                    })
-                    .count();
-                if local_decal_count > 0 {
-                    let _ = tx.send(Msg::Log(
-                        Level::Warn,
-                        format!(
-                            "{local_decal_count} Decal/Texture instance(s) reference local rbxtemp:// images that will not appear on Roblox until uploaded as Roblox image assets."
-                        ),
-                    ));
-                }
-                let mut bytes = Vec::new();
-                rustudio_core::doc::binary_to_writer_zstd(&mut bytes, &dom, &roots)
-                    .map_err(|err| format!("Could not encode the place: {err}"))?;
-                let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
-                    let outcome = api.save_place(&origin, &bytes, false, job.vt, overwrite)
-                        .map_err(|err| err.0)?;
-                    (origin, outcome)
-                } else {
-                    let mut origin = api.resolve(job.place).map_err(|err| err.0)?;
-                    if origin.universe_id != job.universe {
-                        return Err("The selected place belongs to a different universe".into());
+                let linked = job.origin.is_some();
+                let mut origin = match job.origin.take() {
+                    Some(origin) if origin.creator_id != 0 => origin,
+                    other => {
+                        let mut resolved = api.resolve(job.place).map_err(|err| err.0)?;
+                        if let Some(old) = other {
+                            resolved.version = old.version;
+                        }
+                        resolved.local_copy = resolved.team_create == Some(true);
+                        resolved
                     }
-                    origin.local_copy = origin.team_create == Some(true);
+                };
+                if origin.universe_id != job.universe || origin.place_id != job.place {
+                    return Err("The selected place belongs to a different destination".into());
+                }
+                let bytes = rustudio_core::texture_pack::publish::encode_cloud_place(snapshot, &api, &origin)?;
+                let outcome = if linked {
+                    api.save_place(&origin, &bytes, false, job.vt, overwrite).map_err(|err| err.0)?
+                } else {
                     let version = api.upload_place(job.universe, job.place, &bytes, false, job.vt)
                         .map_err(|err| err.0)?;
-                    (origin, SaveOutcome::Saved { version })
+                    SaveOutcome::Saved { version }
                 };
                 if let SaveOutcome::Saved { version } = outcome {
                     if let Some(av) = avatar_type {
@@ -1001,8 +986,33 @@ impl CloudUi {
                     job.origin = Some(origin);
                 }
                 Ok(outcome)
-            })();
-            let _ = tx.send(Msg::SaveFinished(job, result));
+                })();
+                (job, result)
+            }));
+            match outcome {
+                Ok((job, result)) => {
+                    let _ = tx.send(Msg::SaveFinished(job, result));
+                }
+                Err(_) => {
+                    // Never leave `save_pending` stuck true if encoding/upload panicked.
+                    let fallback = SaveJob {
+                        document: 0,
+                        revision: 0,
+                        universe: 0,
+                        place: 0,
+                        vt: VersionType::Saved,
+                        from_dialog: false,
+                        is_save_as: false,
+                        relink: false,
+                        source_place_name: String::new(),
+                        origin: None,
+                    };
+                    let _ = tx.send(Msg::SaveFinished(
+                        fallback,
+                        Err("Unexpected internal error while saving to Roblox".into()),
+                    ));
+                }
+            }
         });
     }
 
@@ -1131,9 +1141,7 @@ impl Editor {
                 self.start_play(mode);
             }
         }
-        // The window title, as Studio's: the place's name.
-        let dirty = if self.game.doc.dirty() { " •" } else { "" };
-        let title = format!("{}{dirty} - rustudio", if self.game.doc.title.is_empty() { "Untitled" } else { &self.game.doc.title });
+        let title = self.place_caption("");
         if title != self.cloud.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.cloud.window_title = title;
@@ -1179,8 +1187,8 @@ impl Editor {
                 ));
                 if origin.local_copy {
                     self.warn(format!(
-                        "This is a local copy of {}'s last saved version (Team Create is on; others may be editing it live). {} saves it to a file; File > Save to Roblox asks first",
-                        origin.experience,
+                        "Opened version {} of {} as a local copy. {} saves it to a file. File > Save to Roblox asks first.",
+                        origin.version, origin.name,
                         crate::studio_ui::shortcut_label("Ctrl+S")
                     ));
                 }
@@ -3093,7 +3101,10 @@ impl Editor {
         }
         if let Some(save) = live.save_pending.as_mut() {
             if save.sent.is_none() {
-                if let Some(service) = live.publish_service {
+                // The document can change between queueing and the live RPC.
+                if let Err(error) = self.check_beta_publish(save.vt) {
+                    self.fail_live_save(&mut live, error);
+                } else if let Some(service) = live.publish_service {
                     use rustudio_net::replicator::PropValue as P;
                     let options=P::Dictionary(vec![("publish".into(),P::Bool(save.vt==VersionType::Published)),("upload_to_edge".into(),P::Bool(false))]);
                     match live.session.send_event(service,"TeamCreatePublishService".into(),"TeamCreatePlaceUploadRequest".into(),vec![options]) {
@@ -3522,6 +3533,8 @@ impl Editor {
                                                 }
                                             });
                                         }
+                                    } else {
+                                        self.cloud.toasts.show_saved(&place_name);
                                     }
                                     if save.from_dialog && self.cloud_upload_mode().is_some() {
                                         self.cloud.upload_result = Some(Ok(version));
@@ -4051,6 +4064,7 @@ impl Editor {
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
             if live.document_id.is_some() { self.report_live_conflicts(&mut live); }
+            let place_rev_before = self.game.doc.place_revision;
             if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
@@ -4061,8 +4075,12 @@ impl Editor {
                     }
                 }
             }
+            // Server-originated deltas are not local edits; keep `place_revision`
+            // intact so deltas flushed in the same frame as a disconnect never
+            // falsely pause auto-reconnect or trip the leave-without-edits prompt.
+            self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate); // Do not echo server changes.
-            if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.revision); }
+            if !was_dirty { self.game.doc.mark_saved_at(self.game.doc.place_revision); }
         }
         if ctx.input(|i| !i.raw.events.is_empty()) {live.last_activity=std::time::Instant::now();}
         if live.document_id.is_some()
@@ -4580,20 +4598,23 @@ impl Editor {
                 .unwrap_or_else(|| format!("Place {}", live.place));
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(error.clone());
-            if save.vt == VersionType::Published {
-                self.cloud.toasts.clear_publishing();
-            }
+            self.cloud.toasts.clear_publishing();
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(error));
             } else if save.vt == VersionType::Published {
                 self.cloud.toasts.show_publish_failed(&place_name);
+                self.cloud.save_error = Some(error);
+            } else {
+                self.cloud.toasts.show_save_failed(&place_name);
+                self.cloud.save_error = Some(error);
             }
         }
     }
 
     pub fn open_roblox_destination(&mut self, vt: VersionType) {
-        if let Err(error) = self.check_cloud_submission() {
-            self.warn(error);
+        if let Err(error) = self.check_cloud_submission(vt) {
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
             return;
         }
         self.cloud.upload_mode = Some((self.game.doc.id, vt));
@@ -4615,7 +4636,7 @@ impl Editor {
     }
 
     pub fn submit_cloud_upload(&mut self, universe: u64, place: u64, vt: VersionType) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if self.cloud_upload_mode() != Some(vt) {
             return Err("Reopen the Roblox destination dialog for this document".into());
         }
@@ -4637,28 +4658,16 @@ impl Editor {
         Ok(())
     }
 
-    fn check_cloud_submission(&self) -> Result<(), String> {
-        if self.game.doc.kind != DocKind::Place {
-            return Err("Open a place (.rbxl) to save or publish to Roblox".into());
-        }
-        if self.game.play.is_some() {
-            return Err("Stop the play session before saving to Roblox".into());
-        }
-        if self.cloud_upload_pending() {
-            return Err("A Place Publish / Save is already in progress".into());
-        }
-        Ok(())
-    }
-
     /// Ctrl+S / Save to Roblox / Publish for a document opened from Roblox.
     pub fn save_cloud(&mut self, vt: VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
         }
     }
 
     fn save_linked_cloud(&mut self, vt: VersionType, overwrite: bool, from_dialog: bool) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if let Some(live) = self.cloud.live.as_mut().filter(|live| live.document_id == Some(self.game.doc.id)) {
             if live.sync_failed {
                 return Err("Some local edits have not synchronized; retain a local copy and reopen the live place before saving".into());
@@ -4672,12 +4681,16 @@ impl Editor {
                 .unwrap_or_else(|| {
                     self.game.doc.title.strip_suffix(" (Live)").unwrap_or(&self.game.doc.title).to_string()
                 });
-            live.save_pending = Some(LiveSave { revision: self.game.doc.revision, vt, from_dialog, sent: None });
+            live.save_pending = Some(LiveSave { revision: self.game.doc.place_revision, vt, from_dialog, sent: None });
             if from_dialog {
                 self.cloud.upload_result = None;
             }
-            if vt == VersionType::Published && !from_dialog {
-                self.cloud.toasts.show_publishing(&live_place_name);
+            if !from_dialog {
+                if vt == VersionType::Published {
+                    self.cloud.toasts.show_publishing(&live_place_name);
+                } else {
+                    self.cloud.toasts.show_saving(&live_place_name);
+                }
             }
             // MESSAGE_SYSTEM purple status line.
             self.system(if vt == VersionType::Published {
@@ -4699,6 +4712,9 @@ impl Editor {
         &mut self, universe: u64, place: u64, vt: VersionType, overwrite: bool, from_dialog: bool,
         origin: Option<CloudOrigin>,
     ) {
+        if self.refuse_during_play("save to Roblox") {
+            return;
+        }
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self.cloud.live.as_ref()
@@ -4720,7 +4736,7 @@ impl Editor {
             .to_string();
         let job = SaveJob {
             document: self.game.doc.id,
-            revision: self.game.doc.revision,
+            revision: self.game.doc.place_revision,
             universe,
             place,
             vt,
@@ -4733,8 +4749,12 @@ impl Editor {
         if from_dialog {
             self.cloud.upload_result = None;
         }
-        if vt == VersionType::Published && !from_dialog {
-            self.cloud.toasts.show_publishing(&toast_place_name);
+        if !from_dialog {
+            if vt == VersionType::Published {
+                self.cloud.toasts.show_publishing(&toast_place_name);
+            } else {
+                self.cloud.toasts.show_saving(&toast_place_name);
+            }
         }
         // MESSAGE_SYSTEM purple status line.
         self.system("Saving to Roblox...");
@@ -4770,6 +4790,8 @@ impl Editor {
                 ));
                 if job.vt == VersionType::Published {
                     self.cloud.toasts.show_published(&place_name, job.universe);
+                } else {
+                    self.cloud.toasts.show_saved(&place_name);
                 }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
@@ -4792,9 +4814,7 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 let error = format!("Roblox has a newer version of place {} (opened {opened}, server {server})", job.place);
                 self.warn(error.clone());
                 if current {
@@ -4806,9 +4826,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 // MESSAGE_SYSTEM purple failure line, followed by the detailed error reason.
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
@@ -5210,7 +5228,7 @@ impl Editor {
             ui.set_max_width(460.0);
             ui.label(RichText::new("This is a local copy").strong());
             ui.label(format!(
-                "Team Create is on for {exp}: others may be editing it live. {} this copy replaces the server copy with yours (Roblox's version is checked first).",
+                "Other people may be editing {exp}. {} this copy replaces the server copy with yours after checking the current version.",
                 if vt == VersionType::Published { "Publishing" } else { "Saving" }
             ));
             ui.horizontal(|ui| {
@@ -5240,6 +5258,10 @@ impl Editor {
             ui.label(RichText::new("Not saved to Roblox").strong());
             ui.label(&e);
             ui.horizontal(|ui| {
+                if e == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                    self.open_local_assets();
+                    close = true;
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -5259,6 +5281,13 @@ impl Editor {
     /// File > Experience Settings: Studio's full Game Settings dialog (`src/game_settings_ui.rs`).
     fn place_info_window(&mut self, ctx: &egui::Context) {
         self.game_settings_window(ctx);
+    }
+
+    pub(crate) fn show_version_history(&mut self, place: u64, name: String) {
+        self.cloud.open = true;
+        self.cloud.versions_of = Some((place, name));
+        self.cloud.version_input.clear();
+        self.cloud.load_versions(self.game.account.shared_client(), place);
     }
 
     fn picker_window(&mut self, ctx: &egui::Context) {
@@ -5335,13 +5364,7 @@ impl Editor {
                     let api = self.cloud.factory(client.clone());
                     self.cloud.load_page(api, src);
                 }
-                PickerDo::Versions(p, name) => {
-                    self.cloud.versions_of = Some((p, name));
-                    self.cloud.version_input.clear();
-                    if !self.cloud.versions.contains_key(&p) {
-                        self.cloud.load_versions(client.clone(), p);
-                    }
-                }
+                PickerDo::Versions(p, name) => self.show_version_history(p, name),
                 PickerDo::CloseVersions => {
                     self.cloud.versions_of = None;
                 }

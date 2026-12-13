@@ -26,7 +26,7 @@ use web_sys::{BinaryType, CloseEvent, Event, MessageEvent, WebSocket};
 use crate::error::{NetError, Result};
 use crate::handshake;
 use crate::live::{
-    initial_stream_request, reserve_seen_ids, sync_received_shared, templates, EditGate,
+    initial_stream_request, reserve_seen_ids, templates, EditGate,
     InitialState, JoinStage, LiveEdit, LiveEvent, LiveSession, Outcome, BATCH_SIZE, BYTES_PER_TICK,
     EDITS_PER_TICK, MAX_FRAME_SIZE, RECENT_EDITS, REP_CONTROL,
 };
@@ -412,6 +412,14 @@ impl LaneReader {
 
     fn is_primary(&self) -> bool {
         self.header == Some((CH_REPLICATION, lane_tag(1)))
+    }
+
+    fn is_large_rep(&self) -> bool {
+        self.header == Some((CH_REPLICATION, lane_tag(12)))
+    }
+
+    fn is_rep_ctrl(&self) -> bool {
+        self.header == Some((CH_REPLICATION, TAG_CTRL))
     }
 
     fn unread(&self) -> &[u8] {
@@ -861,9 +869,11 @@ async fn run_web(
     // Open the exact same rbx-rtcio lanes as native `live.rs`.
     let _held0 = open_lane(&mut conn, &mut writers, CH_REPLICATION, lane_tag(0))?;
     let replication = open_lane(&mut conn, &mut writers, CH_REPLICATION, lane_tag(1))?;
-    for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
+    for seq in [2, 4, 7, 8, 9, 10] {
         let _ = open_lane(&mut conn, &mut writers, CH_REPLICATION, lane_tag(seq))?;
     }
+    let large_rep_lane = open_lane(&mut conn, &mut writers, CH_REPLICATION, lane_tag(12))?;
+    let _ = open_lane(&mut conn, &mut writers, CH_REPLICATION, lane_tag(13))?;
     let replication_control = open_lane(&mut conn, &mut writers, CH_REPLICATION, TAG_CTRL)?;
     enqueue_msg(&mut writers, replication_control, &[0, 0]);
     for (lane, stream) in [(3u32, 2u32), (5, 4), (6, 6), (11, 8)] {
@@ -901,8 +911,9 @@ async fn run_web(
         local_user,
         ..InitialState::default()
     };
-    let shared_known = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
-    let mut gate = EditGate::with_shared(shared_known.clone());
+    let shared_sent = Arc::new(std::sync::Mutex::new(crate::writer::SharedSent::default()));
+    decoder.set_sent_shared(shared_sent.clone());
+    let mut gate = EditGate::with_shared(shared_sent);
     let mut recent: VecDeque<(Instant, String)> = VecDeque::new();
     let mut last_ping = Instant::now();
     let mut dgram_ping_seq: u64 = 1;
@@ -1047,12 +1058,14 @@ async fn run_web(
             let mut frame_err = None;
             let mut decoded_this_stream = 0usize;
             loop {
-                let (next, is_primary, finished) = match readers.get_mut(&id) {
+                let (next, is_primary, is_large_rep, is_rep_ctrl, finished) = match readers.get_mut(&id) {
                     Some(reader) => {
                         let res = reader.next_frame();
                         let is_p = reader.is_primary();
+                        let is_lr = reader.is_large_rep();
+                        let is_ctrl = reader.is_rep_ctrl();
                         let fin = reader.finished;
-                        (res, is_p, fin)
+                        (res, is_p, is_lr, is_ctrl, fin)
                     }
                     None => break,
                 };
@@ -1073,6 +1086,39 @@ async fn run_web(
                     }
                 };
                 if !is_primary {
+                    if is_large_rep && !frame.is_empty() {
+                        let frame = if frame[0] == packet_id::COMPRESSED {
+                            match crate::replicator::decompress_packet(&frame[1..]) {
+                                Ok(inner) if !inner.is_empty() => inner,
+                                _ => continue,
+                            }
+                        } else {
+                            frame
+                        };
+                        if let Some((channel_id, frame_id)) =
+                            crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+                        {
+                            let ack = crate::writer::large_replicator_ack(channel_id, frame_id);
+                            enqueue_msg(&mut writers, large_rep_lane, &ack);
+                        }
+                        if matches!(frame[0], packet_id::SOLID_MESH | packet_id::LARGE_REPLICATOR_PULL) {
+                            let prev_errors = decoder.errors.len();
+                            let ops = decoder.decode_frame(frame[0], &frame[1..]);
+                            if decoder.errors.len() != prev_errors {
+                                decoder.errors.truncate(prev_errors);
+                            }
+                            if !ops.is_empty() {
+                                emitted_batches = true;
+                                let _ = tx.send(LiveEvent::Batch(ops));
+                            }
+                        }
+                    } else if is_rep_ctrl && frame.first() == Some(&0x01) {
+                        let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                        log::warn!(
+                            "Team Create (web) control stream notice (place={place}, len={}, head={hex})",
+                            frame.len()
+                        );
+                    }
                     continue;
                 }
                 decoded_this_stream += 1;
@@ -1107,6 +1153,18 @@ async fn run_web(
                     } else {
                         frame
                     };
+                    if let Some((channel_id, frame_id)) =
+                        crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+                    {
+                        let ack = crate::writer::large_replicator_ack(channel_id, frame_id);
+                        enqueue_msg(&mut writers, large_rep_lane, &ack);
+                    }
+                    if let Some(marker_id) =
+                        crate::replicator::decode_marker_request(frame[0], &frame[1..])
+                    {
+                        let body = crate::writer::marker(marker_id);
+                        enqueue_msg(&mut writers, replication, &body);
+                    }
                     if frame[0] == packet_id::SET_GLOBALS {
                         initial.streaming = frame.get(1) == Some(&1);
                         match crate::replicator::assigned_peer_scope(&frame[1..]) {
@@ -1195,7 +1253,6 @@ async fn run_web(
                             enqueue_msg(&mut writers, replication, &body);
                         }
                     }
-                    sync_received_shared(&mut decoder, &shared_known);
                     reserve_seen_ids(&next_id, &ops);
                     let instances = ops.iter().any(|op| matches!(op, RepOp::NewInstance { .. }));
                     for op in &ops {

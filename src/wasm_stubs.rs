@@ -289,7 +289,7 @@ pub mod cloud_ui {
         pub last_terrain_flush: Option<Instant>,
     }
 
-    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 3;
+    pub(crate) const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 5;
 
     pub(crate) struct LiveReconnect {
         pub universe: u64,
@@ -483,7 +483,7 @@ pub mod cloud_ui {
             self.save_error = None;
             self.conflict = None;
             self.save_pending = true;
-            let (dom, roots) = doc.save_snapshot();
+            let snapshot = doc.save_snapshot_async();
             let avatar_type = (job.vt == VersionType::Published)
                 .then(|| doc.explicit_avatar_type())
                 .flatten();
@@ -495,10 +495,10 @@ pub mod cloud_ui {
                 let result: Result<SaveOutcome, String> = async {
                     let api = factory()
                         .ok_or_else(|| "Sign in to save or publish places to Roblox".to_owned())?;
+                    rustudio_core::local_assets::validate_snapshot(&snapshot)?;
                     let mut bytes = Vec::new();
-                    rustudio_core::doc::binary_serializer()
-                        .compression_type(rbx_binary::CompressionType::Zstd)
-                        .serialize(&mut bytes, &dom, &roots)
+                    snapshot
+                        .encode_binary_zstd(&mut bytes)
                         .map_err(|err| format!("Could not encode the place: {err}"))?;
                     let (mut origin, outcome) = if let Some(origin) = job.origin.take() {
                         let outcome = api
@@ -565,6 +565,9 @@ pub mod file_sync {
 
     impl FileSync {
         pub fn connected(&self) -> bool {
+            false
+        }
+        pub fn is_attached(&self) -> bool {
             false
         }
     }
@@ -676,9 +679,11 @@ fn page_is_hidden_web() -> bool {
 
 fn auto_reconnect_backoff(attempt: u8) -> rustudio_core::time::Duration {
     let ms = match attempt {
-        0 => 1500,
-        1 => 4000,
-        _ => 8000,
+        0 => 1_000,
+        1 => 2_000,
+        2 => 4_000,
+        3 => 8_000,
+        _ => 16_000,
     };
     rustudio_core::time::Duration::from_millis(ms)
 }
@@ -905,8 +910,9 @@ impl Editor {
     }
 
     pub fn open_roblox_destination(&mut self, vt: rustudio_account::VersionType) {
-        if let Err(error) = self.check_cloud_submission() {
-            self.warn(error);
+        if let Err(error) = self.check_cloud_submission(vt) {
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
             return;
         }
         self.cloud.upload_mode = Some((self.game.doc.id, vt));
@@ -938,7 +944,7 @@ impl Editor {
         place: u64,
         vt: rustudio_account::VersionType,
     ) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if self.cloud_upload_mode() != Some(vt) {
             return Err("Reopen the Roblox destination dialog for this document".into());
         }
@@ -960,22 +966,10 @@ impl Editor {
         Ok(())
     }
 
-    fn check_cloud_submission(&self) -> Result<(), String> {
-        if self.game.doc.kind != rustudio_core::doc::DocKind::Place {
-            return Err("Open a place (.rbxl) to save or publish to Roblox".into());
-        }
-        if self.game.play.is_some() {
-            return Err("Stop the play session before saving to Roblox".into());
-        }
-        if self.cloud_upload_pending() {
-            return Err("A Place Publish / Save is already in progress".into());
-        }
-        Ok(())
-    }
-
     pub fn save_cloud(&mut self, vt: rustudio_account::VersionType, overwrite: bool) {
         if let Err(error) = self.save_linked_cloud(vt, overwrite, false) {
-            self.warn(error);
+            self.warn(error.clone());
+            self.cloud.save_error = Some(error);
         }
     }
 
@@ -985,7 +979,7 @@ impl Editor {
         overwrite: bool,
         from_dialog: bool,
     ) -> Result<(), String> {
-        self.check_cloud_submission()?;
+        self.check_cloud_submission(vt)?;
         if let Some(live) = self
             .cloud
             .live
@@ -1018,7 +1012,7 @@ impl Editor {
                         .to_string()
                 });
             live.save_pending = Some(cloud_ui::LiveSave {
-                revision: self.game.doc.revision,
+                revision: self.game.doc.place_revision,
                 vt,
                 from_dialog,
                 sent: None,
@@ -1026,8 +1020,12 @@ impl Editor {
             if from_dialog {
                 self.cloud.upload_result = None;
             }
-            if vt == rustudio_account::VersionType::Published && !from_dialog {
-                self.cloud.toasts.show_publishing(&live_place_name);
+            if !from_dialog {
+                if vt == rustudio_account::VersionType::Published {
+                    self.cloud.toasts.show_publishing(&live_place_name);
+                } else {
+                    self.cloud.toasts.show_saving(&live_place_name);
+                }
             }
             self.system(if vt == rustudio_account::VersionType::Published {
                 "Sent message to server to publish."
@@ -1068,6 +1066,9 @@ impl Editor {
         from_dialog: bool,
         origin: Option<rustudio_account::CloudOrigin>,
     ) {
+        if self.refuse_during_play("save to Roblox") {
+            return;
+        }
         let is_save_as = origin.is_none();
         let relink = is_save_as && self.live_team_create_ids().is_none();
         let source_place_name = self
@@ -1095,7 +1096,7 @@ impl Editor {
             .to_string();
         let job = cloud_ui::SaveJob {
             document: self.game.doc.id,
-            revision: self.game.doc.revision,
+            revision: self.game.doc.place_revision,
             universe,
             place,
             vt,
@@ -1108,8 +1109,12 @@ impl Editor {
         if from_dialog {
             self.cloud.upload_result = None;
         }
-        if vt == rustudio_account::VersionType::Published && !from_dialog {
-            self.cloud.toasts.show_publishing(&toast_place_name);
+        if !from_dialog {
+            if vt == rustudio_account::VersionType::Published {
+                self.cloud.toasts.show_publishing(&toast_place_name);
+            } else {
+                self.cloud.toasts.show_saving(&toast_place_name);
+            }
         }
         self.system("Saving to Roblox...");
         self.game.sync_camera_to_doc();
@@ -1160,6 +1165,8 @@ impl Editor {
                 ));
                 if job.vt == VersionType::Published {
                     self.cloud.toasts.show_published(&place_name, job.universe);
+                } else {
+                    self.cloud.toasts.show_saved(&place_name);
                 }
                 if current {
                     if job.relink && self.live_team_create_ids().is_none() {
@@ -1182,9 +1189,7 @@ impl Editor {
                 }
             }
             Ok(SaveOutcome::Conflict { opened, server }) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 let error = format!(
                     "Roblox has a newer version of place {} (opened {opened}, server {server})",
                     job.place
@@ -1203,9 +1208,7 @@ impl Editor {
                 }
             }
             Err(error) => {
-                if job.vt == VersionType::Published {
-                    self.cloud.toasts.clear_publishing();
-                }
+                self.cloud.toasts.clear_publishing();
                 self.system(format_cloud_save_failed(job.vt, &place_name));
                 if job.vt == VersionType::Published {
                     self.error(format!("Error while publishing: {error}"));
@@ -1236,9 +1239,7 @@ impl Editor {
                 .to_string();
             self.system(format_cloud_save_failed(save.vt, &place_name));
             self.error(reason.clone());
-            if save.vt == rustudio_account::VersionType::Published {
-                self.cloud.toasts.clear_publishing();
-            }
+            self.cloud.toasts.clear_publishing();
             if save.from_dialog && self.cloud_upload_mode().is_some() {
                 self.cloud.upload_result = Some(Err(reason));
             } else {
@@ -1692,7 +1693,10 @@ impl Editor {
         }
         if let Some(save) = live.save_pending.as_mut() {
             if save.sent.is_none() {
-                if let Some(service) = live.publish_service {
+                // The document can change between queueing and the live RPC.
+                if let Err(error) = self.check_beta_publish(save.vt) {
+                    self.fail_live_save(&mut live, error);
+                } else if let Some(service) = live.publish_service {
                     use rustudio_net::replicator::PropValue as P;
                     let options = P::Dictionary(vec![
                         (
@@ -2139,6 +2143,8 @@ impl Editor {
                                                 }
                                             });
                                         }
+                                    } else {
+                                        self.cloud.toasts.show_saved(&place_name);
                                     }
                                     if save.from_dialog && self.cloud_upload_mode().is_some() {
                                         self.cloud.upload_result = Some(Ok(version));
@@ -2592,6 +2598,7 @@ impl Editor {
 
         if changed {
             Self::sync_live_peers_from_dom(&self.game.doc.dom, &mut live);
+            let place_rev_before = self.game.doc.place_revision;
             if live_rebuild || live_marks.len() > rustudio_core::mech::JOURNAL_READER_LAG / 2 {
                 self.game.doc.mark_all();
             } else {
@@ -2602,9 +2609,10 @@ impl Editor {
                     }
                 }
             }
+            self.game.doc.place_revision = place_rev_before;
             self.game.doc.marks_for(rustudio_core::doc::Reader::TeamCreate);
             if !was_dirty {
-                self.game.doc.mark_saved_at(self.game.doc.revision);
+                self.game.doc.mark_saved_at(self.game.doc.place_revision);
             }
         }
 
@@ -3957,6 +3965,10 @@ impl Editor {
             ui.label(egui::RichText::new("Not saved to Roblox").strong());
             ui.label(&e);
             ui.horizontal(|ui| {
+                if e == rustudio_core::local_assets::LOCAL_SAVE_WARNING && ui.button("Open Local Assets").clicked() {
+                    self.open_local_assets();
+                    close = true;
+                }
                 if ui.button("Save to File As…").clicked() {
                     save_as = true;
                 }
@@ -3992,21 +4004,42 @@ impl Editor {
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
+        let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };
         let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
             .order(egui::Order::Foreground);
         let area = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             let base_y = if compact { 90.0 } else { 52.0 };
-            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y + stack_offset;
             area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
         } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
             let vp = self.game.viewport_rect;
-            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 12.0 + stack_offset))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else if let Some(ribbon) = self.hud.ribbon_rect {
+            area.fixed_pos(egui::pos2(screen.center().x, ribbon.max.y + 12.0 + stack_offset))
                 .pivot(egui::Align2::CENTER_TOP)
         } else {
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.top() + 56.0 + stack_offset))
         };
-        let max_w = if mobile { (screen.width() - 24.0).clamp(220.0, 460.0) } else { 540.0 };
+        let pill_frame = |fill: egui::Color32, border: egui::Color32| {
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.25, border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(140),
+                })
+        };
+        let max_w = if mobile {
+            (screen.width() - 24.0).clamp(220.0, 460.0)
+        } else {
+            (screen.width() - 32.0).max(260.0)
+        };
 
         if let Some(rec) = self.cloud.live_reconnect.as_ref().filter(|r| r.doc_id == doc_id) {
             let attempt = rec.attempt;
@@ -4021,23 +4054,54 @@ impl Editor {
             let mut cancel = false;
             area.show(ctx, |ui| {
                 ui.set_max_width(max_w);
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
-                    .stroke(egui::Stroke::new(1.0, theme::warn()))
-                    .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                    .inner_margin(egui::Margin::symmetric(12, 7))
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
-                            ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 232, 194)).size(12.5).strong());
-                            if !in_flight && ui.small_button("Retry now").clicked() {
-                                retry_now = true;
-                            }
-                            if ui.small_button("Cancel").clicked() {
-                                cancel = true;
-                            }
-                        });
-                    });
+                pill_frame(
+                    egui::Color32::from_rgba_unmultiplied(54, 39, 16, 248),
+                    theme::warn(),
+                )
+                .show(ui, |ui| {
+                    let content = |ui: &mut egui::Ui| {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(egui::Color32::from_rgb(255, 240, 208))
+                                .strong(),
+                        );
+                        if !in_flight
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Retry now")
+                                            .size(11.5)
+                                            .color(egui::Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(theme::accent())
+                                    .corner_radius(10.0),
+                                )
+                                .clicked()
+                        {
+                            retry_now = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Cancel")
+                                        .size(11.5)
+                                        .color(egui::Color32::from_rgb(235, 215, 185)),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                    };
+                    if compact {
+                        ui.horizontal_wrapped(content);
+                    } else {
+                        ui.horizontal(content);
+                    }
+                });
             });
             if retry_now {
                 if let Some(r) = self.cloud.live_reconnect.as_mut() {
@@ -4062,24 +4126,57 @@ impl Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
-                        .stroke(egui::Stroke::new(1.0, theme::error()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
-                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(252, 218, 220)).size(12.5).strong())
-                                    .on_hover_text(reason);
-                                if u > 0 && p > 0 && ui.small_button("Reconnect").clicked() {
-                                    reconnect = true;
-                                }
-                                if ui.small_button("×").clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                        });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(56, 20, 26, 248),
+                        theme::error(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 232, 234))
+                                    .strong(),
+                            )
+                            .on_hover_text(reason);
+                            if u > 0
+                                && p > 0
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Reconnect")
+                                                .size(11.5)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(theme::error())
+                                        .corner_radius(10.0),
+                                    )
+                                    .clicked()
+                            {
+                                reconnect = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(236, 192, 196)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                dismiss = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
                 if reconnect {
                     self.request(crate::app::PendingAction::ReconnectTeamCreate(u, p));
@@ -4112,17 +4209,20 @@ impl Editor {
                 area.interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(opacity);
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
-                                ui.label(egui::RichText::new(label).color(egui::Color32::from_rgb(214, 248, 224)).size(12.5).strong());
-                            });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(18, 48, 28, 246),
+                        egui::Color32::from_rgb(76, 195, 114),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").color(egui::Color32::from_rgb(90, 215, 128)).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(220, 252, 228))
+                                    .strong(),
+                            );
                         });
+                    });
                 });
             }
         }
@@ -4304,6 +4404,7 @@ impl Editor {
     }
 
     pub fn perform_open_cloud(&mut self, place_id: u64, ver: Option<u64>, copy: bool) {
+        let copy = copy || ver.is_some();
         rustudio_account::session::set_place_context(place_id);
         let hint = self.cloud.open_hint.take().filter(|h| h.place_id == place_id);
         self.cloud.open_error = None;
@@ -4321,7 +4422,7 @@ impl Editor {
         let tx = self.cloud.open_tx.clone();
         let cancel = self.cloud.open_cancel.clone();
         self.cloud.open_jobs += 1;
-        if !copy && ver.is_none() {
+        if !copy {
             self.cloud.join = Some(crate::join_ui::JoinProgress::new(place_id));
         }
         self.info(format!("Opening place {place_id} from Roblox…"));
@@ -4397,7 +4498,7 @@ impl Editor {
                 }
             };
 
-            if !copy && ver.is_none() && origin.team_create == Some(true) && origin.universe_id != 0 {
+            if !copy && origin.team_create == Some(true) && origin.universe_id != 0 {
                 let _ = tx.send(cloud_ui::CloudOpenMsg::TeamCreateFound(origin));
                 let _ = tx.send(cloud_ui::CloudOpenMsg::Done);
                 return;
@@ -5279,11 +5380,9 @@ impl Editor {
             ui.label("File Sync is available in the desktop app.");
         });
     }
-    pub fn file_sync_popover_ui(&mut self, _ctx: &egui::Context) {}
     pub fn file_sync_tick(&mut self) {}
     pub fn file_sync_open_external(&mut self) {}
 
-    pub fn project_windows(&mut self, _ctx: &egui::Context) {}
     pub fn open_export_dialog(&mut self) {}
     pub fn open_settings_dialog(&mut self) {}
 
@@ -5340,6 +5439,10 @@ impl Editor {
         self.flush_output_changes();
     }
 
+    pub fn poll_play_start(&mut self) -> bool {
+        false
+    }
+
     pub fn start_play(&mut self, mode: rustudio_engine::runtime::RunMode) {
         if self.game.is_playing() {
             return;
@@ -5370,6 +5473,7 @@ impl Editor {
                 .account
                 .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
         }
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.with_web_game_host(|game, host| game.start_play(mode, host, clear_output, live_ids));
@@ -5389,6 +5493,7 @@ impl Editor {
         self.game
             .account
             .refresh_avatar_if_stale(std::time::Duration::from_secs(15));
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         let count = client_count.min(8);
@@ -5471,6 +5576,7 @@ impl Editor {
     pub fn stop_play(&mut self) {
         self.with_web_game_host(|game, host| game.stop_play(host));
         self.flush_pending_asset_retries_for_play();
+        self.weld_place = None;
         self.release_anim_editor_for_play();
         self.plugins.stop_edit_audio_vm_state();
         self.finish_stopped_plugin_playtest();
@@ -5484,13 +5590,35 @@ impl Editor {
     pub fn play_tick(&mut self, ctx: &egui::Context, dt: f32) {
         let (no_ui, shift) = (self.harness.run.no_ui, self.harness.run.input.shift);
         self.with_web_game_host(|game, host| game.play_tick(ctx, dt, host, no_ui, shift));
+        self.finish_close();
         self.finish_stopped_plugin_playtest();
     }
 
     pub fn play_tick_hidden(&mut self, dt: f32) {
         let no_ui = self.harness.run.no_ui;
         self.with_web_game_host(|game, host| game.play_tick_hidden(dt, host, no_ui));
+        self.finish_close();
         self.finish_stopped_plugin_playtest();
+    }
+
+    /// Stop as the Stop button / Shift+F5 / MCP `stop`: begins BindToClose
+    /// shutdown; a second Stop while closing ends the session immediately.
+    pub fn request_stop(&mut self) {
+        if !self.game.is_playing() {
+            return;
+        }
+        self.with_web_game_host(|game, host| game.request_stop(host));
+        if !self.game.is_playing() {
+            self.stop_play();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        if self.game.close_finished() {
+            self.stop_play();
+        }
     }
 
     pub fn show_play_side(&mut self, side: rustudio_engine::runtime::Side) {

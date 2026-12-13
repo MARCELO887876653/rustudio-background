@@ -18,8 +18,8 @@
 
 use glam::{Mat4, Vec3, Vec4};
 
-pub const WIDTH: usize = 96;
-pub const HEIGHT: usize = 56;
+pub const WIDTH: usize = 160;
+pub const HEIGHT: usize = 88;
 const TILE: usize = 8;
 const TILES_X: usize = WIDTH / TILE;
 const TILES_Y: usize = HEIGHT / TILE;
@@ -27,14 +27,14 @@ const TILES_Y: usize = HEIGHT / TILE;
 /// Near-plane clip threshold for clipping occluder quads in clip space.
 const NEAR_CLIP_W: f32 = 0.2;
 /// Maximum number of top front-to-back occluders rasterized per frame.
-const MAX_OCCLUDERS: usize = 24;
+const MAX_OCCLUDERS: usize = 128;
 /// Maximum number of largest occluders retained per 128-stud spatial cell.
-const MAX_PER_CELL: usize = 16;
+const MAX_PER_CELL: usize = 32;
 /// Depth bias applied to occludee nearest `1/w` so coplanar decals/surfaces on
 /// an occluder face never self-occlude.
 const DEPTH_BIAS: f32 = 1.005;
-/// Minimum screen-coverage score (`area_proxy / near_dist^2`) to rasterize an occluder.
-const MIN_SCORE: f32 = 0.02;
+/// Minimum screen-coverage score (`proj_area / near_dist^2`) to rasterize an occluder.
+const MIN_SCORE: f32 = 0.01;
 
 /// Oriented solid box used as a conservative occluder.
 #[derive(Clone, Copy, Debug)]
@@ -87,7 +87,7 @@ impl OccluderBox {
         let max_h = hx.max(hy).max(hz);
         let min_h = hx.min(hy).min(hz);
         // Keep only substantial walls, floors, and solid volumes as occluders.
-        if max_h < 2.5 || min_h < 0.2 {
+        if max_h < 2.5 || min_h < 0.05 {
             return None;
         }
         let area_proxy = 4.0 * (hx * hy + hy * hz + hz * hx);
@@ -174,7 +174,9 @@ pub struct OcclusionBuffer {
     depth: Vec<f32>,
     tile_min: Vec<f32>,
     tile_max: Vec<f32>,
+    /// Camera-relative view-projection (`proj * view_at(ZERO)`).
     view_proj: Mat4,
+    cam: Vec3,
     active: bool,
     candidates: Vec<(f32, f32, usize)>,
 }
@@ -192,6 +194,7 @@ impl OcclusionBuffer {
             tile_min: vec![0.0; TILES_X * TILES_Y],
             tile_max: vec![0.0; TILES_X * TILES_Y],
             view_proj: Mat4::IDENTITY,
+            cam: Vec3::ZERO,
             active: false,
             candidates: Vec::new(),
         }
@@ -205,12 +208,13 @@ impl OcclusionBuffer {
 
     /// Clears the buffer and rasterizes up to `MAX_OCCLUDERS` front-to-back
     /// solid occluders visible from `cam`.
+    /// `view_proj_rel` and `planes_rel` are camera-relative (`p - cam`).
     #[allow(clippy::too_many_arguments)]
     pub fn build<'a>(
         &mut self,
-        view_proj: Mat4,
+        view_proj_rel: Mat4,
         cam: Vec3,
-        planes: &[Vec4; 5],
+        planes_rel: &[Vec4; 5],
         draw_distance: f32,
         static_occluders: &'a [OccluderBox],
         static_cells: &[OccluderCell],
@@ -218,7 +222,8 @@ impl OcclusionBuffer {
         dynamic_occluders: &'a [OccluderBox],
     ) {
         self.active = false;
-        self.view_proj = view_proj;
+        self.view_proj = view_proj_rel;
+        self.cam = cam;
         self.candidates.clear();
 
         let n_static = static_occluders.len();
@@ -235,14 +240,36 @@ impl OcclusionBuffer {
             if dist_sq > 4.0 * occ.radius * occ.radius && occ.area_proxy < 0.25 * MIN_SCORE * dist_sq {
                 return;
             }
-            for p in planes {
-                if p.x * occ.center.x + p.y * occ.center.y + p.z * occ.center.z + p.w < -occ.radius {
+            for p in planes_rel {
+                if p.x * delta.x + p.y * delta.y + p.z * delta.z + p.w < -occ.radius {
                     return;
                 }
             }
+            // Skip occluders enclosing or too close to the camera before ranking
+            // so nearby rooms/floors never crowd out valid walls behind them.
+            let d = -delta;
+            let mut inside = true;
+            for a in &occ.axes {
+                let len_sq = a.length_squared();
+                let len = len_sq.sqrt();
+                if d.dot(*a).abs() > len_sq + 0.5 * len {
+                    inside = false;
+                    break;
+                }
+            }
+            if inside {
+                return;
+            }
             let dist = dist_sq.sqrt();
             let near_dist = (dist - occ.radius).max(0.5);
-            let score = occ.area_proxy / (near_dist * near_dist);
+            // Rank by camera-facing projected area rather than raw surface area
+            // so edge-on floors and ceilings don't crowd out solid front walls.
+            let vdir = delta / dist.max(1e-3);
+            let proj_area = 4.0
+                * (vdir.dot(occ.axes[1].cross(occ.axes[2])).abs()
+                    + vdir.dot(occ.axes[0].cross(occ.axes[2])).abs()
+                    + vdir.dot(occ.axes[0].cross(occ.axes[1])).abs());
+            let score = proj_area / (near_dist * near_dist);
             if score < MIN_SCORE {
                 return;
             }
@@ -257,11 +284,13 @@ impl OcclusionBuffer {
             }
         } else {
             for cell in static_cells {
-                let visible = planes.iter().all(|p| {
+                let lo = cell.lo - cam;
+                let hi = cell.hi - cam;
+                let visible = planes_rel.iter().all(|p| {
                     let v = Vec3::new(
-                        if p.x > 0.0 { cell.hi.x } else { cell.lo.x },
-                        if p.y > 0.0 { cell.hi.y } else { cell.lo.y },
-                        if p.z > 0.0 { cell.hi.z } else { cell.lo.z },
+                        if p.x > 0.0 { hi.x } else { lo.x },
+                        if p.y > 0.0 { hi.y } else { lo.y },
+                        if p.z > 0.0 { hi.z } else { lo.z },
                     );
                     p.truncate().dot(v) + p.w >= 0.0
                 });
@@ -355,7 +384,7 @@ impl OcclusionBuffer {
             return Visibility::Visible;
         }
         let vp = self.view_proj;
-        let c0 = vp * lo.extend(1.0);
+        let c0 = vp * (lo - self.cam).extend(1.0);
         let dx = vp.x_axis * (hi.x - lo.x);
         let dy = vp.y_axis * (hi.y - lo.y);
         let dz = vp.z_axis * (hi.z - lo.z);
@@ -435,50 +464,139 @@ impl OcclusionBuffer {
             return Visibility::Visible;
         }
 
-        // Exact pixel refinement for compact screen rects.
-        let area = (px1 - px0 + 1) * (py1 - py0 + 1);
-        if area <= 32 {
-            let mut occluded = true;
-            'outer: for py in py0..=py1 {
-                let row = &self.depth[py * WIDTH..py * WIDTH + WIDTH];
-                for &d in &row[px0..=px1] {
-                    if d <= biased_near {
-                        occluded = false;
-                        break 'outer;
+        // Tile-accelerated exact pixel refinement: tiles whose `tile_min`
+        // already exceeds `biased_near` are skipped whole, and boundary tiles
+        // exit on the first unoccluded pixel.
+        for ty in ty0..=ty1 {
+            let row_tile = ty * TILES_X;
+            let y_lo = py0.max(ty * TILE);
+            let y_hi = py1.min(ty * TILE + TILE - 1);
+            for tx in tx0..=tx1 {
+                if self.tile_min[row_tile + tx] > biased_near {
+                    continue;
+                }
+                let x_lo = px0.max(tx * TILE);
+                let x_hi = px1.min(tx * TILE + TILE - 1);
+                for py in y_lo..=y_hi {
+                    let row = &self.depth[py * WIDTH..py * WIDTH + WIDTH];
+                    for &d in &row[x_lo..=x_hi] {
+                        if d <= biased_near {
+                            return Visibility::Partial;
+                        }
                     }
                 }
             }
-            if occluded {
-                return Visibility::Occluded;
-            }
         }
-        Visibility::Partial
+        Visibility::Occluded
     }
 
     /// Convenience predicate for single-instance occlusion tests.
+    /// Skips `Visible`-vs-`Partial` classification and exits as soon as any
+    /// covered tile proves unoccluded (`tile_max <= biased_near`).
     #[inline]
     pub fn is_occluded(&self, lo: Vec3, hi: Vec3) -> bool {
-        self.test_aabb(lo, hi) == Visibility::Occluded
+        if !self.active {
+            return false;
+        }
+        let vp = self.view_proj;
+        let c0 = vp * (lo - self.cam).extend(1.0);
+        let dx = vp.x_axis * (hi.x - lo.x);
+        let dy = vp.y_axis * (hi.y - lo.y);
+        let dz = vp.z_axis * (hi.z - lo.z);
+
+        let min_w = c0.w + dx.w.min(0.0) + dy.w.min(0.0) + dz.w.min(0.0);
+        if min_w <= NEAR_CLIP_W {
+            return false;
+        }
+        let biased_near = (1.0 / min_w) * DEPTH_BIAS;
+
+        let c1 = c0 + dx;
+        let c2 = c0 + dy;
+        let c3 = c1 + dy;
+        let c4 = c0 + dz;
+        let c5 = c1 + dz;
+        let c6 = c2 + dz;
+        let c7 = c3 + dz;
+
+        let corners = [c0, c1, c2, c3, c4, c5, c6, c7];
+        let mut ndc_min_x = f32::INFINITY;
+        let mut ndc_max_x = f32::NEG_INFINITY;
+        let mut ndc_min_y = f32::INFINITY;
+        let mut ndc_max_y = f32::NEG_INFINITY;
+        for c in corners {
+            let iw = 1.0 / c.w;
+            let nx = c.x * iw;
+            let ny = c.y * iw;
+            ndc_min_x = ndc_min_x.min(nx);
+            ndc_max_x = ndc_max_x.max(nx);
+            ndc_min_y = ndc_min_y.min(ny);
+            ndc_max_y = ndc_max_y.max(ny);
+        }
+
+        if ndc_max_x < -1.0 || ndc_min_x > 1.0 || ndc_max_y < -1.0 || ndc_min_y > 1.0 {
+            return false;
+        }
+
+        let min_x = (ndc_min_x * 0.5 + 0.5) * WIDTH as f32;
+        let max_x = (ndc_max_x * 0.5 + 0.5) * WIDTH as f32;
+        let min_y = (0.5 - ndc_max_y * 0.5) * HEIGHT as f32;
+        let max_y = (0.5 - ndc_min_y * 0.5) * HEIGHT as f32;
+
+        let px0 = (min_x.floor() as i32).clamp(0, WIDTH as i32 - 1) as usize;
+        let px1 = (max_x.ceil() as i32).clamp(0, WIDTH as i32 - 1) as usize;
+        let py0 = (min_y.floor() as i32).clamp(0, HEIGHT as i32 - 1) as usize;
+        let py1 = (max_y.ceil() as i32).clamp(0, HEIGHT as i32 - 1) as usize;
+
+        let tx0 = px0 / TILE;
+        let tx1 = px1 / TILE;
+        let ty0 = py0 / TILE;
+        let ty1 = py1 / TILE;
+
+        let mut all_tiles_occlude = true;
+        for ty in ty0..=ty1 {
+            let row = ty * TILES_X;
+            for tx in tx0..=tx1 {
+                let tidx = row + tx;
+                if self.tile_max[tidx] <= biased_near {
+                    // Entire tile is farther than the box's nearest point: definitely visible.
+                    return false;
+                }
+                if self.tile_min[tidx] <= biased_near {
+                    all_tiles_occlude = false;
+                }
+            }
+        }
+        if all_tiles_occlude {
+            return true;
+        }
+
+        for ty in ty0..=ty1 {
+            let row_tile = ty * TILES_X;
+            let y_lo = py0.max(ty * TILE);
+            let y_hi = py1.min(ty * TILE + TILE - 1);
+            for tx in tx0..=tx1 {
+                if self.tile_min[row_tile + tx] > biased_near {
+                    continue;
+                }
+                let x_lo = px0.max(tx * TILE);
+                let x_hi = px1.min(tx * TILE + TILE - 1);
+                for py in y_lo..=y_hi {
+                    let row = &self.depth[py * WIDTH..py * WIDTH + WIDTH];
+                    for &d in &row[x_lo..=x_hi] {
+                        if d <= biased_near {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Rasterizes the 1..=3 front-facing faces of an OBB into `self.depth`.
     fn rasterize_box(&mut self, occ: &OccluderBox, cam: Vec3) -> bool {
-        let d = cam - occ.center;
-        let mut inside = true;
-        for a in &occ.axes {
-            let len_sq = a.length_squared();
-            let len = len_sq.sqrt();
-            if d.dot(*a).abs() > len_sq + 0.5 * len {
-                inside = false;
-                break;
-            }
-        }
-        if inside {
-            return false;
-        }
-
         let vp = self.view_proj;
-        let cc = vp * occ.center.extend(1.0);
+        let cc = vp * (occ.center - cam).extend(1.0);
         let cx = vp * occ.axes[0].extend(0.0);
         let cy = vp * occ.axes[1].extend(0.0);
         let cz = vp * occ.axes[2].extend(0.0);
@@ -679,10 +797,10 @@ impl OcclusionBuffer {
 mod tests {
     use super::*;
 
-    fn test_view(cam: Vec3, dir: Vec3) -> (Mat4, [Vec4; 5]) {
+    fn test_view(_cam: Vec3, dir: Vec3) -> (Mat4, [Vec4; 5]) {
         let proj = Mat4::perspective_rh(70.0_f32.to_radians(), 16.0 / 9.0, 0.1, 10_000.0);
-        let view = Mat4::look_to_rh(cam, dir, Vec3::Y);
-        let vp = proj * view;
+        let view_rel = Mat4::look_to_rh(Vec3::ZERO, dir, Vec3::Y);
+        let vp = proj * view_rel;
         let (r0, r1, r2, r3) = (vp.row(0), vp.row(1), vp.row(2), vp.row(3));
         let n = |p: Vec4| p / p.truncate().length().max(1e-6);
         (vp, [n(r3 + r0), n(r3 - r0), n(r3 + r1), n(r3 - r1), n(r2)])
@@ -764,6 +882,49 @@ mod tests {
         assert_eq!(
             buf.test_aabb(Vec3::new(-5.0, -5.0, -60.0), Vec3::new(5.0, 5.0, -50.0)),
             Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn large_wall_occludes_far_from_origin() {
+        let origin = Vec3::new(1_000_000.0, 50_000.0, -1_000_000.0);
+        let (vp, planes) = test_view(origin, -Vec3::Z);
+        let mut walls = vec![axis_box(origin + Vec3::new(0.0, 0.0, -25.0), Vec3::new(100.0, 100.0, 4.0))];
+        let cells = build_occluder_cells(&mut walls, 128.0);
+        let mut buf = OcclusionBuffer::new();
+        buf.build(vp, origin, &planes, 1600.0, &walls, &cells, |_| true, &[]);
+        assert!(buf.is_active());
+        assert_eq!(
+            buf.test_aabb(origin + Vec3::new(-5.0, -5.0, -60.0), origin + Vec3::new(5.0, 5.0, -50.0)),
+            Visibility::Occluded
+        );
+        assert_eq!(
+            buf.test_aabb(origin + Vec3::new(-2.0, -2.0, -15.0), origin + Vec3::new(2.0, 2.0, -10.0)),
+            Visibility::Visible
+        );
+    }
+
+    #[test]
+    fn edge_on_floors_do_not_crowd_out_front_wall_and_large_aabb_refines() {
+        let cam = Vec3::ZERO;
+        let (vp, planes) = test_view(cam, -Vec3::Z);
+        let mut walls = Vec::new();
+        // 40 large edge-on floor/ceiling slabs close to the camera.
+        for i in 0..20 {
+            let z = -10.0 - i as f32 * 4.0;
+            walls.push(axis_box(Vec3::new(0.0, -8.0, z), Vec3::new(120.0, 2.0, 20.0)));
+            walls.push(axis_box(Vec3::new(0.0, 8.0, z), Vec3::new(120.0, 2.0, 20.0)));
+        }
+        // A thin (0.25-stud) solid front wall further away with a small gap on the far right.
+        walls.push(axis_box(Vec3::new(-10.0, 0.0, -80.0), Vec3::new(140.0, 80.0, 0.25)));
+        let cells = build_occluder_cells(&mut walls, 128.0);
+        let mut buf = OcclusionBuffer::new();
+        buf.build(vp, cam, &planes, 10_000.0, &walls, &cells, |_| true, &[]);
+        assert!(buf.is_active());
+        // Large AABB (> 32 coarse pixels) fully behind the solid wall must still be occluded.
+        assert_eq!(
+            buf.test_aabb(Vec3::new(-50.0, -25.0, -150.0), Vec3::new(30.0, 25.0, -120.0)),
+            Visibility::Occluded
         );
     }
 }

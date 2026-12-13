@@ -38,6 +38,11 @@ pub struct Game {
     /// Edit-mode on-demand Sound loading and preview playback.
     pub edit_audio: crate::edit_audio::EditAudio,
     pub(crate) play_thread: Option<crate::play_worker::ThreadedPlay>,
+    /// Non-blocking Play bootstrap in progress on a background worker thread.
+    pub(crate) play_starting: Option<crate::play_worker::PendingPlayStart>,
+    /// True on the worker-owned `Game` inside `PlayWorker` (so `start_play`
+    /// skips spilling its unused `saved_doc` copy to disk).
+    pub(crate) is_play_worker_game: bool,
     /// A play-testing teleport's destination, loading (play_teleport.rs).
     pub(crate) teleport_job: Option<crate::play_teleport::TeleportJob>,
     /// The place the next `start_play` plays instead of the edit document,
@@ -214,9 +219,13 @@ pub struct Game {
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
     /// is shown (View > Show Core UI; off by default in `--headless` runs).
     pub show_core_gui: bool,
+    pub show_wireframe: bool,
     #[cfg(test)]
     pub(crate) force_native_touch: bool,
 }
+
+#[cfg(test)]
+pub(crate) static TOUCH_VM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Game {
     /// Active native safe-area insets `[left, top, right, bottom]` clamped so
@@ -341,6 +350,9 @@ impl Game {
                 d.flags.preferred = Preferred::KeyboardAndMouse;
             }
         }
+        if rustudio_engine::mouse_lock::virtual_mouse_active() {
+            d.flags.mouse = true;
+        }
         // The virtual controller connects a gamepad at once; PreferredInput
         // turns Gamepad with its first key, or at once on a device that
         // already has one (the TV) (measured).
@@ -405,17 +417,23 @@ impl Game {
     }
 
     pub fn new(render_state: Option<egui_wgpu::RenderState>) -> Self {
+        let mut gpu_name: Option<String> = None;
         let renderer = render_state.as_ref().map(|rs| {
             rustudio_render::gpu_health::watch(&rs.adapter, &rs.device);
             // Weak-GPU mode and the renderer's binding set (gpu_caps.rs),
             // before automatic_quality below takes its first level.
             let caps = rustudio_render::gpu_caps::GpuCaps::of_adapter(&rs.adapter, &rs.device);
+            gpu_name = Some(caps.name.clone());
             rustudio_core::rustudio_settings::set_weak_gpu(rustudio_render::gpu_caps::decide_lowend(&caps));
             // The driver's pipeline cache from the last run, before the
             // first pipelines are made (pipeline_cache.rs).
             rustudio_render::pipeline_cache::init(&rs.device, &rs.adapter.get_info(), rustudio_core::assets::cache_dir());
             Renderer::with_caps_boxed(&rs.device, &rs.queue, &caps)
         });
+        let automatic_quality = match gpu_name.as_deref() {
+            Some(name) => rustudio_render::quality::Automatic::for_gpu(name),
+            None => Default::default(),
+        };
         Self {
             phys: Default::default(),
             fullscreen: false,
@@ -432,6 +450,8 @@ impl Game {
             play: None,
             edit_audio: Default::default(),
             play_thread: None,
+            play_starting: None,
+            is_play_worker_game: false,
             teleport_job: None,
             teleport_to: None,
             quiet_stop: false,
@@ -475,7 +495,7 @@ impl Game {
             right_pan: false,
             render_state,
             renderer,
-            automatic_quality: Default::default(),
+            automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
             highlight_index: None,
@@ -521,6 +541,7 @@ impl Game {
             extra_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
+            show_wireframe: false,
             #[cfg(test)]
             force_native_touch: false,
         }
@@ -796,6 +817,18 @@ impl Game {
     }
 }
 
+/// Navigation only changes the focus point. Keep the orientation entered in
+/// Properties or set by a plugin when mirroring the viewport to the document.
+pub fn set_camera_focus_position(camera: &mut rbx_dom_weak::Instance, position: Vec3) {
+    let key = rbx_dom_weak::ustr("Focus");
+    let mut focus = match camera.properties.get(&key) {
+        Some(Variant::CFrame(cf)) => *cf,
+        _ => rbx_dom_weak::types::CFrame::identity(),
+    };
+    focus.position = rustudio_core::math::rv3(position);
+    camera.properties.insert(key, Variant::CFrame(focus));
+}
+
 impl Game {
     pub fn use_saved_camera(&mut self) -> bool {
         let Some(ws) = self.doc.workspace() else {
@@ -808,7 +841,8 @@ impl Game {
         let Some(xf) = cam.and_then(|c| rustudio_render::scene::xform_of(&self.doc, c)) else {
             return false;
         };
-        if !xf.pos.is_finite() || xf.pos.length() < 1e-3 {
+        // The origin is a valid position entered in Camera properties.
+        if !xf.pos.is_finite() || !xf.rot.is_finite() {
             return false;
         }
         let look = -xf.rot.z_axis;
@@ -821,10 +855,9 @@ impl Game {
             ..Camera::default()
         };
         self.cam.pos = xf.pos;
-        self.cam.pitch = look.y.clamp(-1.0, 1.0).asin();
-        self.cam.yaw = (-look.x).atan2(-look.z);
+        self.cam.set_rotation(xf.rot);
         self.cam.focus = focus
-            .filter(|f| (*f - xf.pos).length() > 0.5)
+            .filter(|f| f.is_finite())
             .unwrap_or(xf.pos + look * 20.0);
         if let Some(fov) = cam.and_then(|c| rustudio_core::doc::f32_of(self.doc.prop(c, "FieldOfView"))) {
             if fov.is_finite() && (1.0..=120.0).contains(&fov) {
@@ -856,12 +889,7 @@ impl Game {
         self.cam.pos = pos;
         self.cam.yaw = yaw;
         self.cam.pitch = pitch.clamp(-max_pitch, max_pitch);
-        let look = self.cam.forward();
-        self.cam.focus = if (focus - pos).length() > 0.5 {
-            focus
-        } else {
-            pos + look * 20.0
-        };
+        self.cam.focus = focus;
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
@@ -885,16 +913,10 @@ impl Game {
         }
         let rot = glam::Mat3::from_cols(c.right(), c.up(), -c.forward());
         let cf = rustudio_core::math::Xform { pos: c.pos, rot }.to_cframe();
-        let focus = rustudio_core::math::Xform {
-            pos: c.focus,
-            rot: glam::Mat3::IDENTITY,
-        }
-        .to_cframe();
         if let Some(inst) = self.doc.dom.get_by_ref_mut(cam_ref) {
             inst.properties
                 .insert(rbx_dom_weak::ustr("CFrame"), Variant::CFrame(cf));
-            inst.properties
-                .insert(rbx_dom_weak::ustr("Focus"), Variant::CFrame(focus));
+            set_camera_focus_position(inst, c.focus);
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
@@ -1206,6 +1228,28 @@ mod native_safe_inset_tests {
     }
 
     #[test]
+    fn saved_camera_keeps_origin_roll_and_nearby_focus() {
+        let mut game = Game::new(None);
+        game.doc = doc::Document::new_place();
+        let camera = game.doc.ensure_current_camera().unwrap();
+        let default = rustudio_render::scene::xform_of(&game.doc, camera).unwrap();
+        assert!(game.use_saved_camera());
+        assert_eq!(game.cam.pos, default.pos);
+        game.cam.pos = Vec3::ZERO;
+        game.cam.focus = Vec3::X * 0.1;
+        let rotation = glam::Mat3::from_rotation_z(0.6);
+        game.cam.set_rotation(rotation);
+        game.sync_camera_to_doc();
+        let bytes = game.doc.encode_all(false).unwrap();
+        game.doc = doc::Document::from_place_bytes(&bytes, "camera.rbxl".into()).unwrap();
+        game.cam = Camera::default();
+        assert!(game.use_saved_camera());
+        assert_eq!(game.cam.pos, Vec3::ZERO);
+        assert_eq!(game.cam.focus, Vec3::X * 0.1);
+        assert!(game.cam.right().abs_diff_eq(rotation.x_axis, 1e-5));
+    }
+
+    #[test]
     fn sync_camera_to_doc_roundtrips_binary_and_xml_without_dirtying_doc() {
         for xml in [false, true] {
             let mut g = Game::new(None);
@@ -1275,6 +1319,7 @@ mod native_safe_inset_tests {
 
     #[test]
     fn native_touch_mode_allows_keyboard_input_flip() {
+        let _touch_guard = TOUCH_VM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut g = Game::new(None);
         g.force_native_touch = true;
         g.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));

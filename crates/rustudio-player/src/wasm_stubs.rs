@@ -98,9 +98,10 @@ pub mod gamepad {
         pub delta: Vec2,
     }
 
-    #[derive(Default, Debug, PartialEq)]
+    #[derive(Default)]
     pub struct Frame {
         pub connected: u8,
+        pub devices: [Option<rustudio_engine::runtime::ext::GamepadDevice>; 8],
         pub added: u8,
         pub removed: u8,
         /// A host pad left this slot for the simulated pad: its
@@ -236,6 +237,11 @@ pub mod gamepad {
             }
 
             frame.connected = self.connected();
+            for slot in 0..8 {
+                if self.slots[slot].is_some() || self.reserved == Some(slot) {
+                    frame.devices[slot] = Some(rustudio_engine::runtime::ext::GamepadDevice::standard());
+                }
+            }
             frame
         }
 
@@ -574,6 +580,7 @@ pub mod play_worker {
     use crate::game::Game;
 
     pub struct ThreadedPlay;
+    pub struct PendingPlayStart;
 
     #[derive(Default)]
     pub(crate) struct PlayView {
@@ -595,12 +602,38 @@ pub mod play_worker {
         pub fn has_play_worker(&self) -> bool {
             false
         }
+        pub fn is_play_starting(&self) -> bool {
+            false
+        }
+        pub fn cancel_play_start(&mut self) {}
+        pub fn poll_play_start(&mut self, _host: &mut dyn crate::game::GameHost) -> bool {
+            false
+        }
+        pub fn start_play_threaded_async(
+            &mut self,
+            mode: rustudio_engine::runtime::RunMode,
+            host: &mut dyn crate::game::GameHost,
+            clear: bool,
+            live_ids: Option<(u64, u64)>,
+        ) {
+            self.start_play(mode, host, clear, live_ids);
+        }
+        pub fn start_play_multi_threaded_async(
+            &mut self,
+            client_count: usize,
+            host: &mut dyn crate::game::GameHost,
+            clear: bool,
+            live_ids: Option<(u64, u64)>,
+        ) {
+            self.start_play_multi(client_count, host, clear, live_ids);
+        }
         pub(crate) fn on_play_worker<R: Send + 'static>(
             &mut self,
             _f: impl FnOnce(&mut Game) -> R + Send + 'static,
         ) -> Option<R> {
             None
         }
+        pub(crate) fn begin_close_worker(&mut self) {}
         pub(crate) fn stop_play_worker(&mut self) {}
         pub(crate) fn show_worker_target(
             &mut self,

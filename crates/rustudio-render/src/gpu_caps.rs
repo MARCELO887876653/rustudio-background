@@ -50,15 +50,71 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
         || lower.contains("sgx")
 }
 
-/// True when requesting `wgpu::Features::PIPELINE_CACHE` risks crashing the
-/// driver on launch (PowerVR Vulkan drivers and budget Android Vulkan drivers
-/// capped at <= 16 sampled textures per stage).
+/// Extracts the 3-digit Qualcomm Adreno model number from an adapter name
+/// (e.g. `"Adreno (TM) 505"` -> `Some(505)`, `"Adreno (TM) 642L"` -> `Some(642)`),
+/// returning `None` for non-Adreno GPUs and X-series laptop GPUs (`"Adreno X1-85"`).
+pub fn adreno_model_number(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    let idx = lower.find("adreno")?;
+    let after = &lower[idx + "adreno".len()..];
+    for tok in after.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty()) {
+        if matches!(tok, "tm" | "r" | "qualcomm" | "gpu") {
+            continue;
+        }
+        let digits: String = tok.bytes().take_while(u8::is_ascii_digit).map(char::from).collect();
+        if !digits.is_empty() {
+            return digits.parse::<u32>().ok();
+        }
+        return None;
+    }
+    None
+}
+
+/// Returns a human-readable reason when an Android Vulkan adapter should be
+/// skipped in favor of the OpenGL ES fallback (`winit.rs` Vulkan -> GLES path).
+///
+/// Qualcomm's proprietary Adreno 5xx/4xx/3xx Vulkan drivers (`qglinternal`,
+/// e.g. Adreno 505 on vivo 1906, Adreno 506 on SM-A207M / Vsmart Joy 3)
+/// exhibit severe flashing/jittering on presentation and `SIGSEGV` inside
+/// `qglinternal::vkCmdDraw` / `vkCmdDrawIndexed`, whereas their OpenGL ES 3.2
+/// drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
+pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
+    if info.backend != wgpu::Backend::Vulkan {
+        return None;
+    }
+    let name_l = info.name.to_ascii_lowercase();
+    let driver_l = info.driver.to_ascii_lowercase();
+    if name_l.contains("turnip")
+        || name_l.contains("freedreno")
+        || name_l.contains("mesa")
+        || driver_l.contains("turnip")
+        || driver_l.contains("freedreno")
+        || driver_l.contains("mesa")
+    {
+        return None;
+    }
+    if adreno_model_number(&info.name).is_some_and(|n| (300..600).contains(&n)) {
+        return Some("legacy Adreno 5xx/4xx/3xx Vulkan driver has broken presentation and vkCmdDraw crashes");
+    }
+    None
+}
+
+// The cache creation guard cannot catch a crash during later compilation or
+// serialization. Keep the low-limit Android exclusion from 0.10.4. Avoid
+// loading the whole cache into the smaller 32-bit address space as well.
+fn android_skip_pipeline_cache(pointer_bits: u32, sampled_textures: u32) -> bool {
+    pointer_bits == 32 || sampled_textures <= 16
+}
+
+/// Skip Vulkan pipeline caching on known fragile drivers and after a failed init.
 pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> bool {
     if info.backend != wgpu::Backend::Vulkan {
         return false;
     }
     is_powervr_gpu(&info.name)
-        || (cfg!(target_os = "android") && limits.max_sampled_textures_per_shader_stage <= 16)
+        || (cfg!(target_os = "android")
+            && android_skip_pipeline_cache(usize::BITS, limits.max_sampled_textures_per_shader_stage))
+        || crate::pipeline_cache::is_disabled_for(info)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -103,14 +159,17 @@ pub fn android_total_ram_bytes() -> Option<u64> {
     }
 }
 
-/// True on Android devices with <= 4 GiB total RAM or under OS low-memory pressure.
+// A 32-bit process has at most 4 GiB of address space even on a large phone.
+#[cfg(any(target_os = "android", test))]
+fn android_low_ram_for(pointer_bits: u32, total: Option<u64>, low_memory: bool) -> bool {
+    pointer_bits == 32 || low_memory || total.is_some_and(|b| b <= ANDROID_LOW_RAM_BYTES)
+}
+
+/// Apply the lowest Android texture tier on 32-bit builds and low-memory devices.
 pub fn android_is_low_ram() -> bool {
     #[cfg(target_os = "android")]
     {
-        if rustudio_core::android_ffi::low_memory() {
-            return true;
-        }
-        android_total_ram_bytes().is_some_and(|b| b <= ANDROID_LOW_RAM_BYTES)
+        android_low_ram_for(usize::BITS, android_total_ram_bytes(), rustudio_core::android_ffi::low_memory())
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -135,6 +194,36 @@ pub fn android_vram_budgets_for(total_ram_bytes: Option<u64>, low_memory: bool) 
         Some(_) => (160 * MIB, 96 * MIB),
         None => (96 * MIB, 48 * MIB),
     }
+}
+
+/// True on iOS devices with <= 3 GB total RAM (iPhone 7/8/8 Plus/X/XR/SE 2,
+/// iPad 6–9th gen) or under OS low-memory pressure. Always false on 4 GB+ iOS
+/// devices (when not under OS memory pressure) and non-iOS platforms.
+pub fn ios_is_low_ram() -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        rustudio_core::platform::ios_is_low_ram() || rustudio_core::ios_ffi::low_memory()
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        false
+    }
+}
+
+/// Returns `(part_texture_vram_budget, gui_vram_budget)` in bytes for an iOS
+/// device given its total physical RAM and OS low-memory flag:
+/// - `<= 2.5 GB` (2 GB iPhone 7/8/iPad 6) or low-memory: `(64 MiB, 32 MiB)`
+/// - `<= 3.5 GB` (3 GB iPhone 8 Plus/X/XR/SE 2/iPad 7–9): `(96 MiB, 48 MiB)`
+/// - `> 3.5 GB` (4 GB+ iPhones/iPads) or unknown RAM: `(160 MiB, 96 MiB)` (unchanged)
+pub fn ios_vram_budgets_for(total_ram_bytes: Option<u64>, low_memory: bool) -> (usize, usize) {
+    const MIB: usize = 1024 * 1024;
+    if low_memory || rustudio_core::platform::ios_is_ultra_low_ram_for(total_ram_bytes) {
+        return (64 * MIB, 32 * MIB);
+    }
+    if rustudio_core::platform::ios_is_low_ram_for(total_ram_bytes) {
+        return (96 * MIB, 48 * MIB);
+    }
+    (160 * MIB, 96 * MIB)
 }
 /// Set on web boots whose probed WebGL renderer identifies a constrained
 /// mobile/console GPU (e.g. Adreno/Mali/PowerVR on Android tablets sending a
@@ -421,15 +510,15 @@ impl GpuCaps {
         }
         #[cfg(target_os = "android")]
         {
-            return android_vram_budgets_for(
-                android_total_ram_bytes(),
-                rustudio_core::android_ffi::low_memory(),
-            )
-            .0;
+            return android_vram_budgets_for(android_total_ram_bytes(), android_is_low_ram()).0;
         }
         #[cfg(target_os = "ios")]
         {
-            return 160 * 1024 * 1024;
+            return ios_vram_budgets_for(
+                rustudio_core::platform::ios_total_ram_bytes(),
+                rustudio_core::ios_ffi::low_memory(),
+            )
+            .0;
         }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
@@ -448,7 +537,7 @@ impl GpuCaps {
         }
         #[cfg(target_os = "ios")]
         {
-            return 512;
+            return if ios_is_low_ram() { 256 } else { 512 };
         }
         #[cfg(target_arch = "wasm32")]
         if rustudio_core::rustudio_settings::mobile_ui() {
@@ -495,6 +584,9 @@ impl GpuCaps {
             }
             if old_intel(self.vendor, &self.name) {
                 return Some("pre-Skylake Intel graphics".into());
+            }
+            if old_amd_apu(self.vendor, &self.name) {
+                return Some(format!("AMD APU ({})", self.name));
             }
             if self.device_type == wgpu::DeviceType::IntegratedGpu
                 && !is_apple_silicon(self.vendor, self.backend, &self.name)
@@ -599,15 +691,15 @@ pub fn gui_vram_budget() -> usize {
     }
     #[cfg(target_os = "android")]
     {
-        return android_vram_budgets_for(
-            android_total_ram_bytes(),
-            rustudio_core::android_ffi::low_memory(),
-        )
-        .1;
+        return android_vram_budgets_for(android_total_ram_bytes(), android_is_low_ram()).1;
     }
     #[cfg(target_os = "ios")]
     {
-        return 96 * 1024 * 1024;
+        return ios_vram_budgets_for(
+            rustudio_core::platform::ios_total_ram_bytes(),
+            rustudio_core::ios_ffi::low_memory(),
+        )
+        .1;
     }
     #[cfg(target_arch = "wasm32")]
     if rustudio_core::rustudio_settings::mobile_ui() {
@@ -644,7 +736,7 @@ pub fn world_gui_mips_budget() -> usize {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     {
         let b = gui_vram_budget();
-        if b == usize::MAX { usize::MAX } else { (b / 2).max(64 * 1024 * 1024) }
+        if b == usize::MAX { usize::MAX } else { (b / 4).clamp(64 * 1024 * 1024, 256 * 1024 * 1024) }
     }
 }
 
@@ -680,6 +772,49 @@ pub fn old_intel(vendor: u32, name: &str) -> bool {
         None => lower.contains("hd graphics"),
         Some(n) => (2000..=6300).contains(&n),
     }
+}
+
+/// AMD APUs (A-series / E-series Kaveri / Carrizo / Bristol Ridge "Radeon R2..R9
+/// Graphics" and Ryzen "Radeon Vega 3..11 / RX Vega 10..11 Graphics"). Some
+/// Windows/Vulkan/DX12 drivers report these integrated GPUs with carved-out UMA
+/// framebuffers as `DiscreteGpu` or `Other`, bypassing the `IntegratedGpu`
+/// check. Discrete Radeon RX/Pro cards and numbered discrete R5/R7/R9 GPUs
+/// (e.g. `R7 260X`, `R9 290`, `RX Vega 56/64`, `RX 9070`) are excluded.
+pub fn old_amd_apu(vendor: u32, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if vendor != 0x1002 && !lower.contains("amd") && !lower.contains("radeon") {
+        return false;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Exclude workstation/discrete product families.
+    if tokens.iter().any(|&t| matches!(t, "pro" | "fury" | "nano" | "vii" | "instinct" | "firepro" | "frontier")) {
+        return false;
+    }
+    // Vega APUs: "Vega 3", "Vega 6", "Vega 8", "RX Vega 10", "RX Vega 11"
+    // (discrete RX Vega cards are 56/64 or unnumbered "RX Vega").
+    for w in tokens.windows(2) {
+        if w[0] == "vega" {
+            if let Ok(n) = w[1].parse::<u32>() {
+                if (1..=11).contains(&n) {
+                    return true;
+                }
+            }
+        }
+    }
+    // Pre-Ryzen A-series / E-series APUs: "Radeon (TM) R2..R9 Graphics".
+    // Exclude discrete RX cards and discrete numbered R-series ("R7 260X", "R9 290", "R7 200 Series").
+    if tokens.contains(&"rx") {
+        return false;
+    }
+    for w in tokens.windows(2) {
+        if matches!(w[0], "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9") && w[1] == "graphics" {
+            return true;
+        }
+    }
+    false
 }
 
 /// The limits rustudio asks of `adapter`: wgpu's defaults with 24 sampled
@@ -1053,6 +1188,57 @@ mod tests {
     }
 
     #[test]
+    fn old_amd_apu_names() {
+        // Pre-Ryzen A-series / Bristol Ridge / Kaveri APUs
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R7 Graphics"));
+        assert!(old_amd_apu(0x1002, "Radeon (TM) R7 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R5 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) R3 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon R8 Graphics (CARRIZO)"));
+        // Ryzen Vega APUs (including RX Vega 10/11 iGPUs)
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) Vega 3 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) Vega 8 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) RX Vega 10 Graphics"));
+        assert!(old_amd_apu(0x1002, "AMD Radeon(TM) RX Vega 11 Graphics"));
+        // Discrete AMD GPUs must not be flagged
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 9070"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 7900 XTX"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX 580 Series"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX Vega 56"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon RX Vega 64"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon Pro Vega 20"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R7 260X"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R9 290"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon R7 200 Series"));
+        assert!(!old_amd_apu(0x1002, "AMD Radeon Graphics (RADV RENOIR)"));
+        // Non-AMD GPUs must not be flagged
+        assert!(!old_amd_apu(0x8086, "Intel(R) HD Graphics 4600"));
+        assert!(!old_amd_apu(0x10de, "NVIDIA GeForce RTX 4090"));
+
+        // Even if a Windows DX12/Vulkan driver misreports an AMD APU as DiscreteGpu
+        // with unknown VRAM, weak_reason() must still engage weak-GPU mode.
+        let kaveri_misreported = GpuCaps {
+            name: "Radeon (TM) R7 Graphics".into(),
+            vendor: 0x1002,
+            backend: wgpu::Backend::Dx12,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: FULL_SAMPLED_TEXTURES,
+                max_texture_dimension_2d: 8192,
+                ..wgpu::Limits::default()
+            },
+            features: wgpu::Features::empty(),
+            downlevel: wgpu::DownlevelFlags::compliant(),
+            r8_storage: true,
+            vram_bytes: None,
+        };
+        let reason = kaveri_misreported
+            .weak_reason()
+            .expect("AMD APU should trigger weak-GPU mode even when misreported as DiscreteGpu");
+        assert!(reason.contains("AMD APU"), "{reason}");
+    }
+
+    #[test]
     fn a_real_gpu_through_gl_beats_warp() {
         use wgpu::{Backend as B, DeviceType as D};
         let warp = info("Microsoft Basic Render Driver", B::Dx12, D::Cpu);
@@ -1236,6 +1422,15 @@ mod tests {
     }
 
     #[test]
+    fn android_pipeline_cache_excludes_arm32_and_low_limit_drivers() {
+        assert!(android_skip_pipeline_cache(32, 128));
+        assert!(android_skip_pipeline_cache(32, 16));
+        assert!(android_skip_pipeline_cache(64, 16));
+        assert!(android_skip_pipeline_cache(64, 13));
+        assert!(!android_skip_pipeline_cache(64, 24));
+    }
+
+    #[test]
     fn android_vram_budgets_scale_for_3gb_budget_vs_12gb_flagship() {
         const MIB: usize = 1024 * 1024;
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -1246,6 +1441,11 @@ mod tests {
         let ram_12gb = parse_meminfo_total_bytes(meminfo_12gb).expect("12 GB meminfo");
         assert!(ram_3gb < 4 * GIB);
         assert!(ram_12gb > 6 * GIB);
+        assert!(android_low_ram_for(32, Some(ram_12gb), false));
+        assert!(android_low_ram_for(32, None, false));
+        assert!(!android_low_ram_for(64, Some(ram_12gb), false));
+        assert!(android_low_ram_for(64, Some(ram_12gb), true));
+        assert!(android_low_ram_for(64, Some(ram_3gb), false));
 
         // 3 GB budget Android (e.g. Poco C71) -> (64 MiB, 32 MiB)
         assert_eq!(android_vram_budgets_for(Some(ram_3gb), false), (64 * MIB, 32 * MIB));
@@ -1259,6 +1459,26 @@ mod tests {
         assert_eq!(android_vram_budgets_for(Some(ram_12gb), true), (64 * MIB, 32 * MIB));
         // Unknown total RAM -> conservative middle ground (96 MiB, 48 MiB)
         assert_eq!(android_vram_budgets_for(None, false), (96 * MIB, 48 * MIB));
+    }
+
+    #[test]
+    fn ios_vram_budgets_scale_for_2gb_3gb_and_leave_4gb_plus_unchanged() {
+        const MIB: usize = 1024 * 1024;
+        const MIB64: u64 = 1024 * 1024;
+
+        // 2 GB iPhone 8 / iPad 6 (~1.95–2.0 GiB) -> (64 MiB, 32 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(1950 * MIB64), false), (64 * MIB, 32 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(2048 * MIB64), false), (64 * MIB, 32 * MIB));
+        // 3 GB iPhone 8 Plus / X / XR (~2.9–3.0 GiB) -> (96 MiB, 48 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(2900 * MIB64), false), (96 * MIB, 48 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(3072 * MIB64), false), (96 * MIB, 48 * MIB));
+        // 4 GB+ iPhone 11–17 (~3.8–8.0 GiB) -> unchanged (160 MiB, 96 MiB)
+        assert_eq!(ios_vram_budgets_for(Some(3800 * MIB64), false), (160 * MIB, 96 * MIB));
+        assert_eq!(ios_vram_budgets_for(Some(6144 * MIB64), false), (160 * MIB, 96 * MIB));
+        // OS low_memory override forces budget tier even on 6 GB iPhone
+        assert_eq!(ios_vram_budgets_for(Some(6144 * MIB64), true), (64 * MIB, 32 * MIB));
+        // Unknown RAM -> unchanged standard iOS tier
+        assert_eq!(ios_vram_budgets_for(None, false), (160 * MIB, 96 * MIB));
     }
 
     #[test]
@@ -1320,5 +1540,58 @@ mod tests {
             ..pvr_vk_caps
         };
         assert!(low_vk_caps.tight_bindings());
+    }
+
+    #[test]
+    fn android_vulkan_blocklist_skips_legacy_adreno_5xx_only() {
+        use wgpu::{Backend as B, DeviceType as D};
+        assert_eq!(adreno_model_number("Adreno (TM) 504"), Some(504));
+        assert_eq!(adreno_model_number("Adreno (TM) 505"), Some(505));
+        assert_eq!(adreno_model_number("Adreno (TM) 506"), Some(506));
+        assert_eq!(adreno_model_number("Adreno (TM) 509"), Some(509));
+        assert_eq!(adreno_model_number("Adreno (TM) 540"), Some(540));
+        assert_eq!(adreno_model_number("Adreno(TM) 430"), Some(430));
+        assert_eq!(adreno_model_number("Adreno (TM) 610"), Some(610));
+        assert_eq!(adreno_model_number("Adreno (TM) 642L"), Some(642));
+        assert_eq!(adreno_model_number("Adreno (TM) 740"), Some(740));
+        assert_eq!(adreno_model_number("Adreno (TM) 830"), Some(830));
+        assert_eq!(adreno_model_number("Qualcomm(R) Adreno(TM) X1-85 GPU"), None);
+        assert_eq!(adreno_model_number("Mali-G52 MC2"), None);
+
+        for name in ["Adreno (TM) 504", "Adreno (TM) 505", "Adreno (TM) 506", "Adreno (TM) 509", "Adreno (TM) 540", "Adreno (TM) 430"] {
+            let mut vk = info(name, B::Vulkan, D::IntegratedGpu);
+            vk.driver = "Qualcomm Technologies Inc. Adreno Vulkan Driver".into();
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_some(),
+                "{name} on Qualcomm Vulkan should fall back to GLES"
+            );
+            let gl = info(name, B::Gl, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&gl).is_none(),
+                "{name} on GLES must not be blocklisted"
+            );
+        }
+
+        // Open-source Turnip/Mesa drivers are not affected by Qualcomm's qglinternal bug.
+        let mut turnip = info("Turnip Adreno (TM) 530", B::Vulkan, D::IntegratedGpu);
+        turnip.driver = "turnip".into();
+        assert!(android_vulkan_blocklist_reason(&turnip).is_none());
+
+        // Adreno 6xx/7xx/8xx, X-series, Mali, and PowerVR stay on Vulkan.
+        for name in [
+            "Adreno (TM) 610",
+            "Adreno (TM) 642L",
+            "Adreno (TM) 740",
+            "Adreno (TM) 830",
+            "Qualcomm(R) Adreno(TM) X1-85 GPU",
+            "Mali-G52 MC2",
+            "PowerVR DXT-48-1536",
+        ] {
+            let vk = info(name, B::Vulkan, D::IntegratedGpu);
+            assert!(
+                android_vulkan_blocklist_reason(&vk).is_none(),
+                "{name} should remain on Vulkan"
+            );
+        }
     }
 }

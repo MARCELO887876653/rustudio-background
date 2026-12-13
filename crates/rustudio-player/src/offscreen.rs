@@ -49,7 +49,7 @@ fn target(rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: rs.target_format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
@@ -197,6 +197,7 @@ pub fn run<A: eframe::App>(
             // (egui shows the viewport texture the frame drew: its commands
             // are submitted first)
             rustudio_render::render_thread::wait();
+            let encode = rustudio_core::bench::scope("offscreen_egui_encode");
             let mut renderer = rs.renderer.write();
             for (id, deltas) in &textures_delta.set {
                 for delta in deltas {
@@ -206,7 +207,7 @@ pub fn run<A: eframe::App>(
             let mut enc = rs.device.create_command_encoder(&Default::default());
             let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
             {
-                let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                let pass = wgpu::RenderPassDescriptor {
                     label: Some("offscreen egui"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view: &t.view,
@@ -218,10 +219,15 @@ pub fn run<A: eframe::App>(
                         },
                     })],
                     ..Default::default()
-                });
-                renderer.render(&mut pass.forget_lifetime(), &jobs, &screen);
+                };
+                renderer.render_to_texture(&rs.device, &mut enc, &t.texture, pass, &jobs, &screen);
             }
-            rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([enc.finish()]));
+            let commands = enc.finish();
+            drop(encode);
+            {
+                let _submit = rustudio_core::bench::scope("offscreen_egui_submit");
+                rustudio_render::gpu_timing::submit_finished(&rs.device, &rs.queue, "gpu: egui (offscreen)", extra.into_iter().chain([commands]));
+            }
             for id in &textures_delta.free {
                 renderer.free_texture(id);
             }
@@ -236,7 +242,10 @@ pub fn run<A: eframe::App>(
                     });
                 }
             } else {
-                // (one frame in flight at most, as a presenting window)
+                // Wall time waiting for this submission, including driver
+                // callbacks and queue contention. GPU timestamps measure a
+                // different interval and must not be added to this one.
+                let _wait = rustudio_core::bench::scope("offscreen_gpu_wait");
                 let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
             }
         } else {
@@ -317,7 +326,27 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
             // driver before WARP, its only DX12 adapter. The vendored
             // egui-wgpu tries the next one when a device can't be made.
             setup.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
-                rustudio_render::gpu_caps::rank_adapters(adapters, surface)
+                let ranked = rustudio_render::gpu_caps::rank_adapters(adapters, surface);
+                #[cfg(target_os = "android")]
+                if egui_wgpu::wgpu::Backends::from_env().is_none() {
+                    let mut skipped: Option<(String, &'static str)> = None;
+                    for adapter in ranked {
+                        let info = adapter.get_info();
+                        if let Some(reason) = rustudio_render::gpu_caps::android_vulkan_blocklist_reason(&info) {
+                            skipped.get_or_insert((info.name, reason));
+                            continue;
+                        }
+                        return Ok(adapter);
+                    }
+                    if let Some((name, reason)) = skipped {
+                        return Err(format!("skipping Vulkan on {name}: {reason}"));
+                    }
+                    return Err(format!(
+                        "no graphics adapter can draw to this window ({} found)",
+                        adapters.len()
+                    ));
+                }
+                ranked
                     .into_iter()
                     .next()
                     .ok_or_else(|| format!("no graphics adapter can draw to this window ({} found)", adapters.len()))
@@ -330,6 +359,9 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
                 d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                // Hardware per-fragment depth clamping for sun shadow cascades
+                // (prevents giant parts like Baseplate from clipping out of cascade 0).
+                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
                 // RUSTUDIO_GPU_TIMING: timestamp queries (gpu_timing.rs).
                 d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
                 // The driver's pipeline cache, kept between runs (Vulkan;

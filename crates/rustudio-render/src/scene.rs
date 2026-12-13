@@ -355,11 +355,81 @@ fn r15_look(doc: &Document, inst: &Instance) -> Option<rustudio_core::assets::R1
     Some(rustudio_core::assets::R15Look { cell_colors, shirt_color: cloth("Shirt"), pants_color: cloth("Pants") })
 }
 
-fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+/// Precomputed snapshot of `MaterialService` for a scene rebuild / diff pass,
+/// avoiding O(parts) `find_child("MaterialService")`, `enum_item_name`,
+/// `format!("{mat}Name")` allocations, and `descendants_of(ms)` scans.
+struct MaterialServiceCache {
+    use_2022: bool,
+    /// `Material` enum id -> default `MaterialVariant` name on `MaterialService`.
+    overrides: rustc_hash::FxHashMap<u32, String>,
+    /// `(BaseMaterial enum id, MaterialVariant.Name)` -> `MaterialVariant` `Ref`.
+    variants: rustc_hash::FxHashMap<(u32, String), Ref>,
+}
+
+impl MaterialServiceCache {
+    fn build(doc: &Document) -> Self {
+        let use_2022 = use_2022_materials(doc);
+        let mut overrides = rustc_hash::FxHashMap::default();
+        let mut variants = rustc_hash::FxHashMap::default();
+        let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") else {
+            return Self { use_2022, overrides, variants };
+        };
+        // Collect all MaterialVariant descendants once.
+        for inst in doc.dom.descendants_of(ms) {
+            if inst.class == "MaterialVariant" {
+                let base = enum_u32(doc.prop(inst.referent(), "BaseMaterial")).unwrap_or(256);
+                variants.entry((base, inst.name.clone())).or_insert(inst.referent());
+            }
+        }
+        // Only look up `{Mat}Name` overrides if MaterialService actually has variants.
+        if !variants.is_empty() {
+            if let Some(ms_inst) = doc.dom.get_by_ref(ms) {
+                for &(base, _) in variants.keys() {
+                    if overrides.contains_key(&base) {
+                        continue;
+                    }
+                    if let Some(mat_name) = rustudio_core::doc::enum_item_name("Material", base) {
+                        let key = rbx_dom_weak::ustr(&format!("{mat_name}Name"));
+                        if let Some(Variant::String(s)) = ms_inst.properties.get(&key) {
+                            if !s.is_empty() {
+                                overrides.insert(base, s.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self { use_2022, overrides, variants }
+    }
+
+    #[inline]
+    fn variant_ref(&self, part_inst: &Instance, material: u32) -> Option<Ref> {
+        if self.variants.is_empty() {
+            return None;
+        }
+        static MV_KEY: std::sync::OnceLock<Ustr> = std::sync::OnceLock::new();
+        let key = *MV_KEY.get_or_init(|| rbx_dom_weak::ustr("MaterialVariant"));
+        let name: &str = match part_inst.properties.get(&key) {
+            Some(Variant::String(s)) if !s.is_empty() => s.as_str(),
+            _ => self.overrides.get(&material)?.as_str(),
+        };
+        // Lookup without allocating a String when checking the common override case.
+        self.variants
+            .iter()
+            .find(|((m, n), _)| *m == material && n == name)
+            .map(|(_, &r)| r)
+    }
+}
+
+fn material_variant_from_ref(doc: &Document, v: Ref) -> Option<(String, f32)> {
     let map = content_string(doc.prop(v, "ColorMap"))
         .or_else(|| content_string(doc.prop(v, "ColorMapContent")))?;
     Some((map, variant_studs(doc, v)))
+}
+
+fn material_variant(doc: &Document, part: Ref, material: u32) -> Option<(String, f32)> {
+    let v = material_variant_ref(doc, part, material)?;
+    material_variant_from_ref(doc, v)
 }
 
 fn variant_studs(doc: &Document, v: Ref) -> f32 {
@@ -368,8 +438,7 @@ fn variant_studs(doc: &Document, v: Ref) -> f32 {
 
 /// The part's MaterialVariant as a material pack (its four maps), registered
 /// with matpack like terrain variants, and its StudsPerTile.
-fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
-    let v = material_variant_ref(doc, part, material)?;
+fn material_variant_pack_from_ref(doc: &Document, v: Ref) -> Option<(u64, f32)> {
     let id = |key: &str| {
         let uri = content_string(doc.prop(v, key))
             .or_else(|| content_string(doc.prop(v, &format!("{key}Content"))))?;
@@ -384,6 +453,11 @@ fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u6
         ..Default::default()
     };
     Some((rustudio_core::texture_pack::register_terrain_variant(pack), variant_studs(doc, v)))
+}
+
+fn material_variant_pack(doc: &Document, part: Ref, material: u32) -> Option<(u64, f32)> {
+    let v = material_variant_ref(doc, part, material)?;
+    material_variant_pack_from_ref(doc, v)
 }
 
 fn material_variant_ref(doc: &Document, part: Ref, material: u32) -> Option<Ref> {
@@ -484,6 +558,9 @@ struct RiggedModels {
 }
 const BVH_LEAF_MAX: usize = 8;
 const BVH_SAH_BINS: usize = 8;
+const BVH_DYNAMIC_MINI_THRESHOLD: usize = 32;
+/// Sentinel bounds for non-finite parts (`lo.x > hi.x`, no NaN/Inf).
+const INVALID_AABB: (Vec3, Vec3) = (Vec3::ONE, Vec3::NEG_ONE);
 
 #[derive(Clone, Copy, Debug)]
 struct BvhNode {
@@ -498,10 +575,34 @@ struct BvhNode {
 
 #[derive(Default)]
 struct PartBvhCache {
-    dirty: bool,
+    /// True once the static BVH and `part_bounds` / `dynamic_pos` mirror `Scene::parts`.
+    built: bool,
+    /// Static SAH BVH over parts present at the last full build. Leaves may still
+    /// reference indices that have since moved to `dynamic` (`dynamic_pos[i] != u32::MAX`)
+    /// or been removed (`i >= part_bounds.len()`).
     nodes: Vec<BvhNode>,
     order: Vec<u32>,
+    /// Current padded AABB for every part `0..scene.parts.len()`.
     part_bounds: Vec<(Vec3, Vec3)>,
+    /// Parallel to `part_bounds`: `u32::MAX` if part `i` is accurately indexed in the
+    /// static BVH, else its slot inside `dynamic`.
+    dynamic_pos: Vec<u32>,
+    /// Compact list of part indices served by the dynamic overlay instead of static leaves.
+    dynamic: Vec<u32>,
+    /// True when `dynamic` or any dynamic part's bounds changed since `dynamic_aabb` /
+    /// `dynamic_nodes` were last refreshed.
+    dynamic_dirty: bool,
+    /// Conservative AABB over `dynamic` when `dynamic.len() <= BVH_DYNAMIC_MINI_THRESHOLD`.
+    dynamic_aabb: Option<(Vec3, Vec3)>,
+    /// Mini-BVH over `dynamic` when `dynamic.len() > BVH_DYNAMIC_MINI_THRESHOLD`.
+    dynamic_nodes: Vec<BvhNode>,
+    dynamic_order: Vec<u32>,
+    /// Surface area cost at the last partition, for detecting a poor refit.
+    dynamic_build_cost: f32,
+    /// Count of removals since the last full build (caps stale leaf accumulation).
+    removed_since_build: usize,
+    /// Number of full static BVH rebuilds performed (for diagnostics/tests).
+    rebuild_count: u64,
 }
 
 fn obb_aabb(xf: &Xform, size: Vec3) -> (Vec3, Vec3) {
@@ -521,6 +622,35 @@ fn part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
 }
 
 #[inline]
+fn padded_part_aabb(p: &ScenePart) -> (Vec3, Vec3) {
+    let (lo, hi) = part_aabb(p);
+    if lo.is_finite() && hi.is_finite() {
+        // Scale padding with coordinate magnitude so it stays > 1 ULP
+        // even far from the origin (fixed 1e-4 vanishes above 2,048 studs).
+        let mag = lo.abs().max(hi.abs()).max_element();
+        let pad = Vec3::splat(1e-4_f32.max(mag * 4e-6));
+        (lo - pad, hi + pad)
+    } else {
+        INVALID_AABB
+    }
+}
+
+#[inline]
+fn aabb_valid(lo: Vec3, hi: Vec3) -> bool {
+    lo.x <= hi.x
+}
+
+#[inline]
+fn aabb_overlaps(a_min: Vec3, a_max: Vec3, b_min: Vec3, b_max: Vec3) -> bool {
+    a_min.x <= b_max.x
+        && a_max.x >= b_min.x
+        && a_min.y <= b_max.y
+        && a_max.y >= b_min.y
+        && a_min.z <= b_max.z
+        && a_max.z >= b_min.z
+}
+
+#[inline]
 fn aabb_half_area(min: Vec3, max: Vec3) -> f32 {
     let e = (max - min).max(Vec3::ZERO);
     e.x * e.y + e.y * e.z + e.z * e.x
@@ -528,6 +658,9 @@ fn aabb_half_area(min: Vec3, max: Vec3) -> f32 {
 
 #[inline]
 fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> Option<f32> {
+    // Ize (2013) robust BVH slab factor `1 + 2 * gamma_3` avoids false ray
+    // misses on grazing edges and large-coordinate AABBs.
+    const ROBUST_MAX: f32 = 1.0 + 6.0 * f32::EPSILON;
     let mut tmin = 0.0f32;
     let mut tmax = max_t;
     for axis in 0..3 {
@@ -536,7 +669,7 @@ fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> 
             let t0 = (min[axis] - origin[axis]) * inv;
             let t1 = (max[axis] - origin[axis]) * inv;
             let near = t0.min(t1);
-            let far = t0.max(t1);
+            let far = t0.max(t1) * ROBUST_MAX;
             tmin = tmin.max(near);
             tmax = tmax.min(far);
         } else if origin[axis] < min[axis] || origin[axis] > max[axis] {
@@ -547,24 +680,105 @@ fn ray_aabb_t(origin: Vec3, inv_dir: Vec3, min: Vec3, max: Vec3, max_t: f32) -> 
 }
 
 impl PartBvhCache {
+    fn mark_dirty(&mut self) {
+        self.built = false;
+    }
+
+    fn remove_from_dynamic(&mut self, slot: usize) {
+        let pos = self.dynamic_pos[slot];
+        if pos != u32::MAX {
+            self.dynamic_pos[slot] = u32::MAX;
+            let pos = pos as usize;
+            self.dynamic.swap_remove(pos);
+            if let Some(&moved_slot) = self.dynamic.get(pos) {
+                self.dynamic_pos[moved_slot as usize] = pos as u32;
+            }
+            self.dynamic_dirty = true;
+        }
+    }
+
+    fn mark_updated(&mut self, idx: usize, p: &ScenePart) {
+        if !self.built {
+            return;
+        }
+        if idx >= self.part_bounds.len() {
+            self.built = false;
+            return;
+        }
+        let new_bounds = padded_part_aabb(p);
+        if self.part_bounds[idx] == new_bounds {
+            return;
+        }
+        self.part_bounds[idx] = new_bounds;
+        if self.dynamic_pos[idx] == u32::MAX {
+            self.dynamic_pos[idx] = self.dynamic.len() as u32;
+            self.dynamic.push(idx as u32);
+        }
+        self.dynamic_dirty = true;
+    }
+
+    fn mark_pushed(&mut self, idx: usize, p: &ScenePart) {
+        if !self.built {
+            return;
+        }
+        if idx != self.part_bounds.len() {
+            self.built = false;
+            return;
+        }
+        self.part_bounds.push(padded_part_aabb(p));
+        self.dynamic_pos.push(self.dynamic.len() as u32);
+        self.dynamic.push(idx as u32);
+        self.dynamic_dirty = true;
+    }
+
+    fn mark_swap_removed(&mut self, idx: usize) {
+        if !self.built {
+            return;
+        }
+        let old_len = self.part_bounds.len();
+        if idx >= old_len {
+            self.built = false;
+            return;
+        }
+        let old_last = old_len - 1;
+        self.remove_from_dynamic(old_last);
+        let last_bounds = self.part_bounds.pop().unwrap();
+        self.dynamic_pos.pop().unwrap();
+        if idx < old_last {
+            self.part_bounds[idx] = last_bounds;
+            if self.dynamic_pos[idx] == u32::MAX {
+                self.dynamic_pos[idx] = self.dynamic.len() as u32;
+                self.dynamic.push(idx as u32);
+            }
+            self.dynamic_dirty = true;
+        }
+        self.removed_since_build += 1;
+    }
+
     fn rebuild(&mut self, parts: &[ScenePart]) {
-        self.dirty = false;
+        self.built = true;
+        self.rebuild_count = self.rebuild_count.wrapping_add(1);
         self.nodes.clear();
         self.order.clear();
         self.part_bounds.clear();
+        self.dynamic_pos.clear();
+        self.dynamic.clear();
+        self.dynamic_nodes.clear();
+        self.dynamic_order.clear();
+        self.dynamic_aabb = None;
+        self.dynamic_dirty = false;
+        self.removed_since_build = 0;
         if parts.is_empty() {
             return;
         }
         self.part_bounds.reserve(parts.len());
+        self.dynamic_pos.resize(parts.len(), u32::MAX);
         self.order.reserve(parts.len());
-        let pad = Vec3::splat(1e-4);
         for (i, p) in parts.iter().enumerate() {
-            let (lo, hi) = part_aabb(p);
-            if lo.is_finite() && hi.is_finite() {
-                self.part_bounds.push((lo - pad, hi + pad));
+            let b = padded_part_aabb(p);
+            self.part_bounds.push(b);
+            if aabb_valid(b.0, b.1) {
                 self.order.push(i as u32);
-            } else {
-                self.part_bounds.push((Vec3::ZERO, Vec3::ZERO));
             }
         }
         let n = self.order.len();
@@ -573,6 +787,91 @@ impl PartBvhCache {
         }
         self.nodes.reserve(n * 2);
         Self::build_node(&mut self.nodes, &mut self.order, &self.part_bounds, 0, n);
+    }
+
+    /// Moving characters repeatedly touch the same subset of a scene.
+    /// Refit the old partition bottom-up while membership and quality hold.
+    /// A swap removal can change the index set without changing its size.
+    fn refit_dynamic(&mut self) -> bool {
+        if self.dynamic_nodes.is_empty() || self.dynamic_order.len() != self.dynamic.len() {
+            return false;
+        }
+        let nodes = &mut self.dynamic_nodes;
+        let mut cost = 0.0;
+        for i in (0..nodes.len()).rev() {
+            let node = nodes[i];
+            let start = node.first_or_right as usize;
+            let (min, max) = if node.count == 0 {
+                let left = nodes[i + 1];
+                let right = nodes[start];
+                (left.min.min(right.min), left.max.max(right.max))
+            } else {
+                let mut min = Vec3::splat(f32::INFINITY);
+                let mut max = Vec3::splat(f32::NEG_INFINITY);
+                for &slot in &self.dynamic_order[start..start + node.count as usize] {
+                    let slot = slot as usize;
+                    if self.dynamic_pos.get(slot).is_none_or(|&pos| pos == u32::MAX) {
+                        return false;
+                    }
+                    let (lo, hi) = self.part_bounds[slot];
+                    if !aabb_valid(lo, hi) {
+                        return false;
+                    }
+                    min = min.min(lo);
+                    max = max.max(hi);
+                }
+                (min, max)
+            };
+            nodes[i].min = min;
+            nodes[i].max = max;
+            cost += aabb_half_area(min, max);
+        }
+        // Repartition after large relative motion instead of accepting
+        // progressively more overlapping nodes and slower ray queries.
+        cost <= self.dynamic_build_cost * 1.5
+    }
+
+    fn refresh_dynamic(&mut self) {
+        self.dynamic_dirty = false;
+        if self.dynamic.len() > BVH_DYNAMIC_MINI_THRESHOLD && self.refit_dynamic() {
+            return;
+        }
+        self.dynamic_nodes.clear();
+        self.dynamic_order.clear();
+        self.dynamic_aabb = None;
+        if self.dynamic.is_empty() {
+            return;
+        }
+        if self.dynamic.len() <= BVH_DYNAMIC_MINI_THRESHOLD {
+            let mut dmin = Vec3::splat(f32::INFINITY);
+            let mut dmax = Vec3::splat(f32::NEG_INFINITY);
+            let mut any = false;
+            for &idx in &self.dynamic {
+                let (lo, hi) = self.part_bounds[idx as usize];
+                if aabb_valid(lo, hi) {
+                    dmin = dmin.min(lo);
+                    dmax = dmax.max(hi);
+                    any = true;
+                }
+            }
+            if any {
+                self.dynamic_aabb = Some((dmin, dmax));
+            }
+        } else {
+            self.dynamic_order.reserve(self.dynamic.len());
+            for &idx in &self.dynamic {
+                let (lo, hi) = self.part_bounds[idx as usize];
+                if aabb_valid(lo, hi) {
+                    self.dynamic_order.push(idx);
+                }
+            }
+            let n = self.dynamic_order.len();
+            if n > 0 {
+                self.dynamic_nodes.reserve(n * 2);
+                Self::build_node(&mut self.dynamic_nodes, &mut self.dynamic_order, &self.part_bounds, 0, n);
+                self.dynamic_build_cost = self.dynamic_nodes.iter().map(|n| aabb_half_area(n.min, n.max)).sum();
+            }
+        }
     }
 
     fn build_node(
@@ -606,53 +905,79 @@ impl PartBvhCache {
             return node_idx;
         }
 
-        // Binned SAH across all three axes.
+        // Single-pass binned SAH across all three axes simultaneously (avoids
+        // 3x random passes over `part_bounds` at every tree level).
+        let span = cmax - cmin;
+        let active = [span.x > 1e-6, span.y > 1e-6, span.z > 1e-6];
+        let scales = Vec3::new(
+            if active[0] { BVH_SAH_BINS as f32 / span.x } else { 0.0 },
+            if active[1] { BVH_SAH_BINS as f32 / span.y } else { 0.0 },
+            if active[2] { BVH_SAH_BINS as f32 / span.z } else { 0.0 },
+        );
         let mut best_cost = f32::INFINITY;
         let mut best_axis = None;
         let mut best_split = 0usize;
-        for axis in 0..3 {
-            let span = cmax[axis] - cmin[axis];
-            if span <= 1e-6 {
-                continue;
-            }
-            let scale = BVH_SAH_BINS as f32 / span;
-            let mut bin_min = [Vec3::splat(f32::INFINITY); BVH_SAH_BINS];
-            let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS];
-            let mut bin_cnt = [0u32; BVH_SAH_BINS];
+        if active[0] || active[1] || active[2] {
+            let mut bin_min = [[Vec3::splat(f32::INFINITY); BVH_SAH_BINS]; 3];
+            let mut bin_max = [[Vec3::splat(f32::NEG_INFINITY); BVH_SAH_BINS]; 3];
+            let mut bin_cnt = [[0u32; BVH_SAH_BINS]; 3];
             for &idx in &order[start..end] {
                 let (lo, hi) = part_bounds[idx as usize];
-                let c = 0.5 * (lo[axis] + hi[axis]);
-                let b = (((c - cmin[axis]) * scale) as usize).min(BVH_SAH_BINS - 1);
-                bin_min[b] = bin_min[b].min(lo);
-                bin_max[b] = bin_max[b].max(hi);
-                bin_cnt[b] += 1;
-            }
-            let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
-            let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
-            let (mut lmin, mut lmax, mut lsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in 0..BVH_SAH_BINS - 1 {
-                if bin_cnt[i] > 0 {
-                    lmin = lmin.min(bin_min[i]);
-                    lmax = lmax.max(bin_max[i]);
-                    lsum += bin_cnt[i];
+                let c = (lo + hi) * 0.5;
+                let norm = (c - cmin) * scales;
+                if active[0] {
+                    let b = (norm.x as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[0][b] = bin_min[0][b].min(lo);
+                    bin_max[0][b] = bin_max[0][b].max(hi);
+                    bin_cnt[0][b] += 1;
                 }
-                left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
-                left_cnt[i] = lsum;
-            }
-            let (mut rmin, mut rmax, mut rsum) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
-            for i in (0..BVH_SAH_BINS - 1).rev() {
-                let j = i + 1;
-                if bin_cnt[j] > 0 {
-                    rmin = rmin.min(bin_min[j]);
-                    rmax = rmax.max(bin_max[j]);
-                    rsum += bin_cnt[j];
+                if active[1] {
+                    let b = (norm.y as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[1][b] = bin_min[1][b].min(lo);
+                    bin_max[1][b] = bin_max[1][b].max(hi);
+                    bin_cnt[1][b] += 1;
                 }
-                if left_cnt[i] > 0 && rsum > 0 {
-                    let cost = left_area[i] * left_cnt[i] as f32 + aabb_half_area(rmin, rmax) * rsum as f32;
-                    if cost < best_cost {
-                        best_cost = cost;
-                        best_axis = Some(axis);
-                        best_split = i + 1;
+                if active[2] {
+                    let b = (norm.z as usize).min(BVH_SAH_BINS - 1);
+                    bin_min[2][b] = bin_min[2][b].min(lo);
+                    bin_max[2][b] = bin_max[2][b].max(hi);
+                    bin_cnt[2][b] += 1;
+                }
+            }
+            for axis in 0..3 {
+                if !active[axis] {
+                    continue;
+                }
+                let mut left_area = [0.0f32; BVH_SAH_BINS - 1];
+                let mut left_cnt = [0u32; BVH_SAH_BINS - 1];
+                let (mut lmin, mut lmax, mut lsum) =
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+                for i in 0..BVH_SAH_BINS - 1 {
+                    if bin_cnt[axis][i] > 0 {
+                        lmin = lmin.min(bin_min[axis][i]);
+                        lmax = lmax.max(bin_max[axis][i]);
+                        lsum += bin_cnt[axis][i];
+                    }
+                    left_area[i] = if lsum > 0 { aabb_half_area(lmin, lmax) } else { 0.0 };
+                    left_cnt[i] = lsum;
+                }
+                let (mut rmin, mut rmax, mut rsum) =
+                    (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY), 0u32);
+                for i in (0..BVH_SAH_BINS - 1).rev() {
+                    let j = i + 1;
+                    if bin_cnt[axis][j] > 0 {
+                        rmin = rmin.min(bin_min[axis][j]);
+                        rmax = rmax.max(bin_max[axis][j]);
+                        rsum += bin_cnt[axis][j];
+                    }
+                    if left_cnt[i] > 0 && rsum > 0 {
+                        let cost = left_area[i] * left_cnt[i] as f32
+                            + aabb_half_area(rmin, rmax) * rsum as f32;
+                        if cost < best_cost {
+                            best_cost = cost;
+                            best_axis = Some(axis);
+                            best_split = i + 1;
+                        }
                     }
                 }
             }
@@ -738,6 +1063,8 @@ pub struct Scene {
     scratch_moved: rustc_hash::FxHashSet<Ref>,
     scratch_restyled: rustc_hash::FxHashSet<Ref>,
     scratch_retinted: rustc_hash::FxHashSet<Ref>,
+    /// Last `Document::visual_pose_revision` synced into `parts` / `changes`.
+    visual_pose_rev: u64,
 }
 
 /// A colour channel in linear light the way Studio's shaders take it:
@@ -877,6 +1204,75 @@ impl Scene {
             doc::Marks::Some(m) if m.is_empty() => {}
             doc::Marks::Some(m) => self.apply(doc, &m),
         }
+        if self.visual_pose_rev != doc.visual_pose_revision {
+            self.apply_visual_poses(doc);
+        }
+    }
+
+    /// Applies transient Edit-mode visual pose updates (`Document::visual_part_cframes`
+    /// and `visual_facs`) directly to local render transforms without touching
+    /// serialized DOM `BasePart.CFrame` or Team Create.
+    fn apply_visual_poses(&mut self, doc: &Document) {
+        let mut moved = std::mem::take(&mut self.scratch_moved);
+        moved.clear();
+        let mut reposed: rustc_hash::FxHashSet<Ref> = Default::default();
+        match doc.visual_pose_dirty_since(self.visual_pose_rev) {
+            Some(refs) => {
+                for r in refs {
+                    if self.index.contains_key(&r) {
+                        moved.insert(r);
+                    }
+                    if let Some(owners) = self.motion_owners.get(&r) {
+                        reposed.extend(owners.iter().copied());
+                    } else if let Some(owners) = self.owners.get(&r) {
+                        if doc.class_of(r).is_some_and(|c| c == "FaceControls") {
+                            reposed.extend(owners.iter().copied());
+                        }
+                    }
+                }
+            }
+            None => {
+                for p in &self.parts {
+                    if let Some(xf) = xform_of(doc, p.r) {
+                        if !p.xf.pos.abs_diff_eq(xf.pos, 1e-6)
+                            || !p.xf.rot.abs_diff_eq(xf.rot, 1e-5)
+                        {
+                            moved.insert(p.r);
+                        }
+                    }
+                    if p.skinned {
+                        reposed.insert(p.r);
+                    }
+                }
+            }
+        }
+        for r in moved.drain() {
+            let (Some(&i), Some(xf)) = (self.index.get(&r), xform_of(doc, r)) else {
+                continue;
+            };
+            let p = &mut self.parts[i];
+            p.xf = xf;
+            p.draw.xf = Xform {
+                pos: xf.pos + xf.rot * p.draw_offset,
+                rot: xf.rot * p.draw_rot,
+            };
+            if let Some(lp) = &mut p.light {
+                *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
+            }
+            if p.skinned {
+                reposed.insert(r);
+            }
+            self.bounds[i] = bound_of(p);
+            self.bvh.get_mut().mark_updated(i, &self.parts[i]);
+            self.changes.moved.push(r);
+        }
+        for r in reposed {
+            if self.index.contains_key(&r) {
+                self.changes.reposed.push(r);
+            }
+        }
+        self.scratch_moved = moved;
+        self.visual_pose_rev = doc.visual_pose_revision;
     }
 
     /// Parts removed since `take_changes`, without taking them.
@@ -890,47 +1286,42 @@ impl Scene {
     }
 
     fn invalidate_bvh(&mut self) {
-        self.bvh.get_mut().dirty = true;
+        self.bvh.get_mut().mark_dirty();
+    }
+
+    #[cfg(test)]
+    pub fn bvh_rebuild_count(&self) -> u64 {
+        self.bvh.borrow().rebuild_count
     }
 
     fn ensure_bvh(&self) {
-        let needs_rebuild = {
-            let bvh = self.bvh.borrow();
-            bvh.dirty
-                || bvh.part_bounds.len() != self.parts.len()
-                || (bvh.nodes.is_empty() && !self.parts.is_empty())
-        };
-        if needs_rebuild {
-            self.bvh.borrow_mut().rebuild(&self.parts);
+        let mut bvh = self.bvh.borrow_mut();
+        let full_rebuild = !bvh.built
+            || bvh.part_bounds.len() != self.parts.len()
+            || bvh.dynamic.len() > (self.parts.len() / 4).max(2048)
+            || bvh.removed_since_build > (self.parts.len() / 4).max(1024);
+        if full_rebuild {
+            bvh.rebuild(&self.parts);
+        } else if bvh.dynamic_dirty {
+            bvh.refresh_dynamic();
         }
     }
 
-    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
-    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
-    /// nodes beyond the tightest `max_t` returned by `visit`.
-    pub fn raycast_candidates(
+    fn traverse_ray_tree(
         &self,
+        nodes: &[BvhNode],
+        order: &[u32],
+        part_bounds: &[(Vec3, Vec3)],
+        dynamic_pos: Option<&[u32]>,
         origin: Vec3,
-        dir: Vec3,
-        max_t: f32,
-        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
+        inv_dir: Vec3,
+        cur_max_t: &mut f32,
+        visit: &mut impl FnMut(usize, &ScenePart, f32) -> f32,
     ) {
-        if self.parts.is_empty()
-            || !origin.is_finite()
-            || !dir.is_finite()
-            || dir == Vec3::ZERO
-            || !(max_t >= 0.0)
-        {
+        if nodes.is_empty() {
             return;
         }
-        self.ensure_bvh();
-        let bvh = self.bvh.borrow();
-        if bvh.nodes.is_empty() {
-            return;
-        }
-        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut cur_max_t = max_t;
-        let Some(root_t) = ray_aabb_t(origin, inv_dir, bvh.nodes[0].min, bvh.nodes[0].max, cur_max_t) else {
+        let Some(root_t) = ray_aabb_t(origin, inv_dir, nodes[0].min, nodes[0].max, *cur_max_t) else {
             return;
         };
         let mut stack = [(0u32, 0.0f32); 128];
@@ -946,30 +1337,35 @@ impl Scene {
                 sp -= 1;
                 stack[sp]
             };
-            if node_t > cur_max_t {
+            if node_t > *cur_max_t {
                 continue;
             }
-            let node = bvh.nodes[node_idx as usize];
+            let node = nodes[node_idx as usize];
             if node.count > 0 {
                 let start = node.first_or_right as usize;
                 let end = start + node.count as usize;
-                for &part_idx in &bvh.order[start..end] {
+                for &part_idx in &order[start..end] {
                     let i = part_idx as usize;
-                    let (lo, hi) = bvh.part_bounds[i];
-                    if ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
-                        let next = visit(i, &self.parts[i], cur_max_t);
-                        if next < cur_max_t {
-                            cur_max_t = next;
+                    if let Some(dpos) = dynamic_pos {
+                        if i >= part_bounds.len() || dpos[i] != u32::MAX {
+                            continue;
+                        }
+                    }
+                    let (lo, hi) = part_bounds[i];
+                    if ray_aabb_t(origin, inv_dir, lo, hi, *cur_max_t).is_some() {
+                        let next = visit(i, &self.parts[i], *cur_max_t);
+                        if next < *cur_max_t {
+                            *cur_max_t = next;
                         }
                     }
                 }
             } else {
                 let left_idx = node_idx + 1;
                 let right_idx = node.first_or_right;
-                let left = bvh.nodes[left_idx as usize];
-                let right = bvh.nodes[right_idx as usize];
-                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, cur_max_t);
-                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, cur_max_t);
+                let left = nodes[left_idx as usize];
+                let right = nodes[right_idx as usize];
+                let lt = ray_aabb_t(origin, inv_dir, left.min, left.max, *cur_max_t);
+                let rt = ray_aabb_t(origin, inv_dir, right.min, right.max, *cur_max_t);
                 let mut push = |item: (u32, f32)| {
                     if sp < stack.len() {
                         stack[sp] = item;
@@ -996,9 +1392,237 @@ impl Scene {
         }
     }
 
+    fn traverse_aabb_tree(
+        &self,
+        nodes: &[BvhNode],
+        order: &[u32],
+        part_bounds: &[(Vec3, Vec3)],
+        dynamic_pos: Option<&[u32]>,
+        aabb_hits: &mut impl FnMut(Vec3, Vec3) -> bool,
+        visit: &mut impl FnMut(usize, &ScenePart) -> bool,
+    ) -> bool {
+        if nodes.is_empty() || !aabb_hits(nodes[0].min, nodes[0].max) {
+            return true;
+        }
+        let mut stack = [0u32; 128];
+        let mut sp = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        stack[sp] = 0;
+        sp += 1;
+
+        while sp > 0 || !overflow.is_empty() {
+            let node_idx = if let Some(item) = overflow.pop() {
+                item
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            let node = nodes[node_idx as usize];
+            if node.count > 0 {
+                let start = node.first_or_right as usize;
+                let end = start + node.count as usize;
+                for &part_idx in &order[start..end] {
+                    let i = part_idx as usize;
+                    if let Some(dpos) = dynamic_pos {
+                        if i >= part_bounds.len() || dpos[i] != u32::MAX {
+                            continue;
+                        }
+                    }
+                    let (lo, hi) = part_bounds[i];
+                    if aabb_hits(lo, hi) && !visit(i, &self.parts[i]) {
+                        return false;
+                    }
+                }
+            } else {
+                let left_idx = node_idx + 1;
+                let right_idx = node.first_or_right;
+                let left = nodes[left_idx as usize];
+                let right = nodes[right_idx as usize];
+                let mut push = |item: u32| {
+                    if sp < stack.len() {
+                        stack[sp] = item;
+                        sp += 1;
+                    } else {
+                        overflow.push(item);
+                    }
+                };
+                if aabb_hits(right.min, right.max) {
+                    push(right_idx);
+                }
+                if aabb_hits(left.min, left.max) {
+                    push(left_idx);
+                }
+            }
+        }
+        true
+    }
+
+    /// Visits parts whose world-space AABB intersects the ray `origin + dir * t`
+    /// for `t in [0, max_t]`, traversing BVH children front-to-back and pruning
+    /// nodes beyond the tightest `max_t` returned by `visit`.
+    pub fn raycast_candidates(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_t: f32,
+        mut visit: impl FnMut(usize, &ScenePart, f32) -> f32,
+    ) {
+        if self.parts.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || dir == Vec3::ZERO
+            || !(max_t >= 0.0)
+        {
+            return;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+        let inv_dir = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+        let mut cur_max_t = max_t;
+
+        // 1. Dynamic overlay (moved / inserted / swapped parts since last full build).
+        if !bvh.dynamic_nodes.is_empty() {
+            self.traverse_ray_tree(
+                &bvh.dynamic_nodes,
+                &bvh.dynamic_order,
+                &bvh.part_bounds,
+                None,
+                origin,
+                inv_dir,
+                &mut cur_max_t,
+                &mut visit,
+            );
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if ray_aabb_t(origin, inv_dir, dmin, dmax, cur_max_t).is_some() {
+                for &part_idx in &bvh.dynamic {
+                    let i = part_idx as usize;
+                    let (lo, hi) = bvh.part_bounds[i];
+                    if aabb_valid(lo, hi) && ray_aabb_t(origin, inv_dir, lo, hi, cur_max_t).is_some() {
+                        let next = visit(i, &self.parts[i], cur_max_t);
+                        if next < cur_max_t {
+                            cur_max_t = next;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Static BVH (skipping any parts currently served by `dynamic` or removed).
+        self.traverse_ray_tree(
+            &bvh.nodes,
+            &bvh.order,
+            &bvh.part_bounds,
+            Some(&bvh.dynamic_pos),
+            origin,
+            inv_dir,
+            &mut cur_max_t,
+            &mut visit,
+        );
+    }
+
+    /// Visits every finite part whose world-space AABB satisfies `aabb_hits(lo, hi)`,
+    /// pruning any BVH subtree whose node AABB fails `aabb_hits`. Returning `false`
+    /// from `visit` stops traversal early.
+    ///
+    /// Note: `aabb_hits` must be monotone with respect to AABB containment (if it is
+    /// true for a box `B`, it must also be true for any box `A` containing `B`).
+    pub fn query_aabb_pred(
+        &self,
+        mut aabb_hits: impl FnMut(Vec3, Vec3) -> bool,
+        mut visit: impl FnMut(usize, &ScenePart) -> bool,
+    ) {
+        if self.parts.is_empty() {
+            return;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+
+        if !bvh.dynamic_nodes.is_empty() {
+            if !self.traverse_aabb_tree(
+                &bvh.dynamic_nodes,
+                &bvh.dynamic_order,
+                &bvh.part_bounds,
+                None,
+                &mut aabb_hits,
+                &mut visit,
+            ) {
+                return;
+            }
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if aabb_hits(dmin, dmax) {
+                for &part_idx in &bvh.dynamic {
+                    let i = part_idx as usize;
+                    let (lo, hi) = bvh.part_bounds[i];
+                    if aabb_valid(lo, hi) && aabb_hits(lo, hi) && !visit(i, &self.parts[i]) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        self.traverse_aabb_tree(
+            &bvh.nodes,
+            &bvh.order,
+            &bvh.part_bounds,
+            Some(&bvh.dynamic_pos),
+            &mut aabb_hits,
+            &mut visit,
+        );
+    }
+
+    /// Visits every finite part whose world-space AABB overlaps `[min, max]`.
+    /// Returning `false` from `visit` stops traversal early.
+    pub fn query_aabb(
+        &self,
+        min: Vec3,
+        max: Vec3,
+        visit: impl FnMut(usize, &ScenePart) -> bool,
+    ) {
+        if self.parts.is_empty()
+            || !min.is_finite()
+            || !max.is_finite()
+            || min.x > max.x
+            || min.y > max.y
+            || min.z > max.z
+        {
+            return;
+        }
+        self.query_aabb_pred(|lo, hi| aabb_overlaps(min, max, lo, hi), visit);
+    }
+
+    /// Conservative world-space vertical span `(min_y, max_y)` of all finite
+    /// parts in `self`, read in O(1) from the cached BVH root and dynamic overlay.
+    pub fn world_y_bounds(&self) -> Option<(f32, f32)> {
+        if self.parts.is_empty() {
+            return None;
+        }
+        self.ensure_bvh();
+        let bvh = self.bvh.borrow();
+        let (mut lo_y, mut hi_y) = (f32::INFINITY, f32::NEG_INFINITY);
+        if let Some(root) = bvh.nodes.first() {
+            if aabb_valid(root.min, root.max) {
+                lo_y = lo_y.min(root.min.y);
+                hi_y = hi_y.max(root.max.y);
+            }
+        }
+        if let Some(root) = bvh.dynamic_nodes.first() {
+            if aabb_valid(root.min, root.max) {
+                lo_y = lo_y.min(root.min.y);
+                hi_y = hi_y.max(root.max.y);
+            }
+        } else if let Some((dmin, dmax)) = bvh.dynamic_aabb {
+            if aabb_valid(dmin, dmax) {
+                lo_y = lo_y.min(dmin.y);
+                hi_y = hi_y.max(dmax.y);
+            }
+        }
+        (lo_y <= hi_y).then_some((lo_y, hi_y))
+    }
+
     fn rebuild(&mut self, doc: &Document) {
         crate::skin::rig_changed();
         self.doc_id = doc.id;
+        self.visual_pose_rev = doc.visual_pose_revision;
         self.glass_generation = self.glass_generation.wrapping_add(1);
         self.parts.clear();
         self.index.clear();
@@ -1011,19 +1635,379 @@ impl Scene {
             ..Default::default()
         };
         self.terrain_dirty = self.vf_roots.is_none();
-        let roots: Vec<Ref> = match &self.vf_roots {
-            Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).collect(),
-            None => Self::root(doc).into_iter().collect(),
+        let ms_cache = MaterialServiceCache::build(doc);
+        let is_vf_scene = self.vf_roots.is_some();
+        let roots: Vec<(Ref, Option<Ref>)> = match &self.vf_roots {
+            Some(v) => v.iter().copied().filter(|r| doc.exists(*r)).map(|r| (r, Some(r))).collect(),
+            None => Self::root(doc).into_iter().map(|r| (r, None)).collect(),
         };
-        for root in roots {
-            let refs: Vec<Ref> = doc.dom.descendants_of(root).map(|i| i.referent()).collect();
-            for r in refs {
-                self.add(doc, r);
+        // Single top-down DFS: prunes ViewportFrame subtrees (for the world scene)
+        // and computes `parent_has_humanoid` once per container instead of
+        // scanning sibling lists per part (O(N^2) on large folders).
+        let mut stack: Vec<(Ref, Option<Ref>, bool)> = Vec::with_capacity(256);
+        for (root, layer) in roots {
+            let root_has_hum = doc.dom.get_by_ref(root).is_some_and(|i| {
+                i.children()
+                    .iter()
+                    .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            });
+            if let Some(inst) = doc.dom.get_by_ref(root) {
+                for &child in inst.children().iter().rev() {
+                    stack.push((child, layer, root_has_hum));
+                }
+            }
+            while let Some((r, cur_layer, parent_has_hum)) = stack.pop() {
+                let Some(inst) = doc.dom.get_by_ref(r) else { continue };
+                if inst.class == "ViewportFrame" {
+                    if !is_vf_scene {
+                        continue;
+                    }
+                    // Nested ViewportFrames belong to their own layer if tracked.
+                    if cur_layer != Some(r) {
+                        continue;
+                    }
+                }
+                if self.is_part_class(inst.class) {
+                    if let Some(mut p) = part_draw_with_ctx(doc, inst, Some(parent_has_hum), Some(&ms_cache)) {
+                        p.layer = cur_layer;
+                        self.insert_rebuild(p);
+                    }
+                }
+                let kids = inst.children();
+                if !kids.is_empty() {
+                    let has_hum = kids
+                        .iter()
+                        .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"));
+                    for &c in kids.iter().rev() {
+                        stack.push((c, cur_layer, has_hum));
+                    }
+                }
             }
         }
         // (a rebuild hands over everything as `full`)
         self.changes.changed.clear();
     }
+
+    /// Fast-path insertion during `rebuild` (no duplicate checks needed in `index`
+    /// and skips per-part `invalidate_bvh` since `rebuild` invalidates once).
+    fn insert_rebuild(&mut self, p: ScenePart) {
+        for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
+            for d in deps {
+                let o = owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+        }
+        let b = bound_of(&p);
+        let idx = self.parts.len();
+        self.index.insert(p.r, idx);
+        self.parts.push(p);
+        self.bounds.push(b);
+    }
+}
+
+/// Output of [`Scene::rekey_and_diff`]: surviving `old_ref -> new_ref` map for
+/// `Renderer::rekey_items` / `DrawCache::rekey`, plus live world lights and
+/// effects collected in the same single DFS pass.
+pub struct RekeyResult {
+    pub surviving: rustc_hash::FxHashMap<Ref, Ref>,
+    pub lights: Vec<Ref>,
+    pub effects: Vec<Ref>,
+    pub removed_any: bool,
+    pub changed_any: bool,
+    pub moved_any: bool,
+}
+
+impl Scene {
+    /// Seamlessly transitions this world `Scene` from `old_doc` to `new_doc`
+    /// using `old_to_new` (`old_ref -> new_ref`), preserving unchanged
+    /// `ScenePart`s in place and emitting only incremental `SceneChanges`
+    /// (`changed` / `moved`) for parts that were added or actually modified.
+    ///
+    /// Returns `Some(RekeyResult)` on success, or `None` if the caller should
+    /// fall back to a normal full rebuild.
+    pub fn rekey_and_diff(
+        &mut self,
+        old_doc: &Document,
+        new_doc: &mut Document,
+        old_to_new: &rustc_hash::FxHashMap<Ref, Ref>,
+    ) -> Option<RekeyResult> {
+        if self.vf_roots.is_some() || self.parts.is_empty() || old_to_new.is_empty() {
+            return None;
+        }
+        let old_root = Self::root(old_doc)?;
+        let new_root = Self::root(new_doc)?;
+        // If MaterialService changed between old_doc and new_doc, fall back to full rebuild.
+        let old_ms = old_doc.find_child(old_doc.dom.root_ref(), "MaterialService");
+        let new_ms = new_doc.find_child(new_doc.dom.root_ref(), "MaterialService");
+        let ms_unchanged = match (old_ms, new_ms) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                old_doc.dom.get_by_ref(a).zip(new_doc.dom.get_by_ref(b)).is_some_and(|(ia, ib)| {
+                    ia.properties.ptr_eq(&ib.properties) && ia.children().len() == ib.children().len()
+                })
+            }
+            _ => false,
+        };
+        if !ms_unchanged && use_2022_materials(old_doc) != use_2022_materials(new_doc) {
+            return None;
+        }
+
+        let _ = new_doc.marks_for(doc::Reader::Scene);
+        self.doc_id = new_doc.id;
+        self.visual_pose_rev = new_doc.visual_pose_revision;
+        crate::skin::rig_changed();
+
+        // Check whether Terrain changed; avoid re-hashing SmoothGrid if untouched.
+        let old_terrain = old_doc.find_child(old_root, "Terrain");
+        let new_terrain = new_doc.find_child(new_root, "Terrain");
+        self.terrain_dirty = match (old_terrain, new_terrain) {
+            (None, None) => false,
+            (Some(a), Some(b)) => !old_doc
+                .dom
+                .get_by_ref(a)
+                .zip(new_doc.dom.get_by_ref(b))
+                .is_some_and(|(ia, ib)| ia.properties.ptr_eq(&ib.properties)),
+            _ => true,
+        };
+
+        // 1. Single top-down DFS of `new_root` to collect all live world parts,
+        //    lights, and effects (skipping ViewportFrames).
+        let mut new_parts_info: rustc_hash::FxHashMap<Ref, bool> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(self.parts.len() + 64, Default::default());
+        let mut new_order: Vec<(Ref, bool)> = Vec::with_capacity(self.parts.len() + 64);
+        let mut live_lights: Vec<Ref> = Vec::new();
+        let mut live_effects: Vec<Ref> = Vec::new();
+        {
+            let mut stack: Vec<(Ref, bool)> = Vec::with_capacity(256);
+            let root_has_hum = new_doc.dom.get_by_ref(new_root).is_some_and(|i| {
+                i.children()
+                    .iter()
+                    .any(|c| new_doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            });
+            if let Some(inst) = new_doc.dom.get_by_ref(new_root) {
+                for &c in inst.children().iter().rev() {
+                    stack.push((c, root_has_hum));
+                }
+            }
+            while let Some((r, parent_has_hum)) = stack.pop() {
+                let Some(inst) = new_doc.dom.get_by_ref(r) else { continue };
+                let cls = inst.class.as_str();
+                if cls == "ViewportFrame" {
+                    continue;
+                }
+                if self.is_part_class(inst.class) {
+                    new_parts_info.insert(r, parent_has_hum);
+                    new_order.push((r, parent_has_hum));
+                } else if matches!(cls, "PointLight" | "SpotLight" | "SurfaceLight") {
+                    live_lights.push(r);
+                } else if crate::effects::is_effect_class(cls) {
+                    live_effects.push(r);
+                }
+                let kids = inst.children();
+                if !kids.is_empty() {
+                    let has_hum = kids
+                        .iter()
+                        .any(|c| new_doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"));
+                    for &c in kids.iter().rev() {
+                        stack.push((c, has_hum));
+                    }
+                }
+            }
+        }
+
+        let ms_cache = MaterialServiceCache::build(new_doc);
+        let old_parts = std::mem::take(&mut self.parts);
+        let old_bounds = std::mem::take(&mut self.bounds);
+        self.index.clear();
+        self.owners.clear();
+        self.motion_owners.clear();
+        self.changes = SceneChanges::default();
+        self.parts.reserve(new_parts_info.len());
+        self.bounds.reserve(new_parts_info.len());
+        self.index.reserve(new_parts_info.len());
+
+        let old_part_count = old_parts.len();
+        let mut surviving: rustc_hash::FxHashMap<Ref, Ref> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(old_part_count, Default::default());
+        let mut seen_new: rustc_hash::FxHashSet<Ref> =
+            rustc_hash::FxHashSet::with_capacity_and_hasher(new_parts_info.len(), Default::default());
+
+        let children_unchanged = |oi: &Instance, ni: &Instance| -> bool {
+            let oc = oi.children();
+            let nc = ni.children();
+            if oc.len() != nc.len() {
+                return false;
+            }
+            for (&a, &b) in oc.iter().zip(nc.iter()) {
+                if old_to_new.get(&a) != Some(&b) {
+                    return false;
+                }
+                let Some(ia) = old_doc.dom.get_by_ref(a) else { return false };
+                if Self::affects_parent_draw(ia.class.as_str()) {
+                    let Some(ib) = new_doc.dom.get_by_ref(b) else { return false };
+                    if ia.class != ib.class || !ia.properties.ptr_eq(&ib.properties) {
+                        return false;
+                    }
+                }
+            }
+            true
+        };
+
+        let deps_unchanged = |deps: &[Ref]| -> bool {
+            for &d in deps {
+                let Some(&nd) = old_to_new.get(&d) else { return false };
+                let (Some(ia), Some(ib)) = (old_doc.dom.get_by_ref(d), new_doc.dom.get_by_ref(nd)) else {
+                    return false;
+                };
+                if ia.class != ib.class || !ia.properties.ptr_eq(&ib.properties) {
+                    return false;
+                }
+            }
+            true
+        };
+
+        let cframe_key = rustudio_core::ukey!("CFrame");
+        for (mut sp, old_bound) in old_parts.into_iter().zip(old_bounds) {
+            let old_r = sp.r;
+            let Some(&new_r) = old_to_new.get(&old_r) else {
+                continue;
+            };
+            let Some(&parent_has_hum) = new_parts_info.get(&new_r) else {
+                continue;
+            };
+            let (Some(oi), Some(ni)) = (old_doc.dom.get_by_ref(old_r), new_doc.dom.get_by_ref(new_r)) else {
+                continue;
+            };
+
+            let same_identity = oi.class == ni.class
+                && oi.name == ni.name
+                && children_unchanged(oi, ni)
+                && deps_unchanged(&sp.deps);
+            let fast_identical = same_identity
+                && (oi.properties.ptr_eq(&ni.properties)
+                    || (oi.properties.same_except_key(&ni.properties, cframe_key)
+                        && match ni.properties.get(&cframe_key) {
+                            Some(Variant::CFrame(cf)) => {
+                                let new_xf = Xform::from_cframe(cf).orthonormalized();
+                                sp.xf.pos.abs_diff_eq(new_xf.pos, 1e-3)
+                                    && sp.xf.rot.abs_diff_eq(new_xf.rot, 1e-3)
+                            }
+                            _ => false,
+                        }));
+
+            if fast_identical {
+                if !sp.motion_deps.is_empty() && !deps_unchanged(&sp.motion_deps) {
+                    self.changes.reposed.push(new_r);
+                }
+                sp.r = new_r;
+                for d in &mut sp.deps {
+                    if let Some(&nd) = old_to_new.get(d) {
+                        *d = nd;
+                    }
+                }
+                for d in &mut sp.motion_deps {
+                    if let Some(&nd) = old_to_new.get(d) {
+                        *d = nd;
+                    }
+                }
+                surviving.insert(old_r, new_r);
+                seen_new.insert(new_r);
+                let idx = self.parts.len();
+                self.index.insert(new_r, idx);
+                self.parts.push(sp);
+                self.bounds.push(old_bound);
+                continue;
+            }
+
+            // Re-read the part from `new_doc` and check if it is visually identical
+            // (e.g. rotated part with wire CFrame quantization or non-visual prop diff).
+            let Some(mut fresh) = part_draw_with_ctx(new_doc, ni, Some(parent_has_hum), Some(&ms_cache)) else {
+                continue;
+            };
+            fresh.layer = None;
+            let same_look = scene_part_same_visual(&sp, &fresh);
+            surviving.insert(old_r, new_r);
+            seen_new.insert(new_r);
+            if same_look {
+                let pos_same = sp.xf.pos.abs_diff_eq(fresh.xf.pos, 1e-3);
+                let rot_same = sp.xf.rot.abs_diff_eq(fresh.xf.rot, 1e-3);
+                if !pos_same || !rot_same {
+                    self.changes.moved.push(new_r);
+                }
+            } else {
+                self.changes.changed.push(new_r);
+            }
+            let b = bound_of(&fresh);
+            let idx = self.parts.len();
+            self.index.insert(new_r, idx);
+            self.parts.push(fresh);
+            self.bounds.push(b);
+        }
+
+        // 2. Add any brand-new parts in `new_doc` that weren't in `old_doc`.
+        for (nr, parent_has_hum) in new_order {
+            if seen_new.contains(&nr) {
+                continue;
+            }
+            let Some(ni) = new_doc.dom.get_by_ref(nr) else { continue };
+            if let Some(mut p) = part_draw_with_ctx(new_doc, ni, Some(parent_has_hum), Some(&ms_cache)) {
+                p.layer = None;
+                self.changes.changed.push(nr);
+                let b = bound_of(&p);
+                let idx = self.parts.len();
+                self.index.insert(nr, idx);
+                self.parts.push(p);
+                self.bounds.push(b);
+            }
+        }
+
+        // 3. Rebuild dependency reverse-maps (98%+ of parts have empty deps).
+        for p in &self.parts {
+            for d in &p.deps {
+                let o = self.owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+            for d in &p.motion_deps {
+                let o = self.motion_owners.entry(*d).or_default();
+                if !o.contains(&p.r) {
+                    o.push(p.r);
+                }
+            }
+        }
+        self.glass_generation = self.glass_generation.wrapping_add(1);
+        self.invalidate_bvh();
+        let removed_any = surviving.len() < old_part_count;
+        let changed_any = !self.changes.changed.is_empty()
+            || !self.changes.removed.is_empty()
+            || !self.changes.reposed.is_empty();
+        let moved_any = !self.changes.moved.is_empty();
+        if std::env::var_os("RUSTUDIO_ITEMS_DIAG").is_some() {
+            eprintln!(
+                "REKEY old={} new={} surviving={} changed={} moved={} reposed={}",
+                old_part_count,
+                self.parts.len(),
+                surviving.len(),
+                self.changes.changed.len(),
+                self.changes.moved.len(),
+                self.changes.reposed.len(),
+            );
+        }
+        Some(RekeyResult {
+            surviving,
+            lights: live_lights,
+            effects: live_effects,
+            removed_any,
+            changed_any,
+            moved_any,
+        })
+    }
+}
+
+impl Scene {
 
     fn insert(&mut self, p: ScenePart) {
         for (deps, owners) in [(&p.deps, &mut self.owners), (&p.motion_deps, &mut self.motion_owners)] {
@@ -1042,14 +2026,16 @@ impl Scene {
                 }
                 self.parts[i] = p;
                 self.bounds[i] = b;
+                self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             }
             None => {
-                self.index.insert(p.r, self.parts.len());
+                let i = self.parts.len();
+                self.index.insert(p.r, i);
                 self.parts.push(p);
                 self.bounds.push(b);
+                self.bvh.get_mut().mark_pushed(i, &self.parts[i]);
             }
         }
-        self.invalidate_bvh();
     }
 
     fn remove(&mut self, r: Ref) -> bool {
@@ -1063,7 +2049,7 @@ impl Scene {
         if let Some(moved) = self.parts.get(i) {
             self.index.insert(moved.r, i);
         }
-        self.invalidate_bvh();
+        self.bvh.get_mut().mark_swap_removed(i);
         true
     }
 
@@ -1393,7 +2379,6 @@ fn affects_parent_draw(class: &str) -> bool {
                 self.changes.restyled.push(r);
             }
         }
-        let mut moved_any = false;
         for r in moved.drain() {
             if full.contains(&r) {
                 continue;
@@ -1411,11 +2396,8 @@ fn affects_parent_draw(class: &str) -> bool {
                 *lp = crate::lightgrid::Prim::new(lp.kind, lp.size, &xf, lp.transparency);
             }
             self.bounds[i] = bound_of(p);
+            self.bvh.get_mut().mark_updated(i, &self.parts[i]);
             self.changes.moved.push(r);
-            moved_any = true;
-        }
-        if moved_any {
-            self.invalidate_bvh();
         }
         for r in reposed {
             if !full.contains(&r) && self.index.contains_key(&r) {
@@ -1529,23 +2511,33 @@ fn bound_of(p: &ScenePart) -> Vec4 {
 
 /// The six SurfaceTypes packed 3 bits per face (Enum.NormalId order) as
 /// bands of the studs atlas: Studs 1, Weld and Glue 2, Inlet 3, Universal 4.
-fn surfaces_of(doc: &Document, r: Ref) -> u32 {
+fn surfaces_of(inst: &Instance) -> u32 {
+    static KEYS: std::sync::OnceLock<[Ustr; 6]> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| {
+        [
+            rbx_dom_weak::ustr("RightSurface"),
+            rbx_dom_weak::ustr("TopSurface"),
+            rbx_dom_weak::ustr("BackSurface"),
+            rbx_dom_weak::ustr("LeftSurface"),
+            rbx_dom_weak::ustr("BottomSurface"),
+            rbx_dom_weak::ustr("FrontSurface"),
+        ]
+    });
     let mut out = 0;
-    for (i, face) in [
-        "RightSurface",
-        "TopSurface",
-        "BackSurface",
-        "LeftSurface",
-        "BottomSurface",
-        "FrontSurface",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (i, key) in keys.iter().enumerate() {
         // Enum.SurfaceType: Smooth 0, Glue 1, Weld 2, Studs 3, Inlet 4, Universal 5.
-        let band = match enum_u32(doc.prop(r, face)) {
+        // Script-created Parts omit the constructor's Studs and Inlet.
+        // Insert Part writes explicit Smooth faces, which must win here.
+        let surface = enum_u32_ref(inst.properties.get(key)).or_else(|| {
+            if !matches!(i, 1 | 4) {
+                return None;
+            }
+            let default = doc::constructor_default(inst.class.as_str(), key.as_str())?;
+            enum_u32_ref(Some(&default))
+        });
+        let band = match surface {
             Some(3) => 1,
-            Some(1) | Some(2) => 2,
+            Some(1 | 2) => 2,
             Some(4) => 3,
             Some(5) => 4,
             _ => 0,
@@ -1555,30 +2547,157 @@ fn surfaces_of(doc: &Document, r: Ref) -> u32 {
     out
 }
 
+/// Checks whether two `ScenePart`s produce the exact same visual draws (ignoring
+/// `r`, `xf`, `deps`, `motion_deps`, `locked`, `light`), so rekeyed parts whose
+/// `PropMap` differed only in non-visual properties or wire-quantized `CFrame`
+/// do not trigger unnecessary GPU static-cell or draw rebuilds.
+fn scene_part_same_visual(a: &ScenePart, b: &ScenePart) -> bool {
+    let ma = a.mesh_asset.as_ref().map(|m| (&m.id, m.fit_to_part, m.scale.to_array().map(f32::to_bits), m.offset.to_array().map(f32::to_bits), m.vertex_colors, m.origin));
+    let mb = b.mesh_asset.as_ref().map(|m| (&m.id, m.fit_to_part, m.scale.to_array().map(f32::to_bits), m.offset.to_array().map(f32::to_bits), m.vertex_colors, m.origin));
+    if a.size != b.size
+        || ma != mb
+        || a.texture_id != b.texture_id
+        || a.tex_kind != b.tex_kind
+        || a.emissive != b.emissive
+        || a.clothing != b.clothing
+        || a.variant != b.variant
+        || a.variant_pack != b.variant_pack
+        || a.decal_size != b.decal_size
+        || a.decal_offset != b.decal_offset
+        || a.skinned != b.skinned
+        || a.draw_offset != b.draw_offset
+        || a.draw_rot != b.draw_rot
+        || a.decals.len() != b.decals.len()
+        || a.draw.size != b.draw.size
+        || a.draw.color != b.draw.color
+        || a.draw.alpha != b.draw.alpha
+        || a.draw.mesh != b.draw.mesh
+        || a.draw.material != b.draw.material
+        || a.draw.placeholder != b.draw.placeholder
+        || a.draw.reflectance != b.draw.reflectance
+        || a.draw.surfaces != b.draw.surfaces
+        || a.draw.material_id != b.draw.material_id
+        || a.draw.surface_tint != b.draw.surface_tint
+        || a.draw.cast_shadow != b.draw.cast_shadow
+    {
+        return false;
+    }
+    if a.r15_look.is_some() != b.r15_look.is_some() {
+        return false;
+    }
+    if let (Some(la), Some(lb)) = (&a.r15_look, &b.r15_look) {
+        if la.cell_colors != lb.cell_colors
+            || la.shirt_color != lb.shirt_color
+            || la.pants_color != lb.pants_color
+        {
+            return false;
+        }
+    }
+    a.decals.iter().zip(&b.decals).all(|(da, db)| {
+        da.face == db.face
+            && da.id == db.id
+            && da.color == db.color
+            && da.transparency == db.transparency
+            && da.base_surface == db.base_surface
+            && da.tiling == db.tiling
+    })
+}
+
+#[inline]
+fn f32_ref(v: Option<&Variant>) -> Option<f32> {
+    match v? {
+        Variant::Float32(f) => Some(*f),
+        Variant::Float64(f) => Some(*f as f32),
+        Variant::Int32(n) => Some(*n as f32),
+        Variant::Int64(n) => Some(*n as f32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn enum_u32_ref(v: Option<&Variant>) -> Option<u32> {
+    match v? {
+        Variant::Enum(e) => Some(e.to_u32()),
+        Variant::Int32(n) if *n >= 0 => Some(*n as u32),
+        Variant::Int64(n) if *n >= 0 => Some(*n as u32),
+        _ => None,
+    }
+}
+
+#[inline]
+fn color_of_ref(v: Option<&Variant>) -> Option<[u8; 3]> {
+    match v? {
+        Variant::Color3uint8(c) => Some([c.r, c.g, c.b]),
+        Variant::Color3(c) => {
+            let c: rbx_dom_weak::types::Color3uint8 = (*c).into();
+            Some([c.r, c.g, c.b])
+        }
+        Variant::BrickColor(b) => {
+            let c = b.to_color3uint8();
+            Some([c.r, c.g, c.b])
+        }
+        _ => None,
+    }
+}
+
 pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
+    part_draw_with_ctx(doc, inst, None, None)
+}
+
+fn part_draw_with_ctx(
+    doc: &Document,
+    inst: &Instance,
+    parent_has_humanoid: Option<bool>,
+    ms_cache: Option<&MaterialServiceCache>,
+) -> Option<ScenePart> {
+    struct PartKeys {
+        size: Ustr,
+        color: Ustr,
+        brick_color: Ustr,
+        local_transparency: Ustr,
+        transparency: Ustr,
+        reflectance: Ustr,
+        material: Ustr,
+        shape: Ustr,
+        cast_shadow: Ustr,
+        locked: Ustr,
+    }
+    static KEYS: std::sync::OnceLock<PartKeys> = std::sync::OnceLock::new();
+    let k = KEYS.get_or_init(|| PartKeys {
+        size: rbx_dom_weak::ustr("Size"),
+        color: rbx_dom_weak::ustr("Color"),
+        brick_color: rbx_dom_weak::ustr("BrickColor"),
+        local_transparency: rbx_dom_weak::ustr("LocalTransparencyModifier"),
+        transparency: rbx_dom_weak::ustr("Transparency"),
+        reflectance: rbx_dom_weak::ustr("Reflectance"),
+        material: rbx_dom_weak::ustr("Material"),
+        shape: rbx_dom_weak::ustr("Shape"),
+        cast_shadow: rbx_dom_weak::ustr("CastShadow"),
+        locked: rbx_dom_weak::ustr("Locked"),
+    });
     let r = inst.referent();
     let xf = xform_of(doc, r)?;
-    let size = vec3_of(doc.prop(r, "Size")).unwrap_or(Vec3::new(4.0, 1.0, 2.0));
-    let mut rgb = color_of(doc.prop(r, "Color"))
-        .or_else(|| color_of(doc.prop(r, "BrickColor")))
+    let props = &inst.properties;
+    let size = match props.get(&k.size) {
+        Some(Variant::Vector3(v)) => Vec3::new(v.x, v.y, v.z),
+        _ => Vec3::new(4.0, 1.0, 2.0),
+    };
+    let mut rgb = color_of_ref(props.get(&k.color))
+        .or_else(|| color_of_ref(props.get(&k.brick_color)))
         .unwrap_or(mech::NEW_PART_COLOR);
     // LocalTransparencyModifier (client-side) fades the part further:
     // shown transparency = 1 - (1 - Transparency) × (1 - modifier).
-    let modifier = f32_of(doc.prop(r, "LocalTransparencyModifier"))
+    let modifier = f32_ref(props.get(&k.local_transparency))
         .unwrap_or(0.0)
         .clamp(0.0, 1.0);
-    let transparency = 1.0
-        - (1.0
-            - f32_of(doc.prop(r, "Transparency"))
-                .unwrap_or(0.0)
-                .clamp(0.0, 1.0))
-            * (1.0 - modifier);
+    let raw_transparency = f32_ref(props.get(&k.transparency)).unwrap_or(0.0);
+    let transparency = 1.0 - (1.0 - raw_transparency.clamp(0.0, 1.0)) * (1.0 - modifier);
     let mut alpha = 1.0 - transparency;
     // The light grid takes Transparency itself (the physics primitive's).
-    let light_transparency = f32_of(doc.prop(r, "Transparency")).unwrap_or(0.0);
+    let light_transparency = raw_transparency;
     // Reflectance mixes in the sky's reflection (fs_part, round 26).
-    let reflectance = f32_of(doc.prop(r, "Reflectance")).unwrap_or(0.0).clamp(0.0, 1.0);
-    let raw_material_id = enum_u32(doc.prop(r, "Material")).unwrap_or(256);
+    let reflectance = f32_ref(props.get(&k.reflectance)).unwrap_or(0.0).clamp(0.0, 1.0);
+    let raw_material_id = enum_u32_ref(props.get(&k.material)).unwrap_or(256);
     let class = inst.class.as_str();
     // When a Part has a SpecialMesh with MeshType == FileMesh (5) and empty
     // TextureId, or MeshType == Head (0), force SmoothPlastic (272) and skip
@@ -1589,7 +2708,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             let Some(ch) = doc.dom.get_by_ref(*c) else {
                 return false;
             };
-            if ch.class != "SpecialMesh" {
+            if !matches!(ch.class.as_str(), "SpecialMesh" | "FileMesh") {
                 return false;
             }
             let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
@@ -1608,18 +2727,29 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // transparent texels show the body Color (skin). Humanoid character body
     // parts with default Plastic (256) also render smooth (SmoothPlastic 272)
     // in Roblox rather than showing the 2022 Plastic stipple normal map.
-    let in_humanoid = doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
-        m.children()
+    //
+    // Guard the parent sibling scan behind character-part name/FaceControls
+    // checks (and reuse `parent_has_humanoid` from `Scene::rebuild` when
+    // available) so plain Parts in large 10k-part Folders never go O(N^2).
+    let has_clothing_role = rustudio_core::assets::clothing_role(&inst.name).is_some();
+    let is_head_name = inst.name == "Head";
+    let has_face_controls = class == "MeshPart"
+        && inst
+            .children()
             .iter()
-            .any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
-    });
-    let character_part = rustudio_core::assets::clothing_role(&inst.name).is_some()
-        || (inst.name == "Head" && in_humanoid)
-        || (class == "MeshPart"
-            && inst
-                .children()
-                .iter()
-                .any(|c| doc.class_of(*c).is_some_and(|k| k == "FaceControls")));
+            .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "FaceControls"));
+    let in_humanoid = if has_clothing_role || is_head_name || has_face_controls {
+        parent_has_humanoid.unwrap_or_else(|| {
+            doc.dom.get_by_ref(inst.parent()).is_some_and(|m| {
+                m.children()
+                    .iter()
+                    .any(|c| doc.dom.get_by_ref(*c).is_some_and(|ch| ch.class == "Humanoid"))
+            })
+        })
+    } else {
+        false
+    };
+    let character_part = has_clothing_role || (is_head_name && in_humanoid) || has_face_controls;
     let material_id =
         if (special_mesh_smooth_plastic && !matches!(raw_material_id, 288 | 1568 | 1584))
             || (character_part && in_humanoid && raw_material_id == 256)
@@ -1628,11 +2758,12 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         } else {
             raw_material_id
         };
+    let part_class = doc::is_a(class, "Part");
     let mut mesh = match class {
         "WedgePart" => MeshKind::Wedge,
         "CornerWedgePart" => MeshKind::CornerWedge,
         // Part.Shape (Part and its subclasses such as SpawnLocation, Seat).
-        _ if doc::is_a(class, "Part") => match enum_u32(doc.prop(r, "Shape")) {
+        _ if part_class => match enum_u32_ref(props.get(&k.shape)) {
             Some(0) => MeshKind::Ball,
             Some(2) => MeshKind::Cylinder,
             Some(3) => MeshKind::Wedge,
@@ -1645,7 +2776,6 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         class,
         "MeshPart" | "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
     );
-    let part_class = doc::is_a(class, "Part");
     let mut draw_size = size;
     // Extra rotation of the drawn shape (vertical cylinders) and mesh Offset.
     let mut draw_rot = Mat3::IDENTITY;
@@ -1666,24 +2796,11 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     // has an active SurfaceAppearance, overriding Material (Neon / Glass /
     // ForceField) and using the part's raw Color in VARYING2 without the
     // untextured material table's fallback_albedo darkening.
+    let use_2022 = ms_cache.map_or_else(|| use_2022_materials(doc), |c| c.use_2022);
     let albedo = if has_active_sa {
         [1.0; 3]
     } else {
-        crate::matpack::fallback_albedo(material_id, use_2022_materials(doc))
-    };
-    let material = if has_active_sa {
-        0.0
-    } else {
-        match material_id {
-            288 => 1.0,  // Neon
-            272 => 2.0,  // SmoothPlastic
-            1568 => 3.0, // Glass
-            1584 => {
-                alpha *= 0.5; // ForceField
-                3.0
-            }
-            _ => 0.0,
-        }
+        crate::matpack::fallback_albedo(material_id, use_2022)
     };
     let mesh_kind = if character_part {
         crate::render::TexMode::Over
@@ -1702,10 +2819,14 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     }
     // A MaterialVariant's ColorMap covers every face, tiled every StudsPerTile,
     // except when a SurfaceAppearance or MeshPart TextureID owns the surface.
+    let mv_ref = match ms_cache {
+        Some(c) => c.variant_ref(inst, material_id),
+        None => material_variant_ref(doc, r, material_id),
+    };
     let variant = if has_active_sa || texture_id.is_some() || special_mesh_smooth_plastic {
         None
     } else {
-        material_variant(doc, r, material_id)
+        mv_ref.and_then(|v| material_variant_from_ref(doc, v))
     };
     let has_variant = variant.is_some();
     if let Some((map, studs)) = variant {
@@ -1830,7 +2951,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             model.children().iter().any(|c| doc.class_of(*c).is_some_and(|k| k == "Humanoid"))
         })
         && !inst.children().iter().any(|c| {
-            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "BlockMesh" | "CylinderMesh"))
+            doc.class_of(*c).is_some_and(|k| matches!(k.as_str(), "SpecialMesh" | "FileMesh" | "BlockMesh" | "CylinderMesh"))
         })
     {
         if let Some(id) = builtin.and_then(|name| studio_avatar_mesh(&format!("meshes/{name}.mesh"))) {
@@ -1861,7 +2982,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         };
         if !(class == "MeshPart" || class.ends_with("Operation")) {
             match child.class.as_str() {
-                "SpecialMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
+                "SpecialMesh" | "FileMesh" => light_special = Some(enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5)),
                 "BlockMesh" => light_legacy = Some(false),
                 "CylinderMesh" => light_legacy = Some(true),
                 _ => {}
@@ -1873,6 +2994,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
                 | "Texture"
                 | "SurfaceAppearance"
                 | "SpecialMesh"
+                | "FileMesh"
                 | "BlockMesh"
                 | "CylinderMesh"
         ) {
@@ -1897,7 +3019,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             } else {
                 mesh = MeshKind::Block;
             }
-        } else if child.class == "SpecialMesh" {
+        } else if matches!(child.class.as_str(), "SpecialMesh" | "FileMesh") {
             let scale = vec3_of(doc.prop(*c, "Scale")).unwrap_or(Vec3::ONE);
             let mesh_type = enum_u32(doc.prop(*c, "MeshType")).unwrap_or(5);
             if mesh_type != 5 {
@@ -1982,6 +3104,30 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             }
         }
     }
+    // A nonempty MeshPart or
+    // file mesh texture selects FlatOpaque/FlatTransparent before the base
+    // material. Resolve this after SpecialMesh, even while the image loads.
+    // ForceField uses its texture as a pulse mask instead.
+    let flat_texture = !has_active_sa && texture_id.is_some() && material_id != 1584;
+    // Studio ignores texel alpha through 1% effective transparency. Keep
+    // pass selection and the fragment shader on the same side of that edge.
+    if flat_texture && transparency < mech::MESH_TEXTURE_BLEND_THRESHOLD {
+        alpha = 1.0;
+    }
+    let material = if has_active_sa || flat_texture {
+        0.0
+    } else {
+        match material_id {
+            288 => 1.0,  // Neon
+            272 => 2.0,  // SmoothPlastic
+            1568 => 3.0, // Glass
+            1584 => {
+                alpha *= 0.5; // ForceField
+                3.0
+            }
+            _ => 0.0,
+        }
+    };
     if rustudio_core::assets::clothing_role(&inst.name).is_some() {
         if let Some(model) = doc.dom.get_by_ref(inst.parent()) {
             deps.extend(model.children().iter().copied().filter(|c| {
@@ -2018,7 +3164,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
     if placeholder {
         mesh = MeshKind::Block;
     }
-    let cast_shadow = !matches!(doc.prop(r, "CastShadow"), Some(Variant::Bool(false)));
+    let cast_shadow = !matches!(props.get(&k.cast_shadow), Some(Variant::Bool(false)));
     // MeshParts and unions: Studio fills a blob per convex piece of their
     // physics (record type 9); the viewport supplies cached convex-piece
     // bounds, with the part box as a fallback (lightgrid.rs Kind::Mesh).
@@ -2031,7 +3177,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             let shape = match class {
                 "WedgePart" => MeshKind::Wedge,
                 "CornerWedgePart" => MeshKind::CornerWedge,
-                _ if part_class => match enum_u32(doc.prop(r, "Shape")) {
+                _ if part_class => match enum_u32_ref(props.get(&k.shape)) {
                     Some(0) => MeshKind::Ball,
                     Some(2) => MeshKind::Cylinder,
                     Some(3) => MeshKind::Wedge,
@@ -2048,19 +3194,19 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             let t = if class == "TrussPart" { light_transparency * 0.25 + 0.75 } else { light_transparency };
             crate::lightgrid::Prim::new(kind, size, &xf, t)
         });
-    let locked = matches!(doc.prop(r, "Locked"), Some(Variant::Bool(true)));
+    let locked = matches!(props.get(&k.locked), Some(Variant::Bool(true)));
     // Only the Plastic shader samples StudsMapTexture. SmoothPlastic and
     // textured material shaders do not (DefaultUnifiedPlasticFS vs Flat/Detiled).
     // This applies to both built-in material tables.
     let surfaces = if part_class
         && mesh == MeshKind::Block
         && material_id == 256
-        && material_variant(doc, r, material_id).is_none()
+        && mv_ref.and_then(|v| material_variant_from_ref(doc, v)).is_none()
         && !placeholder
         && mesh_asset.is_none()
         && draw_size == size
     {
-        surfaces_of(doc, r)
+        surfaces_of(inst)
     } else {
         0
     };
@@ -2097,7 +3243,11 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
         r15_look,
         locked,
         variant: has_variant,
-        variant_pack: if has_variant { material_variant_pack(doc, r, material_id) } else { None },
+        variant_pack: if has_variant {
+            mv_ref.and_then(|v| material_variant_pack_from_ref(doc, v))
+        } else {
+            None
+        },
         decal_size: if head_mesh || legacy_shape { draw_size } else { size },
         decal_offset: if legacy_shape { draw_offset } else { Vec3::ZERO },
         // A skinned MeshPart redraws when a Bone or its FaceControls changes (skin.rs).
@@ -2126,7 +3276,7 @@ pub fn part_draw(doc: &Document, inst: &Instance) -> Option<ScenePart> {
             mesh,
             material,
             placeholder,
-            reflectance,
+            reflectance: if flat_texture { 0.0 } else { reflectance },
             custom_mesh: None,
             texture: None,
             tex_mode: crate::render::TexMode::None,
@@ -2184,12 +3334,34 @@ pub fn decal_face_of(n: Vec3) -> Option<u32> {
 }
 
 pub fn grid_lines(out: &mut Vec<LineVertex>, step: f32) {
-    let ext = mech::GRID_EXTENT;
-    let step = if step > 0.0 { step } else { mech::GRID_SPACING };
-    let n = (ext / step) as i32;
+    grid_lines_at(out, step, [0.0, 0.0]);
+}
+
+/// Editor ground grid centered near `center_xz` (snapped to the 4-step major
+/// interval) so the grid remains visible when flying far from the origin.
+pub fn grid_lines_at(out: &mut Vec<LineVertex>, step: f32, center_xz: [f32; 2]) {
+    let ext = mech::GRID_EXTENT as f64;
+    let step_d = if step > 0.0 { step as f64 } else { mech::GRID_SPACING as f64 };
+    let n = (ext / step_d) as i32;
+    let major_step = 4.0 * step_d;
+    let cx = if center_xz[0].is_finite() {
+        (center_xz[0] as f64 / major_step).round() * major_step
+    } else {
+        0.0
+    };
+    let cz = if center_xz[1].is_finite() {
+        (center_xz[1] as f64 / major_step).round() * major_step
+    } else {
+        0.0
+    };
     let y = 0.1;
+    let min_x = (cx - ext) as f32;
+    let max_x = (cx + ext) as f32;
+    let min_z = (cz - ext) as f32;
+    let max_z = (cz + ext) as f32;
     for i in -n..=n {
-        let t = i as f32 * step;
+        let tx = (cx + i as f64 * step_d) as f32;
+        let tz = (cz + i as f64 * step_d) as f32;
         let major = i % 4 == 0;
         let c = if major {
             Vec4::new(1.0, 1.0, 1.0, 0.32)
@@ -2197,8 +3369,8 @@ pub fn grid_lines(out: &mut Vec<LineVertex>, step: f32) {
             Vec4::new(1.0, 1.0, 1.0, 0.14)
         };
         for (a, b) in [
-            (Vec3::new(t, y, -ext), Vec3::new(t, y, ext)),
-            (Vec3::new(-ext, y, t), Vec3::new(ext, y, t)),
+            (Vec3::new(tx, y, min_z), Vec3::new(tx, y, max_z)),
+            (Vec3::new(min_x, y, tz), Vec3::new(max_x, y, tz)),
         ] {
             out.push(LineVertex {
                 pos: a.to_array(),
@@ -2262,6 +3434,64 @@ mod tint_tests {
         let changes = scene.take_changes();
         assert!(changes.full, "toggling MaterialService.Use2022Materials must trigger full scene rebuild");
         assert!(scene.terrain_dirty, "toggling MaterialService.Use2022Materials must mark terrain dirty");
+    }
+
+    #[test]
+    fn mesh_texture_selects_flat_shader_before_base_material() {
+        use rbx_dom_weak::types::{Content, ContentId, Enum};
+        let mesh = |material| InstanceBuilder::new("MeshPart")
+            .with_property("MeshId", ContentId::from("rbxassetid://1"))
+            .with_property("Material", Enum::from_u32(material))
+            .with_property("Reflectance", 1.0f32);
+        let draw = |part: InstanceBuilder| {
+            let r = part.referent();
+            let doc = Document::from_play_dom(WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(part)), "texture".into());
+            part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap().draw
+        };
+
+        for id in [288, 1568, 272, 256] {
+            let p = draw(mesh(id).with_property("TextureContent", Content::from_uri("rbxassetid://2")));
+            assert_eq!(p.material_id, id);
+            assert_eq!(p.material, 0.0);
+            assert_eq!(p.reflectance, 0.0);
+        }
+        let textured = |id| mesh(id).with_property("TextureID", ContentId::from("rbxassetid://2"));
+        assert_eq!(draw(textured(288)).material, 0.0);
+        assert_eq!(draw(textured(1584)).alpha, 0.5);
+        assert_eq!(draw(mesh(1568)).material, 3.0);
+        let decal = InstanceBuilder::new("Decal").with_property("Texture", ContentId::from("rbxassetid://3"));
+        let plain = mesh(288).with_property("TextureID", ContentId::from("")).with_child(decal);
+        assert_eq!(draw(plain).material, 1.0);
+
+        // Studio 0.750 rounds the effective f32 value for 0.01 just below 0.01.
+        for (t, local, opaque) in [(0.01f32, 0.0f32, true), (0.010001, 0.0, false),
+                                   (0.0, 0.01, true), (0.005, 0.005, true), (0.005, 0.01, false)] {
+            let p = draw(textured(288).with_property("Transparency", t)
+                .with_property("LocalTransparencyModifier", local));
+            assert_eq!(p.alpha == 1.0, opaque, "T={t}, LTM={local}");
+            assert_eq!(p.material, 0.0);
+        }
+    }
+
+    #[test]
+    fn legacy_file_mesh_texture_suppresses_neon_emission() {
+        use rbx_dom_weak::types::{ContentId, Enum};
+        for class in ["SpecialMesh", "FileMesh"] {
+            let mut mesh = InstanceBuilder::new(class)
+                .with_property("MeshId", ContentId::from("rbxassetid://1"))
+                .with_property("TextureId", ContentId::from("rbxassetid://2"));
+            if class == "SpecialMesh" {
+                mesh = mesh.with_property("MeshType", Enum::from_u32(5));
+            }
+            let part = InstanceBuilder::new("Part").with_property("Material", Enum::from_u32(288)).with_child(mesh);
+            let r = part.referent();
+            let doc = Document::from_play_dom(WeakDom::new(
+                InstanceBuilder::new("DataModel").with_child(part)), "texture".into());
+            let p = part_draw(&doc, doc.dom.get_by_ref(r).unwrap()).unwrap();
+            assert_eq!(p.texture_id.as_deref(), Some("rbxassetid://2"));
+            assert_eq!(p.draw.material, 0.0);
+        }
     }
 
     #[test]
@@ -2407,6 +3637,18 @@ fn studio_avatar_mesh(rel: &str) -> Option<String> {
 mod tests {
     use super::*;
     use rbx_dom_weak::InstanceBuilder;
+
+    #[test]
+    fn scripted_part_uses_constructor_surfaces_until_overridden() {
+        let mut doc = Document::new_place();
+        let root = doc.default_parent();
+        let part = doc.insert(root, InstanceBuilder::new("Part"));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(part).unwrap()), (1 << 3) | (3 << 12));
+        let smooth = doc.insert(root, InstanceBuilder::new("Part")
+            .with_property("TopSurface", rbx_dom_weak::types::Enum::from_u32(0))
+            .with_property("BottomSurface", rbx_dom_weak::types::Enum::from_u32(0)));
+        assert_eq!(surfaces_of(doc.dom.get_by_ref(smooth).unwrap()), 0);
+    }
 
     #[test]
     fn viewport_scene_handles_a_frame_removed_since_gui_draw() {
@@ -2946,5 +4188,273 @@ mod tests {
         for (a, b) in lp1.rot.iter().zip(&want.rot) {
             assert!((a - b).abs() < 1e-4, "light prim rot stayed stale: {:?} vs {:?}", lp1.rot, want.rot);
         }
+    }
+
+    #[test]
+    fn dynamic_bvh_refits_only_valid_unchanged_membership() {
+        let mut bvh = PartBvhCache::default();
+        let count = BVH_DYNAMIC_MINI_THRESHOLD as u32 + 10;
+        for i in 0..=count {
+            let lo = Vec3::X * i as f32;
+            bvh.part_bounds.push((lo, lo + Vec3::ONE));
+            bvh.dynamic_pos.push(u32::MAX);
+        }
+        for i in 0..count {
+            bvh.dynamic.push(i);
+            bvh.dynamic_pos[i as usize] = i;
+        }
+        bvh.refresh_dynamic();
+        for (lo, hi) in &mut bvh.part_bounds {
+            *lo += Vec3::Y;
+            *hi += Vec3::Y;
+        }
+        assert!(bvh.refit_dynamic());
+        assert_eq!(bvh.dynamic_nodes[0].min, Vec3::Y);
+        // Replace a member without changing the length. Reusing this
+        // partition would miss the new part and double-visit the old one.
+        bvh.remove_from_dynamic(0);
+        bvh.dynamic_pos[count as usize] = bvh.dynamic.len() as u32;
+        bvh.dynamic.push(count);
+        bvh.refresh_dynamic();
+        assert!(!bvh.dynamic_order.contains(&0));
+        assert!(bvh.dynamic_order.contains(&count));
+        let former = bvh.part_bounds[1];
+        bvh.part_bounds[1] = INVALID_AABB;
+        bvh.refresh_dynamic();
+        assert!(!bvh.dynamic_order.contains(&1));
+        bvh.part_bounds[1] = former;
+        bvh.refresh_dynamic();
+        assert!(bvh.dynamic_order.contains(&1));
+        bvh.part_bounds[1] = (Vec3::splat(2000.0), Vec3::splat(2001.0));
+        assert!(!bvh.refit_dynamic(), "large motion should trigger repartitioning");
+        bvh.refresh_dynamic();
+        assert_eq!(bvh.dynamic_nodes[0].max, Vec3::splat(2001.0));
+    }
+
+    #[test]
+    fn incremental_bvh_avoids_rebuild_and_matches_linear_scan_under_moves_inserts_and_removes() {
+        use rbx_dom_weak::types::{CFrame, Color3, Matrix3, Vector3};
+        use rustudio_core::math::Ray;
+
+        let mut seed = 0xfeed_face_cafe_babeu64;
+        let mut next_u32 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+        let mut next_f32 = || next_u32() as f32 / (u32::MAX as f32);
+        let mut range = |lo: f32, hi: f32| lo + (hi - lo) * next_f32();
+        let make_cf = |pos: Vec3, yaw: f32, pitch: f32, roll: f32| {
+            let rot = Mat3::from_euler(glam::EulerRot::YXZ, yaw, pitch, roll);
+            Variant::CFrame(CFrame::new(
+                Vector3::new(pos.x, pos.y, pos.z),
+                Matrix3::new(
+                    Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
+                    Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
+                    Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
+                ),
+            ))
+        };
+
+        let mut doc = Document::new_place();
+        let ws = doc.default_parent();
+        let mut refs: Vec<Ref> = Vec::with_capacity(400);
+        for _ in 0..400 {
+            let pos = Vec3::new(range(-80.0, 80.0), range(-40.0, 40.0), range(-80.0, 80.0));
+            let size = Vec3::new(range(0.5, 10.0), range(0.5, 10.0), range(0.5, 10.0));
+            let r = doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(size.x, size.y, size.z))
+                    .with_property("CFrame", make_cf(pos, range(0.0, 6.28), range(-1.4, 1.4), range(0.0, 6.28))),
+            );
+            refs.push(r);
+        }
+
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+
+        let verify = |scene: &Scene, tag: &str, seed_val: u64| {
+            let mut s = seed_val;
+            let mut nu = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s >> 32) as u32
+            };
+            let mut rf = |lo: f32, hi: f32| lo + (hi - lo) * (nu() as f32 / u32::MAX as f32);
+
+            // 1. Verify raycast_candidates against linear scan + no duplicate visits.
+            for _ in 0..80 {
+                let origin = Vec3::new(rf(-95.0, 95.0), rf(-45.0, 45.0), rf(-95.0, 95.0));
+                let target = Vec3::new(rf(-55.0, 55.0), rf(-25.0, 25.0), rf(-55.0, 55.0));
+                let dir = (target - origin).normalize_or(Vec3::Z);
+                let ray = Ray { origin, dir };
+                let mut lin_best: Option<(f32, Ref)> = None;
+                for sp in &scene.parts {
+                    if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                        if t >= 0.0 && lin_best.is_none_or(|(bt, _)| t < bt) {
+                            lin_best = Some((t, sp.r));
+                        }
+                    }
+                }
+                let mut bvh_best: Option<(f32, Ref)> = None;
+                let mut seen: HashSet<usize> = HashSet::new();
+                scene.raycast_candidates(origin, dir, f32::INFINITY, |idx, sp, cur_max| {
+                    assert!(seen.insert(idx), "{tag}: duplicate ray visit idx={idx}");
+                    assert_eq!(scene.parts[idx].r, sp.r);
+                    if let Some(t) = ray.hit_obb(&sp.xf, sp.size) {
+                        if t >= 0.0 && t <= cur_max && bvh_best.is_none_or(|(bt, _)| t < bt) {
+                            bvh_best = Some((t, sp.r));
+                            return t;
+                        }
+                    }
+                    cur_max
+                });
+                match (lin_best, bvh_best) {
+                    (None, None) => {}
+                    (Some((lt, _)), Some((bt, _))) => {
+                        assert!((lt - bt).abs() < 1e-4, "{tag}: ray t mismatch linear={lt} bvh={bt}");
+                    }
+                    (l, b) => panic!("{tag}: ray hit mismatch linear={l:?} bvh={b:?}"),
+                }
+            }
+
+            // 2. Verify query_aabb against linear scan + no duplicate visits.
+            for _ in 0..60 {
+                let c = Vec3::new(rf(-70.0, 70.0), rf(-35.0, 35.0), rf(-70.0, 70.0));
+                let h = Vec3::new(rf(1.0, 20.0), rf(1.0, 15.0), rf(1.0, 20.0));
+                let (qmin, qmax) = (c - h, c + h);
+                let mut linear_hits: HashSet<Ref> = HashSet::new();
+                for sp in &scene.parts {
+                    let (lo, hi) = padded_part_aabb(sp);
+                    if aabb_valid(lo, hi) && aabb_overlaps(qmin, qmax, lo, hi) {
+                        linear_hits.insert(sp.r);
+                    }
+                }
+                let mut bvh_hits: HashSet<Ref> = HashSet::new();
+                scene.query_aabb(qmin, qmax, |idx, sp| {
+                    assert_eq!(scene.parts[idx].r, sp.r);
+                    assert!(bvh_hits.insert(sp.r), "{tag}: duplicate aabb visit {:?}", sp.r);
+                    true
+                });
+                assert_eq!(bvh_hits, linear_hits, "{tag}: query_aabb mismatch");
+            }
+        };
+
+        // Initial build.
+        verify(&scene, "initial", 1);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+
+        // Phase 1: Repeatedly move 12 parts (<= BVH_DYNAMIC_MINI_THRESHOLD) — like dragging a rig!
+        for step in 0..5 {
+            for &r in &refs[..12] {
+                let pos = Vec3::new(range(-70.0, 70.0), range(-30.0, 30.0), range(-70.0, 70.0));
+                doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, range(0.0, 6.28), 0.0, 0.0));
+            }
+            scene.sync(&mut doc);
+            verify(&scene, "small_drag", 100 + step);
+            assert_eq!(scene.bvh_rebuild_count(), 1, "dragging 12 parts must not rebuild static BVH");
+        }
+
+        // Phase 2: Move 60 parts (> BVH_DYNAMIC_MINI_THRESHOLD) to exercise the mini-BVH overlay.
+        for &r in &refs[..60] {
+            let pos = Vec3::new(range(-70.0, 70.0), range(-30.0, 30.0), range(-70.0, 70.0));
+            doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, 0.5, 0.2, 0.1));
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "large_drag_mini_bvh", 200);
+        assert_eq!(scene.bvh_rebuild_count(), 1, "moving 60 parts must not rebuild static BVH");
+
+        // A coherent move should refit the existing partition. Compare
+        // traversal against the live parts, including the new bounds.
+        let order = scene.bvh.borrow().dynamic_order.clone();
+        assert!(order.len() > BVH_DYNAMIC_MINI_THRESHOLD);
+        for &r in &refs[..60] {
+            let pos = doc::xform_of(&doc, r).unwrap().pos + Vec3::new(3.0, -5.0, 8.0);
+            doc.set_prop_live(r, rbx_dom_weak::ustr("CFrame"), make_cf(pos, 0.5, 0.2, 0.1));
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "refit_mini_bvh", 201);
+        assert_eq!(scene.bvh.borrow().dynamic_order, order);
+
+        // Phase 3: Color-only update (no AABB change), size update, swap-removes (middle + last + dynamic),
+        // and inserting brand-new parts into freed tail slots.
+        doc.set_prop_live(refs[200], rbx_dom_weak::ustr("Color"), Variant::Color3(Color3::new(1.0, 0.2, 0.3)));
+        doc.set_prop_live(refs[201], rbx_dom_weak::ustr("Size"), Variant::Vector3(Vector3::new(18.0, 3.0, 9.0)));
+        let to_remove = vec![refs[5], refs[150], refs[399], refs[398], refs[10]];
+        assert_eq!(doc.remove(&to_remove), to_remove.len());
+        scene.sync(&mut doc);
+        verify(&scene, "after_mixed_removes", 300);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+
+        // Push brand-new parts (reusing indices that previously belonged to removed static parts).
+        for _ in 0..10 {
+            let pos = Vec3::new(range(-60.0, 60.0), range(-20.0, 20.0), range(-60.0, 60.0));
+            doc.insert(
+                ws,
+                InstanceBuilder::new("Part")
+                    .with_property("Size", Vector3::new(4.0, 4.0, 4.0))
+                    .with_property("CFrame", make_cf(pos, 0.0, 0.0, 0.0)),
+            );
+        }
+        scene.sync(&mut doc);
+        verify(&scene, "after_repush", 400);
+        assert_eq!(scene.bvh_rebuild_count(), 1);
+    }
+
+    #[test]
+    fn visual_pose_moves_scene_without_mutating_dom_or_team_create() {
+        let mut doc = Document::empty();
+        let ws = doc.insert(doc.dom.root_ref(), InstanceBuilder::new("Workspace"));
+        let rest_xf = Xform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            rot: Mat3::IDENTITY,
+        };
+        let part = doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+                .with_property("CFrame", Variant::CFrame(rest_xf.to_cframe())),
+        );
+        let mut scene = Scene::default();
+        scene.sync(&mut doc);
+        let _ = scene.take_changes();
+        let _ = doc.marks_for(doc::Reader::TeamCreate);
+        let place_rev_before = doc.place_revision;
+
+        // Pose visually (matching Studio's Animator::stepAnimations + BasePart::notifyVisuallyMoved).
+        let posed_xf = Xform {
+            pos: Vec3::new(10.0, 20.0, 30.0),
+            rot: Mat3::from_rotation_y(0.75),
+        };
+        doc.set_visual_part_cframe(part, posed_xf);
+
+        // Serialized DOM CFrame, place_revision, and Team Create journal stay untouched!
+        assert_eq!(doc.place_revision, place_rev_before);
+        match doc.marks_for(doc::Reader::TeamCreate) {
+            doc::Marks::Some(m) => assert!(m.is_empty(), "visual pose must not emit Team Create marks: {m:?}"),
+            doc::Marks::All => panic!("unexpected Marks::All"),
+        }
+        let dom_cf = match doc.prop(part, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("unexpected DOM CFrame: {other:?}"),
+        };
+        assert!(dom_cf.pos.abs_diff_eq(rest_xf.pos, 1e-5));
+
+        // Local viewport Scene & xform_of immediately reflect the posed transform!
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.moved.contains(&part));
+        assert!(scene.get(part).unwrap().xf.pos.abs_diff_eq(posed_xf.pos, 1e-4));
+
+        // Clearing visual pose immediately snaps Scene back to untouched DOM rest pose!
+        doc.clear_all_visual_poses();
+        assert_eq!(doc.place_revision, place_rev_before);
+        scene.sync(&mut doc);
+        let changes = scene.take_changes();
+        assert!(changes.moved.contains(&part));
+        assert!(scene.get(part).unwrap().xf.pos.abs_diff_eq(rest_xf.pos, 1e-4));
     }
 }

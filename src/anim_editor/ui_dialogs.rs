@@ -36,6 +36,7 @@ pub enum DialogOutcome {
     FetchExistingAnimations {
         group_id: Option<u64>,
     },
+    ImportFromRoblox(u64),
     SubmitPublishToRoblox {
         title: String,
         description: String,
@@ -51,16 +52,16 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0.0, theme.background);
 
+    use super::surfaces as form;
+    let width = (rect.width() - 28.).clamp(220., 420.);
     if state.rig_cache.root_ref.is_none() {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-            ui.centered_and_justified(|ui| {
-                ui.label(
-                    RichText::new(
-                        "Select a rig to animate or create a new rig by selecting Rig Builder under the Avatar tab",
-                    )
-                    .size(theme.font_size_dialog)
-                    .color(theme.start_screen_text),
-                );
+            form::style(ui);
+            ui.vertical_centered(|ui| {
+                ui.add_space(((rect.height() - 84.) * 0.5).max(0.));
+                form::badge(ui, "body-scan", theme.accent, 32.);
+                ui.label(RichText::new("Select a rig to animate").size(15.).strong());
+                ui.weak("Choose a model in Explorer or open Rig Builder in the Avatar tab.");
             });
         });
         return None;
@@ -71,61 +72,47 @@ pub fn show_start_screen(ui: &mut Ui, state: &mut EditorState, theme: &AceTheme)
         d.get_temp::<String>(name_id)
             .unwrap_or_else(|| DEFAULT_ANIMATION_NAME.to_string())
     });
-
     let mut created: Option<String> = None;
-
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        ui.vertical_centered(|ui| {
-            let pad_top = ((rect.height() - 110.0) * 0.5).max(12.0);
-            ui.add_space(pad_top);
-
-            ui.label(
-                RichText::new(format!("Rig: {}", state.rig_cache.root_name))
-                    .size(theme.font_size_dialog_header)
-                    .color(theme.bright_text)
-                    .strong(),
-            );
-            ui.add_space(8.0);
-
+    let area =
+        egui::Rect::from_center_size(rect.center(), Vec2::new(width, rect.height().min(138.)));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+        form::style(ui);
+        form::card(ui).show(ui, |ui| {
+            ui.set_width(width - 26.);
             ui.horizontal(|ui| {
-                let row_w = 340.0_f32.min(rect.width() - 24.0);
-                let left_margin = ((rect.width() - row_w) * 0.5).max(0.0);
-                ui.add_space(left_margin);
-                ui.label(
-                    RichText::new("Animation Name:")
-                        .size(theme.font_size_dialog)
-                        .color(theme.start_screen_text),
+                form::icon(ui, "keyframes", 19., theme.accent);
+                ui.label(RichText::new("New animation").strong().size(15.));
+                ui.add(
+                    egui::Label::new(RichText::new(&state.rig_cache.root_name).weak()).truncate(),
                 );
-                let edit = ui.add(
+            });
+            ui.horizontal(|ui| {
+                let edit = ui.add_sized(
+                    [(ui.available_width() - 104.).max(80.), 30.],
                     egui::TextEdit::singleline(&mut clip_name)
-                        .desired_width((row_w - 130.0).max(100.0)),
+                        .vertical_align(Align::Center)
+                        .hint_text("Animation name"),
                 );
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let trimmed = clip_name.trim().to_string();
-                    if !trimmed.is_empty() {
-                        created = Some(trimmed);
-                    }
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let name = clip_name.trim();
+                let clicked = ui
+                    .add_enabled_ui(!name.is_empty(), |ui| form::primary(ui, "Create"))
+                    .inner
+                    .clicked();
+                if (clicked || enter) && !name.is_empty() {
+                    created = Some(name.to_string());
                 }
             });
-
-            ui.add_space(10.0);
-
-            let can_create = !clip_name.trim().is_empty();
-            if ui
-                .add_enabled(
-                    can_create,
-                    egui::Button::new(
-                        RichText::new("Create")
-                            .size(theme.font_size_dialog)
-                            .color(theme.accent_text),
-                    )
-                    .fill(theme.accent)
-                    .min_size(Vec2::new(100.0, 26.0)),
-                )
-                .clicked()
-            {
-                created = Some(clip_name.trim().to_string());
-            }
+            ui.add_space(2.);
+            ui.horizontal(|ui| {
+                if ui.button("Import from Roblox...").clicked() {
+                    state.active_dialog = ActiveDialog::ImportFromRoblox {
+                        asset_id_text: String::new(),
+                        error: None,
+                        loading: false,
+                    };
+                }
+            });
         });
     });
 
@@ -215,11 +202,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::OverwriteConfirm { name, .. } => {
             egui::Window::new("Overwrite Animation")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(360.0, 120.0))
                 .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
                     ui.label(
                         RichText::new(format!(
                             "An animation named \"{name}\" already exists. Overwrite it?"
@@ -406,11 +397,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::PromoteToCurves => {
             egui::Window::new("Promote to Curves")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(340.0, 180.0))
                 .show(ctx, |ui| {
+                crate::anim_editor::surfaces::style(ui);
                     ui.label(
                         RichText::new(
                             "Promoting this animation to curves will convert all tracks into curve channels.\n\nCurve animations cannot be downgraded back to a KeyframeSequence.",
@@ -444,11 +439,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::ReduceKeyframes(rk) => {
             egui::Window::new("Optimize Keyframes")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(400.0, 120.0))
                 .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
                     let total = rk.prioritized_ticks.len().max(rk.initial_keyframes);
                     let max_slider = total.max(3);
                     let min_slider = 2usize;
@@ -519,11 +518,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::RigErrors { title, issues } => {
             egui::Window::new(title.as_str())
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(420.0, 220.0))
                 .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
                     egui::ScrollArea::vertical()
                         .max_height(155.0)
                         .show(ui, |ui| {
@@ -569,11 +572,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::ImportSettings(imp) => {
             egui::Window::new("Import Animation Settings")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(480.0, 250.0))
                 .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
                     egui::Grid::new("ace_import_settings_grid")
                         .num_columns(2)
                         .spacing(Vec2::new(12.0, 10.0))
@@ -677,11 +684,15 @@ pub fn show_active_dialog(
 
         ActiveDialog::Migration { items } => {
             egui::Window::new("Migrate Animation Clips")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(600.0, 280.0))
                 .show(ctx, |ui| {
+                crate::anim_editor::surfaces::style(ui);
                     ui.label(
                         RichText::new(
                             "The Animation Clip Editor now stores animations in ServerStorage. The following animations have been found attached to your rig and should either be deleted or migrated to the new location.",
@@ -773,25 +784,94 @@ pub fn show_active_dialog(
         ActiveDialog::ImportFromRoblox {
             asset_id_text,
             error,
+            loading,
         } => {
-            show_text_entry_window(
-                ctx,
-                "Import from Roblox",
-                "Enter an Animation Asset ID:",
-                "Asset ID",
-                asset_id_text,
-                error,
-                "Import",
-                theme,
-                &mut |submitted| {
-                    if submitted.trim().parse::<u64>().is_ok() {
-                        Ok(())
-                    } else {
-                        Err("Enter a valid numeric Asset ID.".to_string())
+            if *loading {
+                ctx.request_repaint();
+            }
+            egui::Window::new("Import from Roblox")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .fixed_size(Vec2::new(390.0, 0.0))
+                .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
+                    ui.label(
+                        RichText::new("Enter a Roblox Animation ID, rbxassetid:// URI, or URL:")
+                            .color(theme.dialog_text),
+                    );
+                    ui.add_space(6.0);
+                    let resp = ui.add_enabled(
+                        !*loading,
+                        egui::TextEdit::singleline(asset_id_text)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("e.g. 507766388 or rbxassetid://507766388"),
+                    );
+                    let enter = !*loading
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if *loading {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Downloading animation from Roblox...")
+                                    .color(theme.dimmed_text),
+                            );
+                        });
+                    } else if let Some(err) = error.as_ref() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(err)
+                                .size(theme.font_size_dialog_sub)
+                                .color(theme.dialog_error_text),
+                        );
                     }
-                },
-                &mut close_dialog,
-            );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clicked = ui
+                                .add_enabled(
+                                    !*loading,
+                                    egui::Button::new(
+                                        RichText::new("Import").color(theme.accent_text),
+                                    )
+                                    .fill(theme.accent)
+                                    .min_size(Vec2::new(88.0, 26.0)),
+                                )
+                                .clicked();
+                            if clicked || enter {
+                                if let Some(id) =
+                                    crate::anim_editor::publish::parse_animation_asset_id(
+                                        asset_id_text,
+                                    )
+                                {
+                                    *error = None;
+                                    *loading = true;
+                                    outcome = DialogOutcome::ImportFromRoblox(id);
+                                } else {
+                                    *error = Some(
+                                        "Enter a valid numeric Animation ID, rbxassetid:// URI, or Roblox URL."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("Cancel")
+                                        .min_size(Vec2::new(80.0, 26.0)),
+                                )
+                                .clicked()
+                                || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            {
+                                close_dialog = true;
+                            }
+                        });
+                    });
+                });
         }
 
         ActiveDialog::PublishToRoblox(ref mut ps) => {
@@ -800,12 +880,16 @@ pub fn show_active_dialog(
 
         ActiveDialog::InProgress { text, cancellable } => {
             egui::Window::new("Please Wait")
+                .frame(crate::anim_editor::surfaces::window(ctx))
+                .order(egui::Order::Foreground)
+                .constrain_to(ctx.content_rect().shrink(8.0))
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .fixed_size(Vec2::new(320.0, 120.0))
                 .show(ctx, |ui| {
+                    crate::anim_editor::surfaces::style(ui);
                     ui.vertical_centered(|ui| {
                         ui.add_space(12.0);
                         ui.spinner();
@@ -847,12 +931,16 @@ fn show_publish_to_roblox_window(
 
     let mut open = true;
     egui::Window::new("Asset Configuration — Publish Animation")
+        .frame(crate::anim_editor::surfaces::window(ctx))
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .collapsible(false)
         .resizable(false)
         .open(&mut open)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(440.0, 0.0))
         .show(ctx, |ui| {
+                crate::anim_editor::surfaces::style(ui);
             ui.set_min_width(420.0);
 
             // Success view (mirrors Studio's Asset Configuration completion screen)
@@ -1219,11 +1307,15 @@ fn show_text_entry_window(
     close_dialog: &mut bool,
 ) {
     egui::Window::new(title)
+        .frame(crate::anim_editor::surfaces::window(ctx))
+        .order(egui::Order::Foreground)
+        .constrain_to(ctx.content_rect().shrink(8.0))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .fixed_size(Vec2::new(380.0, 130.0))
         .show(ctx, |ui| {
+            crate::anim_editor::surfaces::style(ui);
             if !prompt_text.trim().is_empty() {
                 ui.label(RichText::new(prompt_text).color(theme.dialog_text));
                 ui.add_space(6.0);

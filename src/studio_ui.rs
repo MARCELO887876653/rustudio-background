@@ -134,6 +134,7 @@ impl PlayClientOpenMode {
 }
 
 pub struct UiState {
+    pub(crate) space: crate::compact_layout::State,
     pub tab: RibbonTab,
     pub run_type: RunType,
     /// Number of clients to spawn when `run_type == RunType::ServerClients` (`0..=8`, default `2`).
@@ -199,6 +200,7 @@ pub struct UiState {
     pub check_updates_requested: bool,
     /// First-run / quick Setup Screen (theme, mobile/desktop layout, perf, haptics).
     pub setup_open: bool,
+    pub beta_features: Option<crate::beta_features::Dialog>,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
     /// File > Customize Shortcuts (src/shortcuts.rs).
@@ -247,6 +249,7 @@ fn default_ui_zoom() -> f32 {
 impl Default for UiState {
     fn default() -> Self {
         UiState {
+            space: Default::default(),
             tab: RibbonTab::Home,
             run_type: RunType::Test,
             server_client_count: 2,
@@ -283,6 +286,7 @@ impl Default for UiState {
             debug_report: Default::default(),
             check_updates_requested: false,
             setup_open: false,
+            beta_features: None,
             studio_settings: Default::default(),
             shortcuts: Default::default(),
             manage_addons: Default::default(),
@@ -345,15 +349,17 @@ fn load_recent() -> Vec<PathBuf> {
 
 /// Remembers an opened file or folder for File > Recent (newest first).
 /// Test runs (RUSTUDIO_NO_RECENT; the harness sets it) don't.
-pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) {
+/// Returns the displaced entry so its cached preview can be discarded.
+pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
-        return;
+        return None;
     }
     let p = p.to_path_buf();
     ui.recent.retain(|r| *r != p);
     ui.recent.insert(0, p);
-    ui.recent.truncate(10);
+    let evicted = (ui.recent.len() > 10).then(|| ui.recent.remove(10));
     save_recent(ui);
+    evicted
 }
 
 /// Writes File > Recent (the Start Page's Remove from Recent too).
@@ -392,6 +398,7 @@ pub const FILE: &[M] = &[
     I("Import Roblox Model", "", "import_model"),
     I("Export as .obj", "", "export_obj"),
     I("Export as glTF", "", "export_gltf"),
+    I("Export Model and Assets (.zip)…", "", "export_bundle"),
     S,
     I("Save to File", "", "save"),
     I("Save to File As", "Ctrl+Shift+S", "save_as"),
@@ -452,6 +459,9 @@ pub const EDIT: &[M] = &[
 ];
 
 pub const VIEW: &[M] = &[
+    I("Desktop Layout…", "", "desktop_layout"),
+    I("Collapse Ribbon", "", "collapse_ribbon"),
+    S,
     I("Zoom In", "Ctrl+=", "zoom_in"),
     I("Zoom Out", "Ctrl+-", "zoom_out"),
     I("Reset Zoom", "Ctrl+0", "zoom_reset"),
@@ -549,6 +559,8 @@ pub const WINDOW: &[M] = &[
     I("Explorer", "Alt+X", "panel_explorer"),
     I("Output", "", "panel_output"),
     I("Activity History", "", "activity_history"),
+    #[cfg(not(target_arch = "wasm32"))]
+    I("Version History", "", "version_history"),
     I("Asset Manager", "", "asset_manager"),
     I("Insert Object", "", "insert_object"),
     S,
@@ -559,7 +571,7 @@ pub const WINDOW: &[M] = &[
         I("Material Generator", "", "material_generator"),
         I("Terrain", "", "terrain_editor"),
     ]),
-    Sub("Avatar", &[I("Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
+    Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
     Sub("Audio", &[I("View Sounds", "", "audio_discovery")]),
     Sub("UI & 2D", &[
         I("Style Editor", "", "style_editor"),

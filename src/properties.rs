@@ -188,6 +188,9 @@ pub struct PropertiesState {
     open_rows: HashSet<String>,
     /// The cell being typed into: (row key, text).
     editing: Option<(String, String)>,
+    /// Initial formatted text when `editing` opened; commits are skipped if
+    /// the user never changed the text (prevents 3-decimal `fmt_num` blur truncation).
+    edit_initial: Option<String>,
     /// True from the click that opens a text cell until `TextEdit` has focus
     /// and its full-selection range has been applied.
     select_all_pending: bool,
@@ -309,7 +312,7 @@ fn has_prop(class: &str, name: &str) -> bool {
         }
     }
     // Fall back to the Studio API dump for newer properties omitted from
-    // rbx_reflection_database (e.g. Folder.IconTint, MaterialService.<Material>Name).
+    // rbx_reflection_database (e.g. MaterialService.<Material>Name).
     if let Some(api) = rustudio_core::api::get() {
         let mut cur = Some(class);
         while let Some(c) = cur {
@@ -480,7 +483,12 @@ fn fmt_v3(v: Vec3) -> String {
 /// Parses `n` comma-separated numbers; a single number fills every
 /// component (typing "0" into a Vector3 gives 0, 0, 0).
 fn parse_nums(s: &str, n: usize) -> Option<Vec<f32>> {
-    let p: Vec<f32> = s.split(',').map(|x| x.trim().trim_matches(['[', ']', '{', '}']).trim()).filter(|x| !x.is_empty()).map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    let p: Vec<f32> = s
+        .split(',')
+        .map(|x| x.trim().trim_matches(['[', ']', '{', '}']).trim())
+        .filter(|x| !x.is_empty())
+        .map(|x| x.parse::<f32>().ok().filter(|v| v.is_finite()))
+        .collect::<Option<_>>()?;
     match p.len() {
         1 => Some(vec![p[0]; n]),
         l if l == n => Some(p),
@@ -954,6 +962,7 @@ enum Edit {
     SubProp(String, SubEdit),
     CustomPhysField(usize, f32),
     Frame(Frame, Option<Vec3>, Option<Vec3>),
+    FrameAxis(Frame, bool, usize, f32),
     AddTag(String),
     RemoveTag(String),
 }
@@ -996,10 +1005,26 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn row(&mut self, key: &str, h: f32) -> (Rect, egui::Response) {
-        let (r, resp) = self.ui.allocate_exact_size(Vec2::new(self.width, h), Sense::click());
-        let _ = key;
+    fn row_with_id(&mut self, id: egui::Id, h: f32) -> (Rect, egui::Response) {
+        // Key each row by a stable ID rather than egui's auto-incrementing ID,
+        // because conditional child UIs (such as `text_cell_on`'s `new_child`
+        // while editing) advance `next_auto_id_salt` and would otherwise shift
+        // every row below by one widget ID when closing on an outside click.
+        let size = Vec2::new(self.width, h);
+        let (_, r) = self.ui.allocate_space(size);
+        let mut resp = self.ui.interact(r, id, Sense::click());
+        resp.set_intrinsic_size(size);
         (r, resp)
+    }
+
+    fn row(&mut self, key: &str, h: f32) -> (Rect, egui::Response) {
+        let id = self.ui.id().with(("prop_row", key));
+        self.row_with_id(id, h)
+    }
+
+    fn band_row(&mut self, name: &str, h: f32) -> (Rect, egui::Response) {
+        let id = self.ui.id().with(("prop_band", name));
+        self.row_with_id(id, h)
     }
 }
 
@@ -1090,7 +1115,7 @@ impl Editor {
     fn properties_ui_inner(&mut self, ui: &mut egui::Ui) {
         let _p = rustudio_core::bench::scope("properties_build");
         self.props.enum_popup_open = false;
-        let ime_h = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
+        let ime_h = crate::android_bridge::ime_height_for(ui.ctx());
         self.props.ime_grew_this_frame = ime_h > self.props.last_ime_h + 1.0;
         self.props.last_ime_h = ime_h;
         // Studio: the filter field always, its shortcut in the hint; the
@@ -1148,7 +1173,9 @@ impl Editor {
             let classes: Vec<&str> = classes_set.iter().map(|c| c.as_str()).collect();
             // Origin / Pivot rows stay while every selected class has them
             // (a Part with a WedgePart or MeshPart keeps them).
-            let frame_kind = if doc::is_a(&class, "BasePart") {
+            let frame_kind = if class == "Camera" {
+                "Camera"
+            } else if doc::is_a(&class, "BasePart") {
                 "BasePart"
             } else if doc::is_a(&class, "PVInstance") {
                 "PVInstance"
@@ -1205,7 +1232,7 @@ impl Editor {
                     for r in rows {
                         match r {
                             Row::Prop(name, ro) => self.prop_row(&mut p, &sel, first, &class, name, *ro, &mut edits),
-                            Row::Frame(label, f) => self.frame_rows(&mut p, first, label, *f, &mut edits),
+                            Row::Frame(label, f) => self.frame_rows(&mut p, &sel, first, label, *f, &mut edits),
                         }
                     }
                 }
@@ -1262,7 +1289,7 @@ impl Editor {
     /// `plus`: draw Studio's "+" at the right (Tags, Attributes) and report
     /// its click through the returned flag's second meaning via `plus_hit`.
     fn band(&mut self, p: &mut Painter, name: &str, folded: bool, plus_hit: Option<&mut bool>) -> bool {
-        let (r, resp) = p.row(name, CAT_H);
+        let (r, resp) = p.band_row(name, CAT_H);
         let painter = p.ui.painter();
         painter.rect_filled(r, 0.0, band());
         let tri = Rect::from_center_size(Pos2::new(r.min.x + 10.0, r.center().y), Vec2::splat(12.0));
@@ -1603,6 +1630,7 @@ impl Editor {
     fn prop_value(&self, r: Ref, class: &str, name: &str) -> Option<Variant> {
         let parent_is_root = self.game.doc.dom.get_by_ref(r).is_some_and(|i| i.parent() == self.game.doc.dom.root_ref());
         match name {
+            "FieldOfView" if class == "Camera" && self.edit_camera() == Some(r) => Some(Variant::Float32(self.game.cam.fov_deg)),
             "ClassName" => Some(Variant::String(class.to_string())),
             "Name" => self.game.doc.dom.get_by_ref(r).map(|i| Variant::String(i.name.clone())),
             "Parent" if parent_is_root => Some(Variant::String(self.game.doc.title.clone())),
@@ -2085,19 +2113,21 @@ impl Editor {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), v.max);
                     Self::value_label(p, tv, &text, color);
                 } else {
-                    let has_btn = v.width() > 56.0;
+                    let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                    let btn_w = if mobile { 32.0 } else { 20.0 };
+                    let has_btn = v.width() > if mobile { 68.0 } else { 56.0 };
                     let (text_max_x, btn_clicked) = if has_btn {
                         let btn_r = Rect::from_min_max(
-                            Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                            Pos2::new(v.max.x - btn_w, v.min.y + 1.0),
                             Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
                         );
                         let btn_resp = p.ui.interact(btn_r, egui::Id::new(("color_seq_editor_btn", name)), Sense::click());
-                        let bg = if btn_resp.hovered() {
+                        let bg = if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
                             dropdown_bg(true)
                         } else {
                             dropdown_bg(false)
                         };
-                        p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                        p.ui.painter().rect_filled(btn_r, if mobile { 4.0 } else { 2.0 }, bg);
                         p.ui.painter().text(
                             btn_r.center(),
                             egui::Align2::CENTER_CENTER,
@@ -2113,7 +2143,8 @@ impl Editor {
                     let tv = Rect::from_min_max(Pos2::new(sw.max.x + 6.0, v.min.y), Pos2::new(text_max_x.max(sw.max.x + 6.0), v.max.y));
                     let on_swatch = resp.interact_pointer_pos().is_some_and(|q| q.x < tv.min.x);
                     let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= tv.max.x);
-                    if btn_clicked || (clicked_value && on_swatch) {
+                    if btn_clicked || (clicked_value && (on_swatch || on_btn)) {
+                        crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                         self.open_color_sequence_editor(sel, name);
                     }
                     let plain = if mixed {
@@ -2296,7 +2327,9 @@ impl Editor {
                         let on_sub_val = resp.interact_pointer_pos().is_some_and(|q| q.x >= vv.min.x);
                         if let Some(t) = self.text_cell(p, &key, vv, &comp_shown, ro, resp.clicked() && on_sub_val && !ro) {
                             if let Ok(x) = t.trim().parse::<f32>() {
-                                edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec3(i, x)));
+                                if x.is_finite() {
+                                    edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec3(i, x)));
+                                }
                             }
                         }
                     }
@@ -2324,7 +2357,9 @@ impl Editor {
                         let on_sub_val = resp.interact_pointer_pos().is_some_and(|q| q.x >= vv.min.x);
                         if let Some(t) = self.text_cell(p, &key, vv, &comp_shown, ro, resp.clicked() && on_sub_val && !ro) {
                             if let Ok(x) = t.trim().parse::<f32>() {
-                                edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec2(i, x)));
+                                if x.is_finite() {
+                                    edits.push(Edit::SubProp(name.to_string(), SubEdit::Vec2(i, x)));
+                                }
                             }
                         }
                     }
@@ -2468,19 +2503,21 @@ impl Editor {
             // right-aligned `...` button opening the curve editor.
             Variant::NumberSequence(_) => {
                 let shown = if mixed { String::new() } else { value_text(&self.game.doc, &value) };
-                let has_btn = !ro && v.width() > 36.0;
+                let mobile = rustudio_core::rustudio_settings::mobile_ui();
+                let btn_w = if mobile { 32.0 } else { 20.0 };
+                let has_btn = !ro && v.width() > if mobile { 48.0 } else { 36.0 };
                 let (text_v, btn_clicked) = if has_btn {
                     let btn_r = Rect::from_min_max(
-                        Pos2::new(v.max.x - 20.0, v.min.y + 1.0),
+                        Pos2::new(v.max.x - btn_w, v.min.y + 1.0),
                         Pos2::new(v.max.x - 1.0, v.max.y - 1.0),
                     );
                     let btn_resp = p.ui.interact(btn_r, egui::Id::new(("number_seq_editor_btn", name)), Sense::click());
-                    let bg = if btn_resp.hovered() {
+                    let bg = if btn_resp.hovered() || btn_resp.is_pointer_button_down_on() {
                         dropdown_bg(true)
                     } else {
                         dropdown_bg(false)
                     };
-                    p.ui.painter().rect_filled(btn_r, 2.0, bg);
+                    p.ui.painter().rect_filled(btn_r, if mobile { 4.0 } else { 2.0 }, bg);
                     p.ui.painter().text(
                         btn_r.center(),
                         egui::Align2::CENTER_CENTER,
@@ -2493,10 +2530,11 @@ impl Editor {
                 } else {
                     (v, false)
                 };
-                if btn_clicked {
+                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
+                if btn_clicked || (clicked_value && on_btn) {
+                    crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                     self.open_number_sequence_editor(sel, name);
                 }
-                let on_btn = has_btn && resp.interact_pointer_pos().is_some_and(|q| q.x >= text_v.max.x);
                 if let Some(t) = self.text_cell(p, name, text_v, &shown, ro, clicked_value && !btn_clicked && !on_btn && !ro) {
                     if let Some(Variant::NumberSequence(mut ns)) = parse_like(&value, &t) {
                         let bounds = crate::number_sequence_editor::NumberSequenceBounds::for_property(class, name);
@@ -3533,9 +3571,10 @@ impl Editor {
     }
 
     /// A CFrame row with Position and Orientation under it (Studio's Transform / Pivot rows).
-    fn frame_rows(&mut self, p: &mut Painter, first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
+    fn frame_rows(&mut self, p: &mut Painter, sel: &[Ref], first: Ref, label: &str, f: Frame, edits: &mut Vec<Edit>) {
         let xf = self.frame_value(first, f).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         let (r, _, resp) = Self::cells(p, label);
+        self.props.row_rects.insert(label.to_string(), r);
         let folded = self.props.open_rows.contains(&format!("fold:{label}"));
         Self::name_text(p, r, 0.0, label, text(), Some(!folded));
         self.props.drawn.push(label.to_string());
@@ -3548,15 +3587,53 @@ impl Editor {
         if folded {
             return;
         }
-        for (part, value) in [("Position", xf.pos), ("Orientation", xf.orientation_deg())] {
+        let other_xfs: Vec<Xform> = sel
+            .iter()
+            .skip(1)
+            .filter_map(|&r| self.frame_value(r, f))
+            .collect();
+        for (is_pos, part, value) in [(true, "Position", xf.pos), (false, "Orientation", xf.orientation_deg())] {
             let key = format!("{label}.{part}");
             let (r, v, resp) = Self::cells(p, &key);
-            Self::name_text(p, r, 1.0, part, text(), Some(false));
+            self.props.row_rects.insert(key.clone(), r);
+            let open = self.props.open_rows.contains(&key);
+            Self::name_text(p, r, 1.0, part, text(), Some(open));
             let on_value = resp.interact_pointer_pos().is_some_and(|q| q.x >= v.min.x);
-            if let Some(t) = self.text_cell(p, &key, v, &fmt_v3(value), false, resp.clicked() && on_value) {
+            if resp.clicked() && !on_value {
+                if !self.props.open_rows.remove(&key) {
+                    self.props.open_rows.insert(key.clone());
+                }
+            }
+            let mixed = other_xfs.iter().any(|ox| {
+                let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                (ov - value).abs().max_element() > 1e-4
+            });
+            let shown = if mixed { String::new() } else { fmt_v3(value) };
+            if let Some(t) = self.text_cell(p, &key, v, &shown, false, resp.clicked() && on_value) {
                 if let Some(n) = parse_v3(&t) {
-                    let (pos, ori) = if part == "Position" { (Some(n), None) } else { (None, Some(n)) };
+                    let (pos, ori) = if is_pos { (Some(n), None) } else { (None, Some(n)) };
                     edits.push(Edit::Frame(f, pos, ori));
+                }
+            }
+            if open {
+                for (i, axis) in ["X", "Y", "Z"].iter().enumerate() {
+                    let akey = format!("{key}.{axis}");
+                    let (ar, av, aresp) = Self::cells(p, &akey);
+                    self.props.row_rects.insert(akey.clone(), ar);
+                    Self::name_text(p, ar, 2.0, axis, text(), None);
+                    let comp_mixed = other_xfs.iter().any(|ox| {
+                        let ov = if is_pos { ox.pos } else { ox.orientation_deg() };
+                        (ov[i] - value[i]).abs() > 1e-4
+                    });
+                    let comp_shown = if comp_mixed { String::new() } else { fmt_num(value[i] as f64) };
+                    let on_sub_val = aresp.interact_pointer_pos().is_some_and(|q| q.x >= av.min.x);
+                    if let Some(t) = self.text_cell(p, &akey, av, &comp_shown, false, aresp.clicked() && on_sub_val) {
+                        if let Ok(x) = t.trim().parse::<f32>() {
+                            if x.is_finite() {
+                                edits.push(Edit::FrameAxis(f, is_pos, i, x));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3566,15 +3643,23 @@ impl Editor {
         let offset = cf_of(self.game.doc.prop(r, "PivotOffset")).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
         match f {
             Frame::PartCFrame => cf_of(self.game.doc.prop(r, "CFrame")),
+            Frame::CameraCFrame | Frame::CameraFocus => {
+                let name = if f == Frame::CameraFocus { "Focus" } else { "CFrame" };
+                let mut xf = cf_of(self.game.doc.prop(r, name)).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
+                if self.edit_camera() == Some(r) {
+                    let cam = &self.game.cam;
+                    if f == Frame::CameraFocus {
+                        xf.pos = cam.focus;
+                    } else {
+                        xf.pos = cam.pos;
+                        xf.rot = Mat3::from_cols(cam.right(), cam.up(), -cam.forward());
+                    }
+                }
+                Some(xf)
+            }
             Frame::PartOrigin => cf_of(self.game.doc.prop(r, "CFrame")).map(|c| mul(&c, &offset)),
             Frame::PivotOffset => Some(offset),
-            Frame::ModelOrigin | Frame::WorldPivot => cf_of(self.game.doc.prop(r, "WorldPivotData")).or_else(|| {
-                let pp = match self.game.doc.prop(r, "PrimaryPart") {
-                    Some(Variant::Ref(p)) if p.is_some() => p,
-                    _ => self.selected_parts_shared().first().copied()?,
-                };
-                cf_of(self.game.doc.prop(pp, "CFrame"))
-            }),
+            Frame::ModelOrigin | Frame::WorldPivot => crate::part_drag::editor_model_pivot(&self.game.doc, r),
             // An Attachment's CFrame defaults to identity, as Roblox's does.
             Frame::AttachmentCFrame => Some(cf_of(self.game.doc.prop(r, "CFrame")).unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY })),
             Frame::AttachmentWorldCFrame => rustudio_core::attachment::world(&self.game.doc, r, false),
@@ -3590,6 +3675,7 @@ impl Editor {
         };
         if plus {
             self.props.editing = Some(("tag:new".into(), String::new()));
+            self.props.edit_initial = Some(String::new());
             self.props.edit_open_frame = self.game.frame_no;
             let eid = egui::Id::new(("prop_edit", "tag:new"));
             p.ui.ctx().memory_mut(|m| m.request_focus(eid));
@@ -3695,8 +3781,61 @@ impl Editor {
         }
     }
 
+    fn edit_camera(&self) -> Option<Ref> {
+        if self.game.play.is_some() {
+            return None;
+        }
+        let doc = &self.game.doc;
+        match doc.prop(doc.workspace()?, "CurrentCamera") {
+            Some(Variant::Ref(r)) if doc.exists(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    // Properties and undo/redo must move the viewport even without a plugin
+    // tick. Only follow fields actually changed on the active edit camera.
+    pub(crate) fn follow_camera_edits(&mut self, since: u64) {
+        let Some(camera) = self.edit_camera() else { return };
+        let doc = &self.game.doc;
+        let Some(marks) = doc.marks_since(since) else { return };
+        let cam = &mut self.game.cam;
+        for mark in marks {
+            let doc::Mark::Prop(r, name) = mark else { continue };
+            if *r != camera { continue }
+            match name.as_str() {
+                "CFrame" => {
+                    if let Some(xf) = cf_of(doc.prop(camera, "CFrame")) {
+                        cam.view_transition = None;
+                        cam.pos = xf.pos;
+                        cam.set_rotation(xf.rot);
+                    }
+                }
+                "Focus" => {
+                    if let Some(xf) = cf_of(doc.prop(camera, "Focus")) {
+                        cam.view_transition = None;
+                        cam.focus = xf.pos;
+                    }
+                }
+                "FieldOfView" => {
+                    if let Some(fov) = doc::f32_of(doc.prop(camera, "FieldOfView")) {
+                        cam.fov_deg = fov.clamp(1.0, 120.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn apply_prop_edits(&mut self, sel: &[Ref], first: Ref, edits: Vec<Edit>) {
+        if edits.is_empty() { return }
+        // Record the actual pre-edit view for undo, including an unsaved camera.
+        if self.game.doc.class_of(first).is_some_and(|c| c == "Camera")
+            && self.edit_camera().is_some_and(|c| sel.contains(&c))
+        {
+            self.game.sync_camera_to_doc();
+        }
         for e in edits {
+            let since = self.game.doc.journal_end();
             match e {
                 Edit::Prop(name, Variant::Ref(target)) if name == "Parent" => {
                     if target.is_some()
@@ -3900,6 +4039,10 @@ impl Editor {
                         .iter()
                         .map(|r| {
                             let val = match (&v, self.game.doc.class_of(*r)) {
+                                // Same bounds as the Camera.FieldOfView Luau setter.
+                                (Variant::Float32(f), Some(c)) if c == "Camera" && name == "FieldOfView" => {
+                                    Variant::Float32(f.clamp(1.0, 120.0))
+                                }
                                 (Variant::Float32(f), Some(c)) => rustudio_core::mech::setter_clamp(&c, &name, *f)
                                     .map(Variant::Float32)
                                     .unwrap_or_else(|| v.clone()),
@@ -3950,7 +4093,8 @@ impl Editor {
                         self.game.doc.set_props(&format!("Set {name}"), changes, None);
                     }
                 }
-                Edit::Frame(f, pos, ori) => self.set_frame(first, f, pos, ori),
+                Edit::Frame(f, pos, ori) => self.set_frame_multi(sel, f, pos, ori),
+                Edit::FrameAxis(f, is_pos, axis, val) => self.set_frame_axis_multi(sel, f, is_pos, axis, val),
                 Edit::AddTag(t) => self.edit_tags(sel, |tags| {
                     if !tags.contains(&t) {
                         tags.push(t.clone());
@@ -3958,6 +4102,7 @@ impl Editor {
                 }),
                 Edit::RemoveTag(t) => self.edit_tags(sel, |tags| tags.retain(|x| *x != t)),
             }
+            self.follow_camera_edits(since);
         }
     }
 
@@ -3976,49 +4121,103 @@ impl Editor {
         self.game.doc.set_props("Set Tags", changes, None);
     }
 
-    /// Writes a Transform / Pivot row: CFrame directly; Origin by moving
-    /// the part (or model) so its pivot lands there; the pivot offsets alone.
-    fn set_frame(&mut self, r: Ref, f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) {
+    /// Collects DOM changes for one Transform / Pivot edit on `r`.
+    /// Preserves `cur.rot` verbatim when `ori` is `None` (no Euler round-trip
+    /// drift when editing Position alone).
+    fn frame_changes_for(&self, r: Ref, f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) -> Vec<(Ref, rbx_dom_weak::Ustr, Variant)> {
         let Some(cur) = self.frame_value(r, f) else {
-            return;
+            return Vec::new();
         };
-        let new = Xform::from_orientation_deg(pos.unwrap_or(cur.pos), ori.unwrap_or_else(|| cur.orientation_deg()));
+        let new = match ori {
+            Some(deg) => {
+                let mut xf = Xform::from_orientation_deg(pos.unwrap_or(cur.pos), deg);
+                xf.rot = Xform::round_rotation_if_exact(xf.rot);
+                xf
+            }
+            None => Xform { pos: pos.unwrap_or(cur.pos), rot: cur.rot },
+        };
         let cf = |x: &Xform| Variant::CFrame(x.to_cframe());
         match f {
-            Frame::PartCFrame => self.game.doc.set_props("Set CFrame", vec![(r, ustr("CFrame"), cf(&new))], None),
-            Frame::PivotOffset => self.game.doc.set_props("Set PivotOffset", vec![(r, ustr("PivotOffset"), cf(&new))], None),
+            Frame::PartCFrame | Frame::AttachmentCFrame | Frame::CameraCFrame => vec![(r, ustr("CFrame"), cf(&new))],
+            Frame::CameraFocus => vec![(r, ustr("Focus"), cf(&new))],
+            Frame::PivotOffset => vec![(r, ustr("PivotOffset"), cf(&new))],
             Frame::PartOrigin => {
                 let offset = cf_of(self.game.doc.prop(r, "PivotOffset")).unwrap_or(Xform { pos: Vec3::ZERO, rot: glam::Mat3::IDENTITY });
                 let part = mul(&new, &offset.inverse());
-                self.game.doc.set_props("Set Origin", vec![(r, ustr("CFrame"), cf(&part))], None);
+                vec![(r, ustr("CFrame"), cf(&part))]
             }
-            Frame::WorldPivot => self.game.doc.set_props(
-                "Set WorldPivot",
-                vec![(r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe())))],
-                None,
-            ),
+            Frame::WorldPivot => vec![(r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe())))],
             Frame::ModelOrigin => {
-                // Move every part of the model by new × old⁻¹.
-                let delta = mul(&new, &cur.inverse());
+                // Move every BasePart descendant (including Models outside Workspace)
+                // relative to `cur.pos` -> `new.pos` without world-origin cancellation.
+                let rot = Xform::round_rotation_if_exact(new.rot * cur.rot.transpose());
                 let mut changes: Vec<(Ref, rbx_dom_weak::Ustr, Variant)> = self.game
                     .doc
                     .dom
                     .descendants_of(r)
+                    .filter(|i| doc::is_a(&i.class, "BasePart"))
                     .map(|i| i.referent())
-                    .filter_map(|p| cf_of(self.game.doc.prop(p, "CFrame")).filter(|_| self.game.scene.get(p).is_some()).map(|c| (p, ustr("CFrame"), cf(&mul(&delta, &c)))))
+                    .filter_map(|p| {
+                        cf_of(self.game.doc.prop(p, "CFrame")).map(|c| {
+                            let mut moved = c.apply_about(cur.pos, new.pos, rot).orthonormalized();
+                            moved.rot = Xform::round_rotation_if_exact(moved.rot);
+                            (p, ustr("CFrame"), cf(&moved))
+                        })
+                    })
                     .collect();
                 changes.push((r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(new.to_cframe()))));
-                self.game.doc.set_props("Set Origin", changes, None);
+                changes
             }
-            Frame::AttachmentCFrame => self.game.doc.set_props("Set CFrame", vec![(r, ustr("CFrame"), cf(&new))], None),
             Frame::AttachmentWorldCFrame => {
                 // WorldCFrame is the parent part's frame (with the Bones above
-                // it) × the stored local CFrame; write the local part.
+                // it) × the stored local CFrame; write the local part without
+                // world-origin cancellation.
                 let parent = rustudio_core::attachment::parent(&self.game.doc, r, true)
                     .unwrap_or(Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY });
-                let local = mul(&parent.inverse(), &new);
-                self.game.doc.set_props("Set WorldCFrame", vec![(r, ustr("CFrame"), cf(&local))], None);
+                let local = parent.to_local(&new);
+                vec![(r, ustr("CFrame"), cf(&local))]
             }
+        }
+    }
+
+    fn frame_undo_label(f: Frame) -> &'static str {
+        match f {
+            Frame::PartCFrame | Frame::AttachmentCFrame | Frame::CameraCFrame => "Set CFrame",
+            Frame::CameraFocus => "Set Focus",
+            Frame::PivotOffset => "Set PivotOffset",
+            Frame::PartOrigin | Frame::ModelOrigin => "Set Origin",
+            Frame::WorldPivot => "Set WorldPivot",
+            Frame::AttachmentWorldCFrame => "Set WorldCFrame",
+        }
+    }
+
+    fn set_frame_multi(&mut self, sel: &[Ref], f: Frame, pos: Option<Vec3>, ori: Option<Vec3>) {
+        let mut changes = Vec::new();
+        for &r in sel {
+            changes.extend(self.frame_changes_for(r, f, pos, ori));
+        }
+        if !changes.is_empty() {
+            self.game.doc.set_props(Self::frame_undo_label(f), changes, None);
+        }
+    }
+
+    fn set_frame_axis_multi(&mut self, sel: &[Ref], f: Frame, is_pos: bool, axis: usize, val: f32) {
+        let mut changes = Vec::new();
+        for &r in sel {
+            let Some(cur) = self.frame_value(r, f) else { continue };
+            let (pos, ori) = if is_pos {
+                let mut v = cur.pos;
+                v[axis] = val;
+                (Some(v), None)
+            } else {
+                let mut v = cur.orientation_deg();
+                v[axis] = val;
+                (None, Some(v))
+            };
+            changes.extend(self.frame_changes_for(r, f, pos, ori));
+        }
+        if !changes.is_empty() {
+            self.game.doc.set_props(Self::frame_undo_label(f), changes, None);
         }
     }
 
@@ -4071,6 +4270,7 @@ fn text_cell_on(
         Editor::value_label(p, v, shown, if ro { read_only() } else { text() });
         if clicked && !ro {
             props.editing = Some((key.to_string(), shown.to_string()));
+            props.edit_initial = Some(shown.to_string());
             props.select_all_pending = true;
             props.edit_open_frame = frame_no;
             // The opening click selects all; do not count it toward double/triple
@@ -4108,8 +4308,9 @@ fn text_cell_on(
     if clicked_outside {
         props.editing = None;
         props.select_all_pending = false;
+        let initial = props.edit_initial.take();
         ctx.memory_mut(|m| m.surrender_focus(eid));
-        return Some(text);
+        return (initial.as_deref() != Some(text.as_str())).then_some(text);
     }
     let clicked_inside = pressed && pos.is_some_and(cell_hit);
     let was_dragging = props.drag.is_some();
@@ -4177,6 +4378,7 @@ fn text_cell_on(
     // by an extra row height and shift every row below down while editing!).
     let mut edit_ui = p.ui.new_child(
         egui::UiBuilder::new()
+            .id_salt(("prop_edit_ui", key))
             .max_rect(v)
             .layout(egui::Layout::centered_and_justified(egui::Direction::TopDown)),
     );
@@ -4238,6 +4440,7 @@ fn text_cell_on(
     let (enter, esc) = p.ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     if esc {
         props.editing = None;
+        props.edit_initial = None;
         props.select_all_pending = false;
         ctx.memory_mut(|m| m.surrender_focus(eid));
         return None;
@@ -4245,7 +4448,8 @@ fn text_cell_on(
     if enter || (!keep_focus && resp.lost_focus()) {
         props.editing = None;
         props.select_all_pending = false;
-        return Some(text);
+        let initial = props.edit_initial.take();
+        return (initial.as_deref() != Some(text.as_str())).then_some(text);
     }
     if mobile && v.is_positive()
         && (frame_no <= props.edit_open_frame + 2
@@ -4349,7 +4553,7 @@ fn is_non_default(class: &str, name: &str, value: &Variant, ro: bool) -> bool {
 }
 
 /// A property with no stored value and no default in the reflection
-/// database (IgnoreGuiInset, AbsoluteSize, Folder.IconTint…): the empty value of its type.
+/// database (IgnoreGuiInset, AbsoluteSize…): the empty value of its type.
 fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
     use rbx_dom_weak::types::VariantType as T;
     let db = doc::db();
@@ -4391,7 +4595,6 @@ fn typed_empty(class: &str, prop: &str) -> Option<Variant> {
         }
     }
     // Fall back to the Studio API dump when rbx_reflection_database predates the property
-    // (e.g. Folder.IconTint: Color3).
     let api = rustudio_core::api::get()?;
     let mut cur = Some(class);
     while let Some(c) = cur {
@@ -4473,10 +4676,10 @@ fn parse_like(old: &Variant, raw: &str) -> Option<Variant> {
     }
     let t = raw.trim();
     Some(match old {
-        Variant::Int32(_) => Variant::Int32(t.parse::<f64>().ok()?.round() as i32),
-        Variant::Int64(_) => Variant::Int64(t.parse::<f64>().ok()?.round() as i64),
-        Variant::Float32(_) => Variant::Float32(t.parse().ok()?),
-        Variant::Float64(_) => Variant::Float64(t.parse().ok()?),
+        Variant::Int32(_) => Variant::Int32(t.parse::<f64>().ok().filter(|v| v.is_finite())?.round() as i32),
+        Variant::Int64(_) => Variant::Int64(t.parse::<f64>().ok().filter(|v| v.is_finite())?.round() as i64),
+        Variant::Float32(_) => Variant::Float32(t.parse::<f32>().ok().filter(|v| v.is_finite())?),
+        Variant::Float64(_) => Variant::Float64(t.parse::<f64>().ok().filter(|v| v.is_finite())?),
         Variant::Vector2(_) => {
             let p = parse_nums(t, 2)?;
             Variant::Vector2(Vector2::new(p[0], p[1]))
@@ -4675,6 +4878,73 @@ fn collision_fidelity_prop_changes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn camera_properties_edit_the_view_and_preserve_other_cameras() {
+        use super::{Edit, Frame, Variant, Vec3};
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let camera = ed.game.doc.ensure_current_camera().unwrap();
+        ed.game.doc.selection = vec![camera];
+        let before = ed.game.cam.pos;
+        let frame = |ed: &mut crate::app::Editor, events| {
+            ed.game.frame_no += 1;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| ed.properties_ui(ui)).textures_delta.clear();
+        };
+        frame(ed, vec![]);
+        for key in ["CFrame.Position", "CFrame.Orientation", "Focus.Position", "Focus.Orientation"] {
+            assert!(ed.props.row_rects.contains_key(key), "missing {key}");
+        }
+        let row = ed.props.row_rects["CFrame.Position"];
+        let pos = egui::pos2(row.right() - 32.0, row.center().y);
+        for pressed in [true, false] {
+            frame(ed, vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(ed.props.editing_active());
+        frame(ed, vec![]);
+        frame(ed, vec![Event::Text("3, 8, -4".into()), Event::Key {
+            key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+        }]);
+        let pos = Vec3::new(3.0, 8.0, -4.0);
+        assert_eq!(ed.game.cam.pos, pos);
+        ed.undo();
+        assert_eq!(ed.game.cam.pos, before);
+        ed.redo();
+        assert_eq!(ed.game.cam.pos, pos);
+
+        let roll = Vec3::new(0.0, 0.0, 90.0);
+        ed.apply_prop_edits(&[camera], camera, vec![
+            Edit::Frame(Frame::CameraCFrame, None, Some(roll)),
+            Edit::FrameAxis(Frame::CameraFocus, true, 1, 12.0),
+            Edit::Frame(Frame::CameraFocus, None, Some(roll)),
+            Edit::Prop("FieldOfView".into(), Variant::Float32(55.0)),
+        ]);
+        assert!(ed.game.cam.right().abs_diff_eq(Vec3::Y, 1e-5));
+        assert_eq!(ed.game.cam.focus.y, 12.0);
+        assert_eq!(ed.game.cam.fov_deg, 55.0);
+        ed.game.sync_camera_to_doc();
+        let focus = super::cf_of(ed.game.doc.prop(camera, "Focus")).unwrap();
+        assert!(focus.rot.x_axis.abs_diff_eq(Vec3::Y, 1e-5));
+
+        let ws = ed.game.doc.workspace().unwrap();
+        let other = ed.game.doc.insert(ws, rbx_dom_weak::InstanceBuilder::new("Camera"));
+        ed.apply_prop_edits(&[other], other, vec![Edit::Frame(Frame::CameraCFrame, Some(Vec3::X), None)]);
+        assert_eq!(ed.frame_value(other, Frame::CameraCFrame).unwrap().pos, Vec3::X);
+        assert_eq!(ed.game.cam.pos, pos);
+    }
+
     /// Attachment Axis / SecondaryAxis edits turn the frame the same way the
     /// Lua runtime does (runtime.rs): Axis = new X, Y kept perpendicular; a
     /// SecondaryAxis parallel to X is ignored; Z = X × Y.
@@ -5304,6 +5574,87 @@ mod tests {
         assert_eq!(v0, v2, "MaterialVariant row shifted down while Color was being edited");
     }
 
+    /// Regression test: while `Color` is being edited (`text_cell_on` spawns a
+    /// child `Ui`), clicking `Material` below it must deliver the click to
+    /// `Material`, NOT shift widget IDs and click `MaterialVariant` instead.
+    #[test]
+    fn clicking_material_while_editing_color_clicks_material_not_material_variant() {
+        let mut props = super::PropertiesState::default();
+        let ctx = egui::Context::default();
+
+        let run_frame = |props: &mut super::PropertiesState, frame: u64, input: egui::RawInput| -> (egui::Rect, egui::Rect, bool, bool) {
+            let mut color_v = egui::Rect::NOTHING;
+            let mut mat_v = egui::Rect::NOTHING;
+            let mut mat_clicked = false;
+            let mut var_clicked = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                let mut p = super::Painter { ui, width: 300.0, x0: 0.0 };
+                let (_, v_color, resp_color) = crate::app::Editor::cells(&mut p, "Color");
+                color_v = v_color;
+                let clicked_color = resp_color.clicked()
+                    && resp_color.interact_pointer_pos().is_some_and(|q| q.x >= v_color.min.x);
+                let _ = super::text_cell_on(
+                    props,
+                    frame,
+                    &mut p,
+                    "Color",
+                    v_color,
+                    "163, 162, 165",
+                    false,
+                    clicked_color,
+                );
+                let (_, v_mat, resp_mat) = crate::app::Editor::cells(&mut p, "Material");
+                mat_v = v_mat;
+                mat_clicked = resp_mat.clicked();
+                let (_, _, resp_var) = crate::app::Editor::cells(&mut p, "MaterialVariant");
+                var_clicked = resp_var.clicked();
+            });
+            out.textures_delta.clear();
+            (color_v, mat_v, mat_clicked, var_clicked)
+        };
+
+        let pointer_event = |pos: egui::Pos2, pressed: bool| {
+            let mut input = egui::RawInput::default();
+            input.events.push(egui::Event::PointerMoved(pos));
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input
+        };
+
+        // Frame 1: initial layout.
+        let (color_v, mat_v, _, _) = run_frame(&mut props, 1, egui::RawInput::default());
+
+        // Frames 2-3: click Color value cell to enter editing.
+        run_frame(&mut props, 2, pointer_event(color_v.center(), true));
+        run_frame(&mut props, 3, pointer_event(color_v.center(), false));
+        assert!(props.editing_active(), "clicking Color should open text editing");
+
+        // Frame 4: render active Color TextEdit (which spawns edit_ui child).
+        run_frame(&mut props, 4, egui::RawInput::default());
+        assert!(props.editing_active());
+
+        // Frames 5-6: click Material value cell while Color is being edited.
+        let (_, _, mat_down, var_down) = run_frame(&mut props, 5, pointer_event(mat_v.center(), true));
+        let (_, _, mat_up, var_up) = run_frame(&mut props, 6, pointer_event(mat_v.center(), false));
+
+        assert!(!props.editing_active(), "clicking Material should close Color text editing");
+        assert!(
+            mat_down || mat_up,
+            "clicking Material while Color was edited should click Material (got mat={}, var={})",
+            mat_down || mat_up,
+            var_down || var_up
+        );
+        assert!(
+            !(var_down || var_up),
+            "clicking Material while Color was edited must NOT click MaterialVariant"
+        );
+    }
+
     #[test]
     fn divider_and_elision_prevent_mid_character_property_label_clipping() {
         // Typical desktop/mobile properties width (~250px): MaterialVariant gets room
@@ -5374,16 +5725,11 @@ mod tests {
 
     #[test]
     fn folder_icon_tint_resolves_as_editable_color3() {
-        assert!(
-            super::has_prop("Folder", "IconTint"),
-            "Folder.IconTint must be recognized via API dump fallback"
+        assert!(super::has_prop("Folder", "IconTint"));
+        assert_eq!(
+            rustudio_core::doc::class_default("Folder", "IconTint"),
+            Some(rbx_types::Variant::Color3(rbx_types::Color3::new(0., 0., 0.))),
         );
-        match super::typed_empty("Folder", "IconTint") {
-            Some(rbx_types::Variant::Color3(c)) => {
-                assert!((c.r - 1.0).abs() < 1e-5 && (c.g - 1.0).abs() < 1e-5 && (c.b - 1.0).abs() < 1e-5);
-            }
-            other => panic!("expected Color3 default for Folder.IconTint, got {other:?}"),
-        }
     }
 
     #[test]
@@ -5453,5 +5799,60 @@ mod tests {
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Name").as_ref(), "Name"));
         assert!(!ed.is_prop_mixed(same_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
         assert!(ed.is_prop_mixed(all_slice, ed.prop_value(parts[0], "Part", "Transparency").as_ref(), "Transparency"));
+    }
+
+    #[test]
+    fn position_edit_preserves_rotation_and_rejects_non_finite_values() {
+        use glam::{Mat3, Vec3};
+        use rbx_dom_weak::InstanceBuilder;
+        use rbx_types::Variant;
+        use rustudio_core::math::{rv3, Xform};
+
+        // Non-finite numeric strings must be rejected by parser.
+        assert!(super::parse_nums("NaN, 1, 2", 3).is_none());
+        assert!(super::parse_nums("inf, 0, 0", 3).is_none());
+        assert!(super::parse_nums("-inf", 1).is_none());
+        assert!(super::parse_like(&Variant::Float32(1.0), "NaN").is_none());
+        assert!(super::parse_like(&Variant::Float32(1.0), "inf").is_none());
+
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let ed = &mut app.ed;
+        ed.game.doc = rustudio_core::doc::Document::new_place();
+        let ws = ed.game.doc.workspace().unwrap();
+        let orig_rot = Mat3::from_euler(glam::EulerRot::YXZ, 0.5123, 0.2789, -0.4321);
+        let orig_xf = Xform { pos: Vec3::new(1.23456, 5.0, -2.5), rot: orig_rot };
+        let r = ed.game.doc.insert(
+            ws,
+            InstanceBuilder::new("Part")
+                .with_name("Rotated")
+                .with_property("Size", Variant::Vector3(rv3(Vec3::new(4.0, 2.0, 2.0))))
+                .with_property("CFrame", Variant::CFrame(orig_xf.to_cframe())),
+        );
+        // Position-only edit must keep `rot` bitwise identical (no Euler round-trip drift).
+        ed.set_frame_multi(&[r], super::Frame::PartCFrame, Some(Vec3::new(10.0, 5.0, -2.5)), None);
+        let after = match ed.game.doc.prop(r, "CFrame") {
+            Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+            other => panic!("missing CFrame: {other:?}"),
+        };
+        assert_eq!(after.pos, Vec3::new(10.0, 5.0, -2.5));
+        assert_eq!(after.rot, orig_rot, "position-only edit drifted rotation matrix");
+
+        // Whole-vector and component edits use the same limits.
+        ed.apply_prop_edits(
+            &[r],
+            r,
+            vec![super::Edit::Prop("Size".into(), Variant::Vector3(rv3(Vec3::new(0.0, 3000.0, 0.0001))))],
+        );
+        let sz = match ed.game.doc.prop(r, "Size") {
+            Some(Variant::Vector3(v)) => rustudio_core::math::v3(v),
+            other => panic!("missing Size: {other:?}"),
+        };
+        assert_eq!(sz, Vec3::new(0.001, 2048.0, 0.001));
+        ed.apply_prop_edits(&[r], r, vec![super::Edit::SubProp("Size".into(), super::SubEdit::Vec3(2, 8192.0))]);
+        assert_eq!(ed.game.doc.prop(r, "Size"), Some(Variant::Vector3(rv3(Vec3::new(0.001, 2048.0, 2048.0)))));
     }
 }

@@ -27,11 +27,12 @@ use rustudio_engine::theme;
 use crate::android_bridge::{self, HapticKind};
 
 pub const VM_VIEWPORT_ZONES_KEY: &str = "rustudio_vm_viewport_zones";
+pub const VM_CLIENT_ZONES_KEY: &str = "rustudio_vm_client_zones";
 
 pub const PAD_WIDTH: f32 = 224.0;
 pub const PAD_HEIGHT: f32 = 176.0;
 pub const MIN_PAD_SIZE: Vec2 = Vec2::new(168.0, 132.0);
-pub const MAX_PAD_SIZE: Vec2 = Vec2::new(420.0, 340.0);
+pub const MAX_PAD_SIZE: Vec2 = Vec2::new(1200.0, 900.0);
 const RESIZE_HIT_SIZE: f32 = 22.0;
 const PAD_MARGIN: f32 = 8.0;
 const GRIP_HEIGHT: f32 = 26.0;
@@ -54,6 +55,7 @@ pub const ACTION_DOWN: i32 = 0;
 pub const ACTION_UP: i32 = 1;
 pub const ACTION_MOVE: i32 = 2;
 pub const ACTION_CANCEL: i32 = 3;
+pub const ACTION_HOVER_MOVE: i32 = 7;
 pub const ACTION_SCROLL: i32 = 8;
 pub const ACTION_HOVER_EXIT: i32 = 10;
 pub const ACTION_BUTTON_PRESS: i32 = 11;
@@ -148,9 +150,10 @@ impl egui::Plugin for VirtualCursorPlugin {
     }
 }
 
-/// Returns true when `pos` lies inside an unobstructed 3D viewport (no open
-/// modal/popup, no non-Background egui overlay layer, and not inside any
-/// blocked rect published under [`VM_VIEWPORT_ZONES_KEY`]).
+/// Returns true when `pos` lies inside an unobstructed 3D viewport (either the
+/// main 3D viewport published under [`VM_VIEWPORT_ZONES_KEY`] or an in-app
+/// `PlayClient` viewport registered under [`VM_CLIENT_ZONES_KEY`], with no open
+/// modal/popup or covering egui overlay layer).
 pub fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
     if ctx.memory(|m| m.top_modal_layer()).is_some()
         || egui::Popup::is_any_open(ctx)
@@ -158,10 +161,19 @@ pub fn is_over_unobstructed_viewport(ctx: &egui::Context, pos: Pos2) -> bool {
     {
         return false;
     }
-    if ctx
-        .layer_id_at(pos)
-        .is_some_and(|l| l.order != Order::Background)
-    {
+    let layer = ctx.layer_id_at(pos);
+    let over_client = ctx.data(|d| {
+        d.get_temp::<Vec<(Rect, egui::LayerId)>>(Id::new(VM_CLIENT_ZONES_KEY))
+            .is_some_and(|zones| {
+                zones
+                    .iter()
+                    .any(|(r, l)| r.is_positive() && r.contains(pos) && layer == Some(*l))
+            })
+    });
+    if over_client {
+        return true;
+    }
+    if layer.is_some_and(|l| l.order != Order::Background) {
         return false;
     }
     let Some((vp_rect, blocked)) = ctx.data(|d| {
@@ -215,13 +227,13 @@ pub fn paint_virtual_cursor(ctx: &egui::Context) {
 
 fn push_op(op: VirtualMouseOp) {
     if let Ok(mut q) = QUEUE.lock() {
-        // Coalesce consecutive pure-motion ACTION_MOVE packets with matching
-        // button/capture/soft state and zero scroll so high-polling mice never
-        // flood egui.
+        // Coalesce consecutive pure-motion ACTION_MOVE / ACTION_HOVER_MOVE
+        // packets with matching button/capture/soft state and zero scroll so
+        // high-polling mice never flood egui.
         let coalesced = match (&op, q.last_mut()) {
             (
                 VirtualMouseOp::MouseCapture {
-                    action: ACTION_MOVE,
+                    action: a_new,
                     button_state: b_new,
                     action_button: 0,
                     dx: dx_new,
@@ -234,7 +246,7 @@ fn push_op(op: VirtualMouseOp) {
                     is_soft: soft_new,
                 },
                 Some(VirtualMouseOp::MouseCapture {
-                    action: ACTION_MOVE,
+                    action: a_old,
                     button_state: b_old,
                     action_button: 0,
                     dx: dx_old,
@@ -246,7 +258,9 @@ fn push_op(op: VirtualMouseOp) {
                     is_captured: cap_old,
                     is_soft: soft_old,
                 }),
-            ) if *b_old == *b_new
+            ) if matches!(*a_new, ACTION_MOVE | ACTION_HOVER_MOVE)
+                && *a_old == *a_new
+                && *b_old == *b_new
                 && *cap_old == *cap_new
                 && *soft_old == *soft_new
                 && *sx_new == 0.0
@@ -324,6 +338,17 @@ pub fn set_soft_virtual_mouse(active: bool) {
     push_op(VirtualMouseOp::SoftVirtualMouse(active));
 }
 
+/// A hide command can outlive the viewport which issued it. The editor
+/// calls this only when neither Play nor a look grab owns visibility.
+pub(crate) fn restore_soft_cursor() {
+    let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if vm.soft_active && !vm.is_captured && vm.buttons & BUTTON_SECONDARY == 0 {
+        vm.cursor_hidden = false;
+        vm.locked_look = false;
+        vm.right_press_pos = None;
+    }
+}
+
 /// Injects a soft virtual touchpad packet into the unified `MouseCapture`
 /// pipeline without tripping physical hardware mouse state.
 pub fn on_soft_mouse_capture(
@@ -386,6 +411,7 @@ pub fn is_cursor_hidden() -> bool {
 /// Installs [`VirtualCursorPlugin`] once per `egui::Context` and drains all
 /// queued virtual mouse operations into `raw.events` on the **same frame**.
 pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| set_cursor_hidden(!visible));
 
     let plugin_flag = Id::new("rustudio_vc_plugin_installed");
@@ -408,6 +434,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 vm.pos = screen_rect.center();
                 vm.drag_pos = vm.pos;
                 vm.initialized = true;
+            } else {
+                vm.pos.x = vm.pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                vm.pos.y = vm.pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                vm.drag_pos.x = vm.drag_pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                vm.drag_pos.y = vm.drag_pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
             }
         }
     }
@@ -416,33 +447,141 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Ok(mut q) = QUEUE.lock() else {
             return;
         };
-        if q.is_empty() {
-            sync_mouse_lock_active();
-            return;
-        }
         std::mem::take(&mut *q)
     };
+
+    // Determine whether Android hardware pointer capture is already active or
+    // becoming active on this frame. While captured (or transitioning into
+    // capture), drop any stale uncaptured winit pointer events (`PointerMoved`,
+    // `PointerButton`, `PointerGone` — including `ACTION_CANCEL` button-ups
+    // emitted by Android when `requestPointerCapture()` steals the stream) so
+    // they cannot abort an in-progress RMB camera drag or jump the cursor.
+    let mut in_or_entering_capture = VIRTUAL_MOUSE
+        .lock()
+        .map(|vm| vm.is_captured)
+        .unwrap_or(false);
+    for op in &ops {
+        match op {
+            VirtualMouseOp::PointerCaptureChanged(cap) => in_or_entering_capture = *cap,
+            VirtualMouseOp::HardwareMouseDetected(false) => in_or_entering_capture = false,
+            _ => {}
+        }
+    }
+
+    // Keep uncaptured OS/winit mouse position and button state mirrored into
+    // `VIRTUAL_MOUSE` so engaging Android pointer capture mid-RMB-drag never
+    // teleports the cursor to a stale position (e.g. pre-rotation center /
+    // bottom-left) or injects duplicate button presses (#156).
+    let has_touch = raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
+    if !has_touch && in_or_entering_capture {
+        raw.events.retain(|e| {
+            !matches!(
+                e,
+                Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone
+            )
+        });
+    } else if !has_touch {
+        if let Ok(mut vm) = VIRTUAL_MOUSE.lock() {
+            if !vm.is_captured && (!vm.soft_active || vm.active) {
+                for ev in &raw.events {
+                    match ev {
+                        Event::PointerMoved(p) => {
+                            let mut pos = *p;
+                            if screen_rect.is_positive() {
+                                pos.x = pos.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                                pos.y = pos.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                            }
+                            vm.pos = pos;
+                            vm.drag_pos = pos;
+                            vm.initialized = true;
+                            #[cfg(target_os = "android")]
+                            {
+                                vm.active = true;
+                            }
+                        }
+                        Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            ..
+                        } => {
+                            let mut p = *pos;
+                            if screen_rect.is_positive() {
+                                p.x = p.x.clamp(screen_rect.min.x, screen_rect.max.x);
+                                p.y = p.y.clamp(screen_rect.min.y, screen_rect.max.y);
+                            }
+                            vm.pos = p;
+                            vm.drag_pos = p;
+                            vm.initialized = true;
+                            let mask = match button {
+                                PointerButton::Primary => BUTTON_PRIMARY,
+                                PointerButton::Secondary => BUTTON_SECONDARY,
+                                PointerButton::Middle => BUTTON_TERTIARY,
+                                _ => 0,
+                            };
+                            if mask != 0 {
+                                if *pressed {
+                                    vm.buttons |= mask;
+                                    if mask == BUTTON_SECONDARY {
+                                        let can_lock = is_over_unobstructed_viewport(ctx, p);
+                                        vm.right_press_pos = can_lock.then_some(p);
+                                        vm.locked_look = can_lock;
+                                    }
+                                } else {
+                                    vm.buttons &= !mask;
+                                    if mask == BUTTON_SECONDARY {
+                                        vm.right_press_pos = None;
+                                        vm.locked_look = false;
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "android")]
+                            {
+                                vm.active = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if ops.is_empty() {
+        sync_mouse_lock_active();
+        return;
+    }
 
     let current_modifiers = ctx.input(|i| i.modifiers);
     for op in ops {
         match op {
             VirtualMouseOp::HardwareMouseDetected(active) => {
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+                let was_active = vm.active;
                 vm.active = active;
                 if !active {
-                    let prev_buttons = vm.buttons;
-                    let release_pos = vm.drag_pos;
                     vm.is_captured = false;
-                    vm.buttons = 0;
-                    vm.locked_look = false;
-                    vm.right_press_pos = None;
-                    release_held_buttons(raw, prev_buttons, release_pos, current_modifiers);
+                    #[cfg(target_os = "android")]
+                    winit::platform::android::set_pointer_capture_active(false);
+                    if was_active && !vm.soft_active {
+                        let prev_buttons = vm.buttons;
+                        let release_pos = vm.drag_pos;
+                        vm.buttons = 0;
+                        vm.locked_look = false;
+                        vm.right_press_pos = None;
+                        release_held_buttons(raw, prev_buttons, release_pos, current_modifiers);
+                    }
                 }
             }
             VirtualMouseOp::PointerCaptureChanged(has_capture) => {
                 let mut vm = VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+                let was_captured = vm.is_captured;
                 vm.is_captured = has_capture;
+                #[cfg(target_os = "android")]
                 if !has_capture {
+                    winit::platform::android::set_pointer_capture_active(false);
+                }
+                if !has_capture && was_captured {
                     let prev_buttons = vm.buttons;
                     let release_pos = vm.drag_pos;
                     vm.buttons = 0;
@@ -461,7 +600,10 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 let was_soft = vm.soft_active;
                 vm.soft_active = active;
                 if active && !was_soft {
-                    if !vm.initialized && screen_rect.is_positive() {
+                    // At the bottom/right edge the entire arrow falls outside
+                    // the screen. Restore it inside after rotation or resize.
+                    if screen_rect.is_positive() && (!vm.initialized
+                        || (!vm.is_captured && !screen_rect.shrink(1.0).contains(vm.pos))) {
                         vm.pos = screen_rect.center();
                         vm.drag_pos = vm.pos;
                         vm.initialized = true;
@@ -595,6 +737,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                     pressed: false,
                                     modifiers: current_modifiers,
                                 });
+                                rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                                    vm.pos,
+                                    pointer_button_id(button),
+                                    false,
+                                );
                                 continue;
                             }
                             if mask == BUTTON_SECONDARY && now {
@@ -611,6 +758,11 @@ pub fn before_frame(ctx: &egui::Context, raw: &mut egui::RawInput) {
                                 pressed: now,
                                 modifiers: current_modifiers,
                             });
+                            rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                                event_pos,
+                                pointer_button_id(button),
+                                now,
+                            );
                         }
                     }
                     vm.buttons = new_buttons;
@@ -640,6 +792,15 @@ fn sync_mouse_lock_active() {
     );
 }
 
+fn pointer_button_id(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Primary => 1,
+        PointerButton::Secondary => 2,
+        PointerButton::Middle => 3,
+        _ => 0,
+    }
+}
+
 fn release_held_buttons(
     raw: &mut egui::RawInput,
     prev_buttons: i32,
@@ -658,6 +819,11 @@ fn release_held_buttons(
                 pressed: false,
                 modifiers,
             });
+            rustudio_engine::mouse_lock::push_virtual_mouse_frame_button(
+                release_pos,
+                pointer_button_id(button),
+                false,
+            );
         }
     }
 }
@@ -1233,6 +1399,15 @@ impl VirtualMousePad {
                     self.mouse_fallback_last_pos = pos;
                     intercepted.push((MOUSE_FALLBACK_TOUCH_ID, TouchPhase::Move, pos));
                 }
+                Event::PointerMoved(pos)
+                    if allow_mouse_fallback
+                        && !self.mouse_fallback_active
+                        && pad_rect.contains(pos) =>
+                {
+                    // Keep the virtual cursor's hover position intact while the
+                    // desktop pointer moves across the touchpad/button surface.
+                    self.mouse_fallback_last_pos = pos;
+                }
                 Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
@@ -1598,6 +1773,10 @@ impl VirtualMousePad {
     /// [`Order::Tooltip`] (above other UI overlays, below the [`Order::Debug`]
     /// virtual cursor).
     pub fn show(&mut self, ctx: &egui::Context, safe_rect: Rect, kb_open: bool) {
+        self.show_with_pill_bounds(ctx, safe_rect, kb_open, safe_rect);
+    }
+
+    pub(crate) fn show_with_pill_bounds(&mut self, ctx: &egui::Context, safe_rect: Rect, kb_open: bool, pill_bounds: Rect) {
         self.sync_mode(rs::mobile_ui());
         if rs::take_virtual_mouse_reset() {
             self.pos = None;
@@ -1623,9 +1802,7 @@ impl VirtualMousePad {
 
         // Inset inside display cutouts / notches so neither the pad nor the
         // edge-docked restore pill sits inside a cutout or back-swipe edge.
-        let zoom = ctx.zoom_factor().max(0.5);
-        let [raw_l, raw_t, raw_r, raw_b] =
-            android_bridge::safe_insets_dp(ctx.pixels_per_point()).map(|v| v / zoom);
+        let [raw_l, raw_t, raw_r, raw_b] = android_bridge::safe_insets_for(ctx);
         let win = ctx.viewport_rect();
         let inset_l = (win.min.x + raw_l - safe_rect.min.x).max(0.0);
         let inset_t = (win.min.y + raw_t - safe_rect.min.y).max(0.0);
@@ -1670,6 +1847,15 @@ impl VirtualMousePad {
 
             let center_x = clamped_pos.x + pad_size.x * 0.5;
             let dock_right = center_x >= inset_rect.center().x;
+            // Dock the restore button inside the 3D view without moving or
+            // resizing the user's expanded touchpad when a panel is resized.
+            let viewport = inset_rect.intersect(pill_bounds);
+            let inset_rect = if viewport.width() >= PILL_SIZE.x + 2.0 * PAD_MARGIN
+                && viewport.height() >= PILL_SIZE.y + 2.0 * PAD_MARGIN {
+                viewport
+            } else {
+                inset_rect
+            };
             let edge_margin = 8.0;
             let pill_x = if dock_right {
                 (inset_rect.max.x - PILL_SIZE.x - edge_margin).max(inset_rect.min.x + edge_margin)
@@ -2053,6 +2239,7 @@ mod tests {
             *VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = VirtualMouseState::new();
             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
             rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+            rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
             rs::set_virtual_mouse_enabled(false);
             rs::set_virtual_mouse_sensitivity("1.0x");
             rs::set_virtual_mouse_auto_hide(true);
@@ -2075,6 +2262,7 @@ mod tests {
         *VIRTUAL_MOUSE.lock().unwrap_or_else(|e| e.into_inner()) = VirtualMouseState::new();
         QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         rustudio_engine::mouse_lock::set_virtual_mouse_active(false);
+        rustudio_engine::mouse_lock::clear_virtual_mouse_frame_buttons();
         rs::set_virtual_mouse_enabled(true);
         rs::set_virtual_mouse_sensitivity("1.0x");
         rs::set_virtual_mouse_auto_hide(true);
@@ -2127,6 +2315,25 @@ mod tests {
         vm.process_touches(ctx, &mut raw, false);
         before_frame(ctx, &mut raw);
         raw
+    }
+
+    #[test]
+    fn collapsed_pill_avoids_side_docks_without_changing_pad_layout() {
+        let _g = begin_test();
+        let ctx = test_ctx();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(926., 428.));
+        let viewport = Rect::from_min_max(Pos2::new(300., 96.), Pos2::new(730., 398.));
+        let mut vm = VirtualMousePad::new();
+        vm.collapsed = true;
+        for x in [10., 545.] {
+            let pos = Pos2::new(x, 105.);
+            vm.pos = Some(pos);
+            let raw = RawInput { screen_rect: Some(screen), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| vm.show_with_pill_bounds(ui.ctx(), screen, false, viewport));
+            output.textures_delta.clear();
+            assert!(viewport.contains_rect(vm.pill_rect().unwrap()));
+            assert_eq!(vm.pos, Some(pos));
+        }
     }
 
     #[test]
@@ -2214,6 +2421,9 @@ mod tests {
         assert!(!vm.collapsed);
         before_frame(&ctx, &mut raw_up);
         assert!(is_virtual_mouse_active());
+        set_cursor_hidden(true);
+        restore_soft_cursor();
+        assert!(!is_cursor_hidden());
 
         // Render expanded pad, tap Hide ("—") to collapse back to pill.
         run_show(&ctx, &mut vm, screen);
@@ -2785,5 +2995,328 @@ mod tests {
         assert!(!vm.is_visible(false));
         rs::set_virtual_mouse_auto_hide(false);
         assert!(vm.is_visible(false));
+    }
+
+    #[test]
+    fn android_winit_to_pointer_capture_rmb_drag_keeps_position_and_streams_deltas() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let portrait = Rect::from_min_max(Pos2::ZERO, Pos2::new(360.0, 800.0));
+        let landscape = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 360.0));
+        let mut vm = VirtualMousePad::new();
+
+        // First frame initializes in portrait (center = 180, 400).
+        let _ = pump_frame(&ctx, &mut vm, portrait, vec![]);
+
+        // Physical hardware mouse is detected (auto-hides soft virtual touchpad).
+        on_hardware_mouse_detected(true);
+        let _ = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        run_show(&ctx, &mut vm, landscape);
+
+        // Rotate to landscape and move/press RMB via uncaptured winit events at (620, 140).
+        let rmb_pos = Pos2::new(620.0, 140.0);
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            landscape,
+            vec![
+                Event::PointerMoved(rmb_pos),
+                Event::PointerButton {
+                    pos: rmb_pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert_eq!(cursor_pos(), None, "uncaptured hardware mouse uses the native OS cursor");
+        assert!(is_locked_look(), "RMB press over viewport should engage locked_look");
+
+        // Android grants pointer capture mid-drag and delivers captured ACTION_MOVE + ACTION_HOVER_MOVE.
+        on_pointer_capture_changed(true);
+        on_mouse_capture(ACTION_MOVE, 24.0, -12.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        on_mouse_capture(ACTION_HOVER_MOVE, 10.0, 4.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        let raw_drag = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        let secondary_presses = raw_drag
+            .events
+            .iter()
+            .filter(|e| matches!(e, Event::PointerButton { button: PointerButton::Secondary, pressed: true, .. }))
+            .count();
+        assert_eq!(secondary_presses, 0, "entering capture while RMB is held must not inject duplicate press");
+        let total_delta: Vec2 = raw_drag
+            .events
+            .iter()
+            .filter_map(|e| match e {
+                Event::MouseMoved(d) => Some(*d),
+                _ => None,
+            })
+            .fold(Vec2::ZERO, |a, b| a + b);
+        assert!((total_delta.x - 34.0).abs() < 1e-3 && (total_delta.y + 8.0).abs() < 1e-3, "got {total_delta:?}");
+        assert_eq!(cursor_pos(), Some(rmb_pos), "cursor must not teleport away from RMB anchor");
+
+        // Releasing RMB while captured restores anchor and clears locked_look, then returns to native cursor.
+        on_mouse_capture(ACTION_BUTTON_RELEASE, 0.0, 0.0, 0, BUTTON_SECONDARY, 0.0, 0.0, -1.0, -1.0, true);
+        on_pointer_capture_changed(false);
+        let raw_rel = pump_frame(&ctx, &mut vm, landscape, vec![]);
+        assert!(!is_locked_look());
+        assert_eq!(cursor_pos(), None);
+        assert!(raw_rel.events.iter().any(|e| matches!(
+            e,
+            Event::PointerButton { pos, button: PointerButton::Secondary, pressed: false, .. }
+            if *pos == rmb_pos
+        )));
+    }
+
+    #[test]
+    fn resize_cap_allows_large_pad_and_clamps_to_safe_area() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let big_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(1600.0, 1000.0));
+        let mut vm = VirtualMousePad::new();
+        vm.pos = Some(Pos2::new(40.0, 40.0));
+        run_show(&ctx, &mut vm, big_screen);
+
+        // Grow well past the old 420x340 cap.
+        let rz = vm.resize_rect.center();
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            big_screen,
+            vec![
+                touch_ev(80, TouchPhase::Start, rz),
+                touch_ev(80, TouchPhase::Move, rz + Vec2::new(500.0, 380.0)),
+                touch_ev(80, TouchPhase::End, rz + Vec2::new(500.0, 380.0)),
+            ],
+        );
+        run_show(&ctx, &mut vm, big_screen);
+        let grown = vm.pad_rect().unwrap();
+        assert!(grown.width() > 650.0, "expected width > 650, got {}", grown.width());
+        assert!(grown.height() > 500.0, "expected height > 500, got {}", grown.height());
+        assert!(grown.width() <= MAX_PAD_SIZE.x);
+        assert!(grown.height() <= MAX_PAD_SIZE.y);
+
+        // Exceeding MAX_PAD_SIZE clamps cleanly to MAX_PAD_SIZE.
+        let rz2 = vm.resize_rect.center();
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            big_screen,
+            vec![
+                touch_ev(81, TouchPhase::Start, rz2),
+                touch_ev(81, TouchPhase::Move, rz2 + Vec2::new(2000.0, 2000.0)),
+                touch_ev(81, TouchPhase::End, rz2 + Vec2::new(2000.0, 2000.0)),
+            ],
+        );
+        run_show(&ctx, &mut vm, big_screen);
+        let capped = vm.pad_rect().unwrap();
+        assert!((capped.width() - MAX_PAD_SIZE.x).abs() < 1.0);
+        assert!((capped.height() - MAX_PAD_SIZE.y).abs() < 1.0);
+
+        // Shrinking the viewport clamps the pad inside the smaller safe area.
+        let small_screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(600.0, 360.0));
+        run_show(&ctx, &mut vm, small_screen);
+        let clamped = vm.pad_rect().unwrap();
+        assert!(clamped.width() <= small_screen.width() - PAD_MARGIN * 2.0 + 0.5);
+        assert!(clamped.height() <= small_screen.height() - PAD_MARGIN * 2.0 + 0.5);
+    }
+
+    #[test]
+    fn desktop_hover_over_pad_preserves_virtual_cursor_and_client_zones_allow_rmb_lock() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(1000.0, 600.0));
+        let mut vm = VirtualMousePad::new();
+        run_show(&ctx, &mut vm, screen);
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        // Hovering the desktop mouse over the pad buttons strips PointerMoved so
+        // the virtual cursor does not lose hover over the Client viewport, while
+        // moving outside the pad still passes through normally.
+        let inside_pad = vm.lmb_rect.center();
+        let outside_pad = Pos2::new(120.0, 120.0);
+        let raw_hover = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![Event::PointerMoved(inside_pad), Event::PointerMoved(outside_pad)],
+        );
+        assert!(
+            !raw_hover.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == inside_pad)),
+            "hovering inside pad must not leak PointerMoved"
+        );
+        assert!(
+            raw_hover.events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == outside_pad)),
+            "hovering outside pad must remain intact"
+        );
+
+        // Register an in-app PlayClient viewport on Order::Middle (floating window).
+        let client_rect = Rect::from_min_size(Pos2::new(50.0, 50.0), Vec2::new(400.0, 300.0));
+        let mut client_layer = None;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let area = egui::Area::new(Id::new("test_play_client_window"))
+                        .order(Order::Middle)
+                        .fixed_pos(client_rect.min)
+                        .interactable(true)
+                        .show(ui.ctx(), |ui| {
+                            let _ = ui.allocate_exact_size(client_rect.size(), egui::Sense::click_and_drag());
+                        });
+                    client_layer = Some(area.response.layer_id);
+                    vm.show(ui.ctx(), screen, false);
+                },
+            );
+        }
+        let client_layer = client_layer.expect("client layer");
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(VM_VIEWPORT_ZONES_KEY), (Rect::NOTHING, Vec::<Rect>::new()));
+            d.insert_temp(Id::new(VM_CLIENT_ZONES_KEY), vec![(client_rect, client_layer)]);
+        });
+
+        assert!(
+            is_over_unobstructed_viewport(&ctx, client_rect.center()),
+            "unobstructed in-app PlayClient viewport must allow virtual mouse RMB lock"
+        );
+        assert!(
+            !is_over_unobstructed_viewport(&ctx, vm.pad_rect().unwrap().center()),
+            "pad overlay on Order::Tooltip must still block RMB lock"
+        );
+
+        // Virtual mouse button events are recorded per frame in mouse_lock and cleared next idle frame.
+        let lmb = vm.lmb_rect.center();
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(90, TouchPhase::Start, lmb)]);
+        let btns = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
+        assert!(
+            btns.iter().any(|&(_, b, pressed)| b == 1 && pressed),
+            "expected recorded primary press, got {btns:?}"
+        );
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+        assert!(
+            rustudio_engine::mouse_lock::virtual_mouse_frame_buttons().is_empty(),
+            "idle frame must clear virtual_mouse_frame_buttons"
+        );
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(90, TouchPhase::End, lmb)]);
+        let btns_up = rustudio_engine::mouse_lock::virtual_mouse_frame_buttons();
+        assert!(
+            btns_up.iter().any(|&(_, b, pressed)| b == 1 && !pressed),
+            "expected recorded primary release, got {btns_up:?}"
+        );
+    }
+
+    #[test]
+    fn entering_pointer_capture_strips_stale_winit_cancel_release_and_preserves_rmb_look() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0));
+        let mut vm = VirtualMousePad::new();
+        on_hardware_mouse_detected(true);
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        let rmb_pos = Pos2::new(420.0, 180.0);
+        let _ = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                Event::PointerMoved(rmb_pos),
+                Event::PointerButton {
+                    pos: rmb_pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(is_locked_look());
+
+        // Simulate Android cancelling the uncaptured stream on the exact frame
+        // pointer capture activates while captured relative deltas arrive.
+        on_pointer_capture_changed(true);
+        on_mouse_capture(ACTION_MOVE, 18.0, -9.0, BUTTON_SECONDARY, 0, 0.0, 0.0, -1.0, -1.0, true);
+        let raw_mid = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                Event::PointerMoved(Pos2::ZERO),
+                Event::PointerButton {
+                    pos: Pos2::ZERO,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(is_locked_look(), "stale uncaptured cancel must not drop locked_look");
+        assert!(
+            !raw_mid.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }
+            )),
+            "stale uncaptured cancel must not leak RMB release into egui: {:?}",
+            raw_mid.events
+        );
+        assert!(
+            raw_mid.events.iter().any(|e| matches!(e, Event::MouseMoved(d) if (d.x - 18.0).abs() < 1e-3 && (d.y + 9.0).abs() < 1e-3)),
+            "captured relative deltas must still stream: {:?}",
+            raw_mid.events
+        );
+        assert_eq!(cursor_pos(), Some(rmb_pos));
+    }
+
+    #[test]
+    fn soft_virtual_mouse_rmb_look_survives_stray_hardware_mouse_and_capture_false_events() {
+        let _g = begin_test();
+
+        let ctx = test_ctx();
+        let screen = Rect::from_min_max(Pos2::ZERO, Pos2::new(800.0, 400.0));
+        let mut vm = VirtualMousePad::new();
+        run_show(&ctx, &mut vm, screen);
+        let pad_rect = vm.pad_rect().unwrap();
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(VM_VIEWPORT_ZONES_KEY), (screen, vec![pad_rect]));
+        });
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![]);
+
+        let rmb = vm.rmb_rect.center();
+        let tp = vm.trackpad_rect.center();
+        let _ = pump_frame(&ctx, &mut vm, screen, vec![touch_ev(100, TouchPhase::Start, rmb)]);
+        assert!(is_locked_look());
+
+        // Stray hardware-mouse-off / capture-off callbacks while only soft virtual
+        // mouse is active must not cancel RMB look or release held soft buttons.
+        on_hardware_mouse_detected(false);
+        on_pointer_capture_changed(false);
+        let raw_drag = pump_frame(
+            &ctx,
+            &mut vm,
+            screen,
+            vec![
+                touch_ev(101, TouchPhase::Start, tp),
+                touch_ev(101, TouchPhase::Move, tp + Vec2::new(20.0, -10.0)),
+            ],
+        );
+        assert!(is_locked_look(), "soft virtual mouse RMB look must stay active");
+        assert!(
+            !raw_drag.events.iter().any(|e| matches!(
+                e,
+                Event::PointerButton { button: PointerButton::Secondary, pressed: false, .. }
+            )),
+            "stray callbacks must not release soft RMB: {:?}",
+            raw_drag.events
+        );
+        assert!(
+            raw_drag.events.iter().any(|e| matches!(e, Event::MouseMoved(d) if d.x > 0.0 && d.y < 0.0)),
+            "soft trackpad deltas must still stream: {:?}",
+            raw_drag.events
+        );
     }
 }

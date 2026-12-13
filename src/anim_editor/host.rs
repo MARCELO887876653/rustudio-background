@@ -513,6 +513,75 @@ impl AnimationEditorPlugin {
                         format!("Animation publish failed: {err}"),
                     ));
                 }
+                PublishMsg::ImportFinished { asset_id, result } => {
+                    if !matches!(
+                        self.state.active_dialog,
+                        ActiveDialog::ImportFromRoblox { loading: true, .. }
+                    ) {
+                        continue;
+                    }
+                    match result {
+                        Ok(bytes) => {
+                            let label = format!("rbxassetid://{asset_id}");
+                            match serialization::import_clip_from_rbxm_bytes(
+                                &bytes,
+                                &label,
+                                self.state.frame_rate,
+                            ) {
+                                Ok(mut data) => {
+                                    if data.metadata.name.trim().is_empty() {
+                                        data.metadata.name = format!("Animation_{asset_id}");
+                                    }
+                                    let clip_name = data.metadata.name.clone();
+                                    ops::load_animation_data(&mut self.state, data);
+                                    self.state.active_clip_ref = None;
+                                    self.state.is_dirty = true;
+                                    self.state.active_dialog = ActiveDialog::None;
+                                    self.step_rig(ctx.doc);
+                                    let msg = format!(
+                                        "Imported animation \"{clip_name}\" (rbxassetid://{asset_id})"
+                                    );
+                                    self.state
+                                        .toast
+                                        .show_notice(msg.clone(), TOAST_STAMP_SENTINEL);
+                                    ctx.requests
+                                        .push(NativePluginRequest::Log(Level::Info, msg));
+                                }
+                                Err(err) => {
+                                    let full = format!(
+                                        "Asset {asset_id} is not a valid animation: {err}"
+                                    );
+                                    if let ActiveDialog::ImportFromRoblox {
+                                        error, loading, ..
+                                    } = &mut self.state.active_dialog
+                                    {
+                                        *loading = false;
+                                        *error = Some(full.clone());
+                                    }
+                                    self.state
+                                        .toast
+                                        .show_notice(full.clone(), TOAST_STAMP_SENTINEL);
+                                    ctx.requests
+                                        .push(NativePluginRequest::Log(Level::Error, full));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            if let ActiveDialog::ImportFromRoblox {
+                                error, loading, ..
+                            } = &mut self.state.active_dialog
+                            {
+                                *loading = false;
+                                *error = Some(err.clone());
+                            }
+                            self.state
+                                .toast
+                                .show_notice(err.clone(), TOAST_STAMP_SENTINEL);
+                            ctx.requests
+                                .push(NativePluginRequest::Log(Level::Error, err));
+                        }
+                    }
+                }
             }
         }
     }
@@ -764,6 +833,8 @@ impl AnimationEditorPlugin {
             Ok(data) => {
                 ops::load_animation_data(&mut self.state, data);
                 self.state.active_clip_ref = Some(anim_ref);
+                // Loading a saved clip is not an edit. Keep recovery/imports dirty.
+                self.state.is_dirty = false;
                 self.step_rig(doc);
             }
             Err(e) => {
@@ -835,6 +906,15 @@ impl AnimationEditorPlugin {
             }
             MenuCommand::SaveAs(name) => {
                 if let Some(data) = self.state.animation_data.as_mut() {
+                    if data.metadata.name != name {
+                        if let Some(p) = self.state.event_preview.as_mut() {
+                            // Keep the source but give this copy an independent module.
+                            data.metadata.guid = crate::anim_editor::model::generate_guid();
+                            let source = std::mem::take(&mut p.link.source);
+                            p.link = Default::default();
+                            p.link.source = source;
+                        }
+                    }
                     data.metadata.name = name.clone();
                 }
                 if let Some(data) = self.state.animation_data.clone() {
@@ -874,6 +954,13 @@ impl AnimationEditorPlugin {
                 self.state.active_clip_ref = None;
                 ops::create_new_animation(&mut self.state, name);
                 self.step_rig(ctx.doc);
+            }
+            MenuCommand::ImportFromRoblox => {
+                self.state.active_dialog = ActiveDialog::ImportFromRoblox {
+                    asset_id_text: String::new(),
+                    error: None,
+                    loading: false,
+                };
             }
             MenuCommand::ImportFbx => {
                 ctx.requests.push(NativePluginRequest::OpenFileDialog {
@@ -1035,6 +1122,15 @@ impl AnimationEditorPlugin {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn handle_dialog_outcome_for_test(
+        &mut self,
+        outcome: DialogOutcome,
+        ctx: &mut NativeHostCtx<'_>,
+    ) {
+        self.handle_dialog_outcome(outcome, ctx);
+    }
+
     fn handle_dialog_outcome(&mut self, outcome: DialogOutcome, ctx: &mut NativeHostCtx<'_>) {
         match outcome {
             DialogOutcome::None => {}
@@ -1124,6 +1220,10 @@ impl AnimationEditorPlugin {
                 let tx = self.publish_sender();
                 publish::spawn_load_existing(group_id, tx);
             }
+            DialogOutcome::ImportFromRoblox(asset_id) => {
+                let tx = self.publish_sender();
+                publish::spawn_import_from_roblox(asset_id, tx);
+            }
             DialogOutcome::SubmitPublishToRoblox {
                 title,
                 description,
@@ -1199,7 +1299,7 @@ impl NativePlugin for AnimationEditorPlugin {
     }
 
     fn on_widget_close(&mut self, ctx: &mut NativeHostCtx<'_>) {
-        if self.state.active {
+        if self.state.active || self.state.rig_cache.root_ref.is_some() {
             self.release(ctx.doc);
         }
         self.state.last_synced_selection.clear();
@@ -1207,7 +1307,14 @@ impl NativePlugin for AnimationEditorPlugin {
 
     fn tick(&mut self, ctx: &mut NativeHostCtx<'_>, widget_open: bool) {
         self.poll_publish_msgs(ctx);
-        if self.state.active && !widget_open {
+        let rig_missing = self
+            .state
+            .rig_cache
+            .root_ref
+            .is_some_and(|r| !ctx.doc.exists(r));
+        if (self.state.active || self.state.rig_cache.root_ref.is_some())
+            && (!widget_open || rig_missing)
+        {
             self.release(ctx.doc);
         }
         self.sync_selection(ctx, widget_open);

@@ -666,6 +666,15 @@ impl NativePlugin for CommandBarPlugin {
         let mut bookmark_anchor: Option<Rect> = None;
         let input_id = egui::Id::new("rustudio_command_bar_input");
 
+        let (side_l, side_r) = if rustudio_core::rustudio_settings::touch_device() {
+            let insets = crate::android_bridge::safe_insets_for(&ctx);
+            (
+                insets[0].round().clamp(0.0, 120.0) as i8,
+                insets[2].round().clamp(0.0, 120.0) as i8,
+            )
+        } else {
+            (0, 0)
+        };
         let panel_resp = egui::Panel::bottom("command_bar_strip")
             .exact_size(height)
             .resizable(false)
@@ -673,8 +682,8 @@ impl NativePlugin for CommandBarPlugin {
                 egui::Frame::new()
                     .fill(bar_bg())
                     .inner_margin(Margin {
-                        left: 0,
-                        right: 4,
+                        left: side_l,
+                        right: (4i16 + side_r as i16).min(120) as i8,
                         top: 1,
                         bottom: 0,
                     }),
@@ -1008,6 +1017,25 @@ mod tests {
         // Toggle open via capability.
         assert!(ed.trigger_capability(CAPABILITY));
         assert_eq!(ed.capability_state(CAPABILITY), (true, Some(true)));
+
+        let mut bar = CommandBarPlugin::default();
+        let Some(NativePluginRequest::RunLuau { code }) = bar.submit("=111+22".into()) else {
+            panic!("expected a Command Bar request");
+        };
+        ed.run_command_bar_luau(&code);
+        assert_eq!(bar.history, ["=111+22"]);
+        assert!(ed.game.log.iter().any(|l| l.text == "> =111+22"));
+        // The VM appends a source location to printed values in Output.
+        assert!(ed.game.log.iter().any(|l| {
+            l.level == crate::app::Level::Info && l.text.split("  —  ").next() == Some("133")
+        }));
+        // Both produce syntax errors in Studio 0.750. The prefix must be
+        // first, and a line comment consumes the closing parenthesis.
+        for input in ["  =222+33", "=333+44 -- tail"] {
+            let before = ed.game.log.len();
+            ed.run_command_bar_luau(input);
+            assert!(ed.game.log.iter().skip(before).any(|l| l.level == crate::app::Level::Error));
+        }
 
         // Run a Luau command that creates a Part and prints.
         ed.run_command_bar_luau(

@@ -71,6 +71,9 @@ pub struct NativePluginMeta {
 #[derive(Debug)]
 pub enum NativePluginRequest {
     Log(Level, String),
+    PreviewSounds(Vec<Ref>),
+    OpenScript(Ref),
+    AnimationFragment(crate::anim_editor::event_preview::Invocation),
     Select(Vec<Ref>),
     OpenFileDialog {
         tag: String,
@@ -597,6 +600,7 @@ impl NativePluginHost {
 /// Registers Rustudio's default suite of modular native Rust plugins into `host`.
 pub fn register_default_suite(host: &mut NativePluginHost) {
     host.register_factory(crate::anim_editor::host::plugin_entry());
+    host.register_factory(crate::bee_animate::host::plugin_entry());
     host.register_factory(crate::command_bar::plugin_entry());
     super::builtin_suite::register(host);
 }

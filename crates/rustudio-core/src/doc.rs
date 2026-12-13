@@ -144,9 +144,11 @@ pub enum Reader {
     ClientSim = 30,
     /// Players / Teams / TextChatService dirty gate (crates/rustudio-engine/src/domains/players_chat.rs).
     PlayersChat = 31,
+    /// A connected Play client receives only changes to its filtered replica.
+    PlayNetwork = 32,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayersChat as usize + 1;
+const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
 
 const FILTERED_READERS: usize = 10;
 
@@ -254,7 +256,8 @@ pub struct Document {
     pub revision: u64,
     /// Bumped only on real place-content edits (excluding CoreGui/PluginGui
     /// unsaved services, Studio's local Camera, and render-only `mark_all()`),
-    /// so Team Create auto-reconnect isn't paused by background UI/plugin ticks.
+    /// so dirty state and Team Create auto-reconnect ignore camera moves and
+    /// background UI/plugin ticks.
     pub place_revision: u64,
     saved_revision: u64,
     pub selection: Vec<Ref>,
@@ -262,6 +265,8 @@ pub struct Document {
     pub id: u64,
     /// Bumped when instances are added, moved, removed or renamed.
     pub tree_revision: u64,
+    /// Explorer retains its painted rows independently of the tree structure.
+    pub icon_revision: u64,
     /// Bumped only on structural tree mutations (`mark_tree` / `mark_all`),
     /// not on `Name` changes or general-journal overflows.
     pub structure_revision: u64,
@@ -277,6 +282,19 @@ pub struct Document {
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
+    /// Transient Edit-mode visual CFrame overrides for animation previews.
+    /// Never serialized, pushed to ChangeHistory, or replicated over Team Create.
+    pub visual_part_cframes: std::collections::HashMap<Ref, Xform>,
+    /// Transient Edit-mode `FaceControls` FACS preview weights (`(fc_ref, prop)`).
+    /// Never serialized or replicated over Team Create.
+    visual_numbers: std::collections::HashMap<(Ref, Ustr), f32>,
+    pub visual_facs: std::collections::HashMap<(Ref, Ustr), f32>,
+    /// Monotonic counter bumped whenever `visual_part_cframes` or `visual_facs`
+    /// changes so local viewport renderers update immediately.
+    pub visual_pose_revision: u64,
+    /// Rolling log of `(visual_pose_revision, ref)` notifications for local
+    /// viewport renderers (`BasePart::notifyVisuallyMoved`).
+    visual_pose_events: Vec<(u64, Ref)>,
 }
 
 #[path = "doc_history.rs"]
@@ -625,8 +643,60 @@ fn prop_plan(class: Ustr, key: Ustr) -> Option<std::rc::Rc<PropPlan>> {
     plan
 }
 
+/// Windows Studio 0.750 stores Folder.IconTint in three bytes. The setter
+/// floors each channel times 256, caps positive overflow, and takes the low
+/// byte for negative values. See checks/parity/folder-icon-tint.md.
+pub fn folder_icon_rgb(c: rbx_dom_weak::types::Color3) -> [u8; 3] {
+    [c.r, c.g, c.b].map(|v| {
+        let scaled = (v * 256.0).floor();
+        if (-2_147_483_648.0..2_147_483_648.0).contains(&scaled) {
+            (scaled as i32).min(255) as u8
+        } else {
+            0
+        }
+    })
+}
+
 pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
-    rbx_reflection_database::get().unwrap_or_else(|_| rbx_reflection_database::get_bundled())
+    // Studio 0.750. Keep descriptors even when the editor beta is off:
+    // opening and saving a place must not strip a newer component.
+    use rbx_reflection::{ClassDescriptor, DataType, EnumDescriptor, PropertyDescriptor, Scriptability};
+    use rbx_dom_weak::types::{Color3, Enum};
+    static DB: std::sync::OnceLock<rbx_reflection::ReflectionDatabase<'static>> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = rbx_reflection_database::get()
+            .unwrap_or_else(|_| rbx_reflection_database::get_bundled()).clone();
+        let mut strength = EnumDescriptor::new("UIBlurStrength");
+        strength.items.extend([("Light", 0), ("Medium", 1), ("Heavy", 2)]);
+        db.enums.entry(strength.name).or_insert(strength);
+        let mut blur = ClassDescriptor::new("UIBlur");
+        blur.superclass = Some("UIComponent");
+        for (name, default) in [
+            ("Color", Variant::Color3(Color3::new(1., 1., 1.))),
+            ("Enabled", Variant::Bool(true)),
+            ("Strength", Variant::Enum(Enum::from_u32(2))),
+            ("Transparency", Variant::Float32(0.)),
+        ] {
+            let ty = if name == "Strength" { DataType::Enum("UIBlurStrength") } else { DataType::Value(default.ty()) };
+            let mut property = PropertyDescriptor::new(name, ty);
+            property.scriptability = Scriptability::ReadWrite;
+            blur.properties.insert(name, property);
+            blur.default_properties.insert(name, default);
+        }
+        db.classes.entry(blur.name).or_insert(blur);
+        // The bundled database predates Folder.IconTint. Binary property
+        // columns fill omitted values from the class default (Studio 0.750).
+        if let Some(folder) = db.classes.get_mut("Folder") {
+            let black = Variant::Color3(Color3::new(0., 0., 0.));
+            folder.properties.entry("IconTint").or_insert_with(|| {
+                let mut tint = PropertyDescriptor::new("IconTint", DataType::Value(black.ty()));
+                tint.scriptability = Scriptability::ReadWrite;
+                tint
+            });
+            folder.default_properties.entry("IconTint").or_insert(black);
+        }
+        db
+    })
 }
 
 /// Reflection database sanitized for `rbx_binary` serialization.
@@ -688,6 +758,18 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                     p.kind = PropertyKind::Canonical {
                         serialization: PropertySerialization::Serializes,
                     };
+                }
+            }
+        }
+        // Both Decal getters read the same slot in Studio 0.750. Use the
+        // existing Texture -> TextureContent migration for legacy ColorMap
+        // too. Texture inherits these descriptors, SurfaceAppearance does not.
+        if let Some(decal) = cloned.classes.get_mut("Decal") {
+            for (name, alias_for) in [("ColorMap", "Texture"), ("ColorMapContent", "TextureContent")] {
+                if decal.properties.contains_key(alias_for) {
+                    if let Some(property) = decal.properties.get_mut(name) {
+                        property.kind = PropertyKind::Alias { alias_for };
+                    }
                 }
             }
         }
@@ -765,16 +847,67 @@ fn expects_color3(class: &str, prop: &str) -> bool {
 }
 
 fn has_color3uint8_mismatch(dom: &WeakDom, refs: &[Ref]) -> bool {
+    refs.iter().any(|&root| dom.descendants_of(root).any(has_legacy_color))
+}
+
+fn has_legacy_color(inst: &rbx_dom_weak::Instance) -> bool {
+    inst.properties.iter().any(|(k, v)| {
+        matches!(v, Variant::Color3uint8(_)) && expects_color3(&inst.class, k.as_str())
+    })
+}
+
+// A raw imported DOM can contain multiple views of one texture. Preserve
+// an explicit modern value (even Content.none) over any stale legacy URI.
+// rbx_binary already prioritizes modern over legacy, but two modern or two
+// legacy properties compete in hash order. XML writes all of them.
+pub(crate) const DECAL_VIEWS: [&str; 4] = ["TextureContent", "ColorMapContent", "Texture", "ColorMap"];
+
+/// Ignore an overridden URI when embedding local bytes or asking to upload
+/// them. Otherwise the file would contain an unreferenced payload.
+pub fn shadowed_decal_view(inst: &rbx_dom_weak::Instance, key: &str) -> bool {
+    matches!(inst.class.as_str(), "Decal" | "Texture")
+        && DECAL_VIEWS.iter().position(|name| *name == key).is_some_and(|i| {
+            DECAL_VIEWS[..i].iter().any(|k| inst.properties.contains_key(&ustr(k)))
+        })
+}
+
+fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
+    static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
+    let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
+    let decal = crate::ukey!("Decal");
+    let texture = crate::ukey!("Texture");
+    let mut decals = Vec::new();
+    let mut colors = false;
     for &root in refs {
         for inst in dom.descendants_of(root) {
-            for (k, v) in &inst.properties {
-                if matches!(v, Variant::Color3uint8(_)) && expects_color3(&inst.class, k.as_str()) {
-                    return true;
+            if (inst.class == decal || inst.class == texture) && inst.properties.len() > 1 {
+                let [texture, map, old_texture, old_map] =
+                    keys.map(|key| inst.properties.contains_key(&key));
+                if (texture && map) || (old_texture && old_map)
+                    || (xml && (texture || map) && (old_texture || old_map))
+                {
+                    decals.push(inst.referent());
                 }
             }
+            colors = colors || has_legacy_color(inst);
         }
     }
-    false
+    if !colors && decals.is_empty() {
+        return None;
+    }
+    let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
+    let (roots, map) = dom.clone_multiple_into_external_mapped(refs, &mut clean);
+    if colors {
+        normalize_color3_types_for_refs(&mut clean, &roots);
+    }
+    for r in decals {
+        let inst = clean.get_by_ref_mut(map[&r]).unwrap();
+        let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
+        for key in &keys[first + 1..] {
+            inst.properties.remove(key);
+        }
+    }
+    Some((clean, roots))
 }
 
 fn normalize_color3_types_for_refs(dom: &mut WeakDom, refs: &[Ref]) {
@@ -849,6 +982,95 @@ pub fn binary_to_writer_zstd<W: std::io::Write>(
     binary_to_writer_with_compression(writer, dom, refs, rbx_binary::CompressionType::Zstd)
 }
 
+/// Point-in-time snapshot of a document's saveable subtree for background
+/// serialization (cloud save/publish, auto-recovery).
+///
+/// Capturing a [`SaveSnapshot`] via [`Document::save_snapshot_async`] is O(1)
+/// in the common case because [`WeakDom`] uses `Arc` copy-on-write storage.
+/// Callers should encode and drop the snapshot before performing network or
+/// disk I/O so the shared `WeakDom` refcount returns to 1 promptly.
+pub struct SaveSnapshot {
+    dom: WeakDom,
+    roots: Vec<Ref>,
+    terrain: Vec<(Ref, crate::terrain::Voxels)>,
+}
+
+impl SaveSnapshot {
+    pub fn dom(&self) -> &WeakDom {
+        &self.dom
+    }
+
+    pub fn roots(&self) -> &[Ref] {
+        &self.roots
+    }
+
+    /// Visits every instance in the saveable subtrees rooted at [`Self::roots`],
+    /// excluding unsaved session services such as `CoreGui` and `PluginGuiService`.
+    pub fn for_each_instance(&self, mut f: impl FnMut(&rbx_dom_weak::Instance)) {
+        let mut stack: Vec<Ref> = self.roots.iter().rev().copied().collect();
+        while let Some(r) = stack.pop() {
+            let Some(inst) = self.dom.get_by_ref(r) else { continue };
+            f(inst);
+            stack.extend(inst.children().iter().rev().copied());
+        }
+    }
+
+    /// Counts all instances in the saveable subtrees rooted at [`Self::roots`].
+    pub fn instance_count(&self) -> usize {
+        let mut count = 0;
+        self.for_each_instance(|_| count += 1);
+        count
+    }
+
+    /// Materializes any captured shared-terrain snapshots into the DOM and
+    /// returns the owned `(WeakDom, Vec<Ref>)`.
+    pub fn into_materialized(mut self) -> (WeakDom, Vec<Ref>) {
+        if !self.terrain.is_empty() {
+            crate::terrain_store::materialize_snapshots(&mut self.dom, self.terrain);
+        }
+        (self.dom, self.roots)
+    }
+
+    /// Encodes the snapshot in Roblox binary format (LZ4), materializing any
+    /// captured shared terrain on the caller's thread and dropping the
+    /// snapshot's `WeakDom` handle before returning.
+    pub fn encode_binary<W: std::io::Write>(
+        self,
+        writer: W,
+    ) -> Result<(), rbx_binary::EncodeError> {
+        let (dom, roots) = self.into_materialized();
+        binary_to_writer(writer, &dom, &roots)
+    }
+
+    /// Encodes the snapshot in Roblox binary format with Zstd chunk compression,
+    /// materializing any captured shared terrain on the caller's thread and
+    /// dropping the snapshot's `WeakDom` handle before returning.
+    pub fn encode_binary_zstd<W: std::io::Write>(
+        self,
+        writer: W,
+    ) -> Result<(), rbx_binary::EncodeError> {
+        let (dom, roots) = self.into_materialized();
+        binary_to_writer_zstd(writer, &dom, &roots)
+    }
+}
+
+/// Local saves and recovery files must survive losing the import session.
+/// Publishing uses the ordinary serializers and requires Roblox asset IDs.
+pub fn local_to_writer<W: std::io::Write>(
+    dom: &WeakDom,
+    refs: &[Ref],
+    xml: bool,
+    out: W,
+) -> Result<(), String> {
+    let saved = crate::asset_import::with_imports(dom, refs);
+    let dom = saved.as_ref().unwrap_or(dom);
+    if xml {
+        xml_to_writer(dom, refs, out)
+    } else {
+        binary_to_writer(out, dom, refs).map_err(|e| e.to_string())
+    }
+}
+
 /// Serializes `refs` from `dom` to `out` in Roblox XML format, mirroring
 /// [`binary_to_writer`]'s defense-in-depth `Color3uint8 → Color3` normalization
 /// guard so XML place/model exports never fail on legacy rigs.
@@ -857,13 +1079,11 @@ pub fn xml_to_writer<W: std::io::Write>(
     refs: &[Ref],
     out: W,
 ) -> Result<(), String> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
-        return rbx_xml::to_writer_default(out, &clean, &roots).map_err(|e| e.to_string());
+    let options = rbx_xml::EncodeOptions::new().reflection_database(serialize_db());
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, true) {
+        return rbx_xml::to_writer(out, &clean, &roots, options).map_err(|e| e.to_string());
     }
-    rbx_xml::to_writer_default(out, dom, refs).map_err(|e| e.to_string())
+    rbx_xml::to_writer(out, dom, refs, options).map_err(|e| e.to_string())
 }
 
 fn binary_to_writer_with_compression<W: std::io::Write>(
@@ -872,10 +1092,7 @@ fn binary_to_writer_with_compression<W: std::io::Write>(
     refs: &[Ref],
     compression: rbx_binary::CompressionType,
 ) -> Result<(), rbx_binary::EncodeError> {
-    if has_color3uint8_mismatch(dom, refs) {
-        let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = dom.clone_multiple_into_external(refs, &mut clean);
-        normalize_color3_types_for_refs(&mut clean, &roots);
+    if let Some((clean, roots)) = serialization_snapshot(dom, refs, false) {
         return binary_serializer()
             .compression_type(compression)
             .serialize(writer, &clean, &roots);
@@ -912,6 +1129,53 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
+/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
+/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
+/// `false` for `root` itself, descendants of `root`, and removed/limbo
+/// instances that are no longer in `d.dom`.
+fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return false;
+    }
+    let Some(mut inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    loop {
+        let p = inst.parent();
+        if p == root {
+            return false;
+        }
+        if p.is_none() {
+            return true;
+        }
+        match d.dom.get_by_ref(p) {
+            Some(parent_inst) => inst = parent_inst,
+            None => return true,
+        }
+    }
+}
+
+/// True when `r` is a `Plugin` orphan root or a descendant of one.
+fn in_plugin_tree(d: &Document, r: Ref) -> bool {
+    let root = d.dom.root_ref();
+    if r == root {
+        return false;
+    }
+    let mut cur = r;
+    while let Some(inst) = d.dom.get_by_ref(cur) {
+        let p = inst.parent();
+        if p == root {
+            return false;
+        }
+        if p.is_none() {
+            return inst.class.as_str() == "Plugin";
+        }
+        cur = p;
+    }
+    false
+}
+
 // ------------------------------------------- property readers (shared)
 
 #[inline]
@@ -934,6 +1198,9 @@ pub fn vec3_of(v: Option<Variant>) -> Option<Vec3> {
 
 #[inline]
 pub fn xform_of(doc: &Document, r: Ref) -> Option<Xform> {
+    if let Some(&xf) = doc.visual_part_cframes.get(&r) {
+        return Some(xf.orthonormalized());
+    }
     let key = crate::ukey!("CFrame");
     let inst = doc.dom.get_by_ref(r)?;
     // The pose journal normally points to a saved CFrame. Read the borrowed
@@ -1002,6 +1269,24 @@ pub fn is_a(class: &str, base: &str) -> bool {
         }
         "BaseScript" => {
             return matches!(class, "Script" | "LocalScript" | "CoreScript");
+        }
+        "JointInstance" => {
+            return matches!(
+                class,
+                "DynamicRotate"
+                    | "RotateP"
+                    | "RotateV"
+                    | "Glue"
+                    | "ManualSurfaceJointInstance"
+                    | "ManualGlue"
+                    | "ManualWeld"
+                    | "Motor"
+                    | "Motor6D"
+                    | "Rotate"
+                    | "Snap"
+                    | "VelocityMotor"
+                    | "Weld"
+            );
         }
         "BasePart" => {
             match class {
@@ -1144,8 +1429,8 @@ pub fn is_a(class: &str, base: &str) -> bool {
             let db = db();
             let v = match db.classes.get(class) {
                 Some(c) => db.superclasses_iter(c).any(|d| d.name == base),
-                // Classes newer than the reflection database (UIBlur,
-                // ParticleEmitter2D…): the API dump's hierarchy.
+                // Classes newer than the reflection database (e.g.
+                // ParticleEmitter2D): the API dump's hierarchy.
                 None => crate::api::get().is_some_and(|a| a.is_a(class, base)),
             };
             CACHE.with(|c| c.borrow_mut().entry(base.into()).or_default().insert(class.into(), v));
@@ -1159,6 +1444,9 @@ pub fn is_a(class: &str, base: &str) -> bool {
 }
 
 pub fn is_service(class: &str) -> bool {
+    if class == "FeatureMatchingService" {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1174,13 +1462,101 @@ pub fn is_singleton(class: &str) -> bool {
     class == "Terrain"
 }
 
+/// Whether `class` may be instantiated when deserializing a model (`.rbxm` /
+/// `.rbxmx` paste, drag-drop, or `InsertService:LoadAsset`).
+///
+/// Matches Roblox Studio's serializer: root/runtime-only classes without a
+/// model-serialization creator (`DataModel`, `Player`, `Terrain`, `CoreGui`,
+/// `CorePackages`, settings/plugin/replicator singletons) are skipped, while
+/// serializable geometry classes such as `UnionOperation`, `NegateOperation`,
+/// `IntersectOperation`, and `MeshPart` are preserved.
+pub fn is_model_deserializable(class: &str) -> bool {
+    !is_singleton(class)
+        && !matches!(
+            class,
+            "DataModel"
+                | "Player"
+                | "CoreGui"
+                | "CorePackages"
+                | "GlobalSettings"
+                | "UserSettings"
+                | "Studio"
+                | "Plugin"
+                | "PluginManager"
+                | "PluginToolbar"
+                | "PluginToolbarButton"
+                | "PluginMenu"
+                | "PluginAction"
+                | "ClientReplicator"
+                | "ServerReplicator"
+                | "NetworkClient"
+                | "NetworkServer"
+                | "Mouse"
+                | "PluginMouse"
+                | "PlayerMouse"
+        )
+}
+
+/// Prunes classes that cannot be deserialized into a model or parented under
+/// a non-`DataModel` container (services such as `ServerScriptService` and
+/// `ServerStorage`), both at top-level and inside nested subtrees, returning
+/// the remaining top-level refs.
+pub fn prune_model_dom(tmp: &mut WeakDom, allow_root_services: bool) -> Vec<Ref> {
+    let roots: Vec<Ref> = tmp
+        .root()
+        .children()
+        .iter()
+        .copied()
+        .filter(|r| {
+            tmp.get_by_ref(*r).is_some_and(|i| {
+                is_model_deserializable(&i.class) && (allow_root_services || !is_service(&i.class))
+            })
+        })
+        .collect();
+    let mut drop_descendants = Vec::new();
+    for &root in &roots {
+        for inst in tmp.descendants_of(root) {
+            let r = inst.referent();
+            if r == root {
+                continue;
+            }
+            if !is_model_deserializable(&inst.class) || is_service(&inst.class) {
+                drop_descendants.push(r);
+            }
+        }
+    }
+    for r in drop_descendants {
+        if tmp.get_by_ref(r).is_some() {
+            tmp.destroy(r);
+        }
+    }
+    roots
+}
+
+pub fn editor_visible(class: &str) -> bool {
+    class != "UIBlur" || crate::beta::enabled(&crate::beta::UI_BLUR)
+}
+
 pub fn is_creatable(class: &str) -> bool {
+    if !editor_visible(class) { return false; }
     is_script_creatable(class) && db().classes.get(class).is_some_and(|c| !c.tags.contains(&ClassTag::Deprecated))
 }
 
 /// What `Instance.new` accepts: Studio creates deprecated classes too
 /// (FunctionalTest, Hint, Message); only the Insert Object list hides them.
 pub fn is_script_creatable(class: &str) -> bool {
+    if matches!(
+        class,
+        "AudioStreamReader"
+            | "AudioStreamWriter"
+            | "HeightmapImporterService"
+            | "MemoryStoreService"
+            | "ProximityPromptService"
+            | "TestService"
+            | "VirtualInputManager"
+    ) {
+        return true;
+    }
     match db().classes.get(class) {
         Some(c) => !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service),
         // Newer than the reflection database: as the API dump says.
@@ -1254,11 +1630,15 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
             return Some((*n, *v));
         }
     }
-    crate::api::get()?
-        .enums
-        .get(enum_type)?
+    let api = crate::api::get()?;
+    let items = api.enums.get(enum_type)?;
+    items
         .iter()
         .find(|(n, _)| n == name)
+        .or_else(|| {
+            let now = api.legacy_enum_items.get(&(enum_type.to_string(), name.to_string()))?;
+            items.iter().find(|(n, _)| n == now)
+        })
         .map(|(n, v)| (n.as_str(), *v))
 }
 
@@ -1266,8 +1646,8 @@ pub fn enum_item_by_name(enum_type: &str, name: &str) -> Option<(&'static str, u
 /// else the API dump).
 pub fn enum_item_name(enum_type: &str, value: u32) -> Option<String> {
     if let Some(e) = db().enums.get(enum_type) {
-        if let Some(name) = e.items.iter().find(|(_, v)| **v == value).map(|(k, _)| k.to_string()) {
-            return Some(name);
+        if let Some((k, _)) = e.items.iter().find(|(_, v)| **v == value) {
+            return Some(k.to_string());
         }
     }
     crate::api::get()?
@@ -1342,6 +1722,7 @@ impl Document {
             selection: Vec::new(),
             id: NEXT_DOC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             tree_revision: 0,
+            icon_revision: 0,
             structure_revision: 0,
             place_tree_revision: 0,
             place_attributes_revision: 0,
@@ -1355,6 +1736,11 @@ impl Document {
                 graph_pos: std::sync::atomic::AtomicU64::new(0),
             },
             history: Default::default(),
+            visual_part_cframes: std::collections::HashMap::new(),
+            visual_numbers: Default::default(),
+            visual_facs: std::collections::HashMap::new(),
+            visual_pose_revision: 0,
+            visual_pose_events: Vec::new(),
         }
     }
 
@@ -1370,15 +1756,28 @@ impl Document {
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
         self.revision += 1;
         let in_unsaved = in_unsaved_service(self, r);
-        if !in_unsaved && self.dom.get_by_ref(r).is_none_or(|i| i.class.as_str() != "Camera") {
+        let s = name.as_str();
+        let is_local_only = in_unsaved
+            || is_orphan_in_dom(self, r)
+            || self.dom.get_by_ref(r).is_some_and(|i| {
+                i.class.as_str() == "Camera"
+                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
+                    || (s == "Transform"
+                        && matches!(
+                            i.class.as_str(),
+                            "Motor6D" | "AnimationConstraint" | "Bone"
+                        ))
+            });
+        if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
         }
-        let s = name.as_str();
         if s == "Name" {
             self.tree_revision += 1;
             if !in_unsaved {
                 self.place_tree_revision += 1;
             }
+        } else if matches!(s, "IconTint" | "Shape") {
+            self.icon_revision = self.icon_revision.wrapping_add(1);
         } else if s == "Attributes" && !in_unsaved {
             self.place_attributes_revision += 1;
         }
@@ -1389,13 +1788,150 @@ impl Document {
         self.push_mark(mark);
     }
 
+    /// Preview-only numeric animation. Never write keys to the DOM, undo history or Team Create.
+    pub fn set_visual_number(&mut self, r: Ref, name: &str, value: Option<f32>) {
+        let k = (r, key(name));
+        if self.visual_numbers.get(&k).copied() == value { return; }
+        if let Some(v) = value {
+            self.visual_numbers.insert(k, v);
+        } else {
+            self.visual_numbers.remove(&k);
+        }
+        self.revision = self.revision.wrapping_add(1);
+        // Only emitter and lighting caches consume these overrides.
+        self.journal.read[Reader::Effects as usize] = None;
+        self.journal.read[Reader::Lights as usize] = None;
+    }
+
+    pub fn visual_prop(&self, r: Ref, name: &str) -> Option<Variant> {
+        if !self.visual_numbers.is_empty() {
+            if let Some(&v) = self.visual_numbers.get(&(r, key(name))) {
+                return Some(Variant::Float32(v));
+            }
+        }
+        self.prop(r, name)
+    }
+
+    fn notify_visual_pose(&mut self, r: Ref) {
+        const MAX_VISUAL_POSE_EVENTS: usize = 8192;
+        self.revision = self.revision.wrapping_add(1);
+        self.visual_pose_revision = self.visual_pose_revision.wrapping_add(1);
+        self.visual_pose_events.push((self.visual_pose_revision, r));
+        if self.visual_pose_events.len() > MAX_VISUAL_POSE_EVENTS {
+            let drain_n = self.visual_pose_events.len() - MAX_VISUAL_POSE_EVENTS / 2;
+            self.visual_pose_events.drain(..drain_n);
+        }
+    }
+
+    /// Sets a transient Edit-mode visual `CFrame` override for `BasePart` `r`
+    /// without mutating `doc.dom`, `place_revision`, undo history, or Team Create.
+    pub fn set_visual_part_cframe(&mut self, r: Ref, xf: Xform) {
+        self.visual_part_cframes.insert(r, xf);
+        self.notify_visual_pose(r);
+    }
+
+    /// Clears a transient Edit-mode visual `CFrame` override for `r`, snapping
+    /// the local viewport back to the untouched DOM `CFrame`.
+    pub fn clear_visual_part_cframe(&mut self, r: Ref) {
+        if self.visual_part_cframes.remove(&r).is_some() {
+            self.notify_visual_pose(r);
+        }
+    }
+
+    /// Clears transient visual `CFrame` overrides for a set of parts.
+    pub fn clear_visual_part_cframes(&mut self, refs: impl IntoIterator<Item = Ref>) {
+        for r in refs {
+            self.clear_visual_part_cframe(r);
+        }
+    }
+
+    /// Sets a transient Edit-mode `FaceControls` FACS weight preview without
+    /// mutating `doc.dom`, `place_revision`, or Team Create.
+    pub fn set_visual_facs(&mut self, fc_ref: Ref, prop: Ustr, val: f32) {
+        let prev = self.visual_facs.insert((fc_ref, prop), val);
+        if prev.is_none_or(|p| (p - val).abs() > 1e-6) {
+            self.notify_visual_pose(fc_ref);
+            if let Some(parent) = self.dom.get_by_ref(fc_ref).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Clears all transient `FaceControls` preview weights for `fc_ref`.
+    pub fn clear_visual_facs(&mut self, fc_ref: Ref) {
+        let before = self.visual_facs.len();
+        self.visual_facs.retain(|&(r, _), _| r != fc_ref);
+        if self.visual_facs.len() != before {
+            self.notify_visual_pose(fc_ref);
+            if let Some(parent) = self.dom.get_by_ref(fc_ref).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Clears all transient Edit-mode visual pose overrides (parts + FACS).
+    pub fn clear_all_visual_poses(&mut self) {
+        if !self.visual_numbers.is_empty() {
+            self.visual_numbers.clear();
+            self.mark_render_readers();
+        }
+        let parts: Vec<Ref> = self.visual_part_cframes.drain().map(|(r, _)| r).collect();
+        for r in parts {
+            self.notify_visual_pose(r);
+        }
+        let mut fc_refs = Vec::new();
+        for ((fc, _), _) in self.visual_facs.drain() {
+            if !fc_refs.contains(&fc) {
+                fc_refs.push(fc);
+            }
+        }
+        for fc in fc_refs {
+            self.notify_visual_pose(fc);
+            if let Some(parent) = self.dom.get_by_ref(fc).map(|i| i.parent()) {
+                if parent.is_some() {
+                    self.notify_visual_pose(parent);
+                }
+            }
+        }
+    }
+
+    /// Returns the `Ref`s notified via visual pose updates strictly after
+    /// `since_rev`, or `None` if the rolling log wrapped past `since_rev`.
+    pub fn visual_pose_dirty_since(&self, since_rev: u64) -> Option<Vec<Ref>> {
+        if since_rev == self.visual_pose_revision {
+            return Some(Vec::new());
+        }
+        if let Some(&(oldest, _)) = self.visual_pose_events.first() {
+            if since_rev.saturating_add(1) < oldest {
+                return None;
+            }
+        }
+        let mut out = Vec::new();
+        for &(rev, r) in &self.visual_pose_events {
+            if rev > since_rev {
+                out.push(r);
+            }
+        }
+        Some(out)
+    }
+
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
         self.revision += 1;
         self.tree_revision += 1;
         self.structure_revision += 1;
-        if !in_unsaved_service(self, r) {
+        let in_unsaved = in_unsaved_service(self, r);
+        let is_local_only = in_unsaved
+            || in_plugin_tree(self, r)
+            || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
+        if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
+        }
+        if !in_unsaved {
             self.place_tree_revision += 1;
             self.place_attributes_revision += 1;
         }
@@ -1406,6 +1942,7 @@ impl Document {
 
     /// Everything may have changed: readers rebuild.
     pub fn mark_all(&mut self) {
+        self.revision += 1;
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
@@ -1748,12 +2285,6 @@ impl Document {
         for class in ["Teams", "SoundService"] {
             root.add_child(InstanceBuilder::new(class).with_name(class));
         }
-        // Studio's new places start with TextChatService (Enum.ChatVersion.TextChatService = 1).
-        root.add_child(
-            InstanceBuilder::new("TextChatService")
-                .with_name("TextChatService")
-                .with_property("ChatVersion", Variant::Enum(rbx_dom_weak::types::Enum::from_u32(1))),
-        );
         let mut doc = Self::from_dom(
             WeakDom::new(root),
             DocKind::Place,
@@ -1791,23 +2322,45 @@ impl Document {
     /// A deep copy of the whole DataModel for a play session (new refs; Ref
     /// properties inside the copy point at the copied instances).
     pub fn clone_for_play(&self, title: String) -> Self {
+        self.clone_for_play_mapped(title).0
+    }
+
+    /// Like [`Document::clone_for_play`], also returning the `old_ref -> new_ref`
+    /// map for every cloned instance (including the root).
+    pub fn clone_for_play_mapped(&self, title: String) -> (Self, rustc_hash::FxHashMap<Ref, Ref>) {
         let root = self.dom.root();
-        // (Play's DataModels are "Game" whatever the edit one is called:
-        // .)
-        let mut builder = InstanceBuilder::new(root.class).with_name("Game");
-        for (k, v) in &root.properties {
-            builder.add_property(*k, v.clone());
-        }
+        // (Play's DataModels are "Game" whatever the edit one is called.)
+        let builder = InstanceBuilder::new(root.class)
+            .with_name("Game")
+            .with_prop_map(root.properties.clone());
         let mut dom = WeakDom::new(builder);
         dom.reserve(self.dom.len());
         let kids = root.children().to_vec();
-        let copies = self.dom.clone_multiple_into_external(&kids, &mut dom);
+        let (copies, raw_map) = self.dom.clone_multiple_into_external_mapped(&kids, &mut dom);
         let new_root = dom.root_ref();
         for c in copies {
             dom.transfer_within(c, new_root);
         }
+        let mut map = rustc_hash::FxHashMap::with_capacity_and_hasher(raw_map.len() + 1, Default::default());
+        map.insert(root.referent(), new_root);
+        map.extend(raw_map);
         let mut doc = Self::from_dom(dom, DocKind::Place, self.path.clone(), title);
         doc.cloud = self.cloud.clone();
+        (doc, map)
+    }
+
+    /// Converts a dedicated edit copy into a Play server `Document` in place
+    /// (preserving every `Ref` so Edit → Server rekeying is identity and
+    /// skipping the redundant 200k-instance `clone_for_play` pass).
+    pub fn into_play_doc(mut self, title: String) -> Self {
+        let root_ref = self.dom.root_ref();
+        if let Some(root) = self.dom.get_by_ref_mut(root_ref) {
+            root.name = "Game".to_string();
+        }
+        let path = self.path.take();
+        let cloud = self.cloud.take();
+        let mut doc = Self::from_dom(self.dom, DocKind::Place, path, title);
+        doc.cloud = cloud;
         doc
     }
 
@@ -2697,11 +3250,11 @@ impl Document {
             || head.starts_with(b"<?xml");
         let mut dom = if xml {
             let clean = strip_invalid_xml_char_refs(head);
-            match rbx_xml::from_reader_default(Cursor::new(clean.as_ref())) {
+            match rbx_xml::from_reader(Cursor::new(clean.as_ref()), rbx_xml::DecodeOptions::new().reflection_database(db())) {
                 Ok(dom) => dom,
                 Err(first_err) => {
                     if let Some(fixed) = normalize_xml_struct_properties(clean.as_ref()) {
-                        match rbx_xml::from_reader_default(Cursor::new(&fixed)) {
+                        match rbx_xml::from_reader(Cursor::new(&fixed), rbx_xml::DecodeOptions::new().reflection_database(db())) {
                             Ok(dom) => dom,
                             Err(retry_err) => {
                                 return Err(format!("{retry_err} (original: {first_err})"));
@@ -2714,8 +3267,9 @@ impl Document {
             }
         } else {
             let clean = strip_binary_signature_chunks(bytes);
-            rbx_binary::from_reader(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
+            rbx_binary::Deserializer::new().reflection_database(db()).deserialize(Cursor::new(clean.as_ref())).map_err(|e| e.to_string())?
         };
+        crate::asset_import::restore_imports(&mut dom);
         normalize_color3_types_in_place(&mut dom);
         Ok(dom)
     }
@@ -2909,6 +3463,16 @@ impl Document {
                 added.push(*svc);
             }
         }
+        // Match Studio's new places (Enum.ChatVersion.TextChatService = 1).
+        // Older builds also saved an empty service when the source omitted it.
+        // Keep any explicit version, including LegacyChatService (0).
+        if let Some(chat) = self.find_child(root, "TextChatService") {
+            let service = self.dom.get_by_ref_mut(chat).unwrap();
+            let version = ustr("ChatVersion");
+            if !service.properties.contains_key(&version) {
+                service.properties.insert(version, Variant::Enum(Enum::from_u32(1)));
+            }
+        }
         if let Some(sp) = self.find_child(root, "StarterPlayer") {
             for svc in ["StarterPlayerScripts", "StarterCharacterScripts"] {
                 if self.find_child(sp, svc).is_none() {
@@ -3022,6 +3586,14 @@ impl Document {
     }
 
     pub fn encode(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        self.encode_impl(refs, xml, false)
+    }
+
+    pub fn encode_local(&self, refs: &[Ref], xml: bool) -> Result<Vec<u8>, String> {
+        self.encode_impl(refs, xml, true)
+    }
+
+    fn encode_impl(&self, refs: &[Ref], xml: bool, local: bool) -> Result<Vec<u8>, String> {
         // (a shared terrain grid's stand-in is saved as its voxels)
         let copied;
         let (dom, refs) = if crate::terrain_store::has_stand_in(&self.dom) {
@@ -3034,7 +3606,9 @@ impl Document {
             (&self.dom, refs)
         };
         let mut out = Vec::new();
-        if xml {
+        if local {
+            local_to_writer(dom, refs, xml, &mut out)?;
+        } else if xml {
             xml_to_writer(dom, refs, &mut out)?;
         } else {
             binary_to_writer(&mut out, dom, refs).map_err(|e| e.to_string())?;
@@ -3046,19 +3620,28 @@ impl Document {
     /// session services that plugins fill (PluginGuiService's widgets,
     /// CoreGui) aren't saved, as in Studio.
     pub fn encode_all(&self, xml: bool) -> Result<Vec<u8>, String> {
-        self.encode(&self.save_roots(), xml)
+        self.encode_local(&self.save_roots(), xml)
+    }
+
+    /// Captures an O(1) copy-on-write snapshot of the saveable tree for
+    /// background serialization (cloud save/publish, auto-recovery).
+    pub fn save_snapshot_async(&self) -> SaveSnapshot {
+        let roots = self.save_roots();
+        let terrain = crate::terrain_store::snapshot_stand_ins(&self.dom, &roots);
+        SaveSnapshot {
+            dom: self.dom.clone(),
+            roots,
+            terrain,
+        }
     }
 
     /// Copies the saveable tree so background serialization sees the revision
     /// that was submitted, while the editor keeps working on the original.
     pub fn save_snapshot(&self) -> (WeakDom, Vec<Ref>) {
-        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
-        let roots = self.dom.clone_multiple_into_external(&self.save_roots(), &mut dom);
-        crate::terrain_store::materialize(&mut dom);
-        (dom, roots)
+        self.save_snapshot_async().into_materialized()
     }
 
-    fn save_roots(&self) -> Vec<Ref> {
+    pub(crate) fn save_roots(&self) -> Vec<Ref> {
         self.dom
             .root()
             .children()
@@ -3078,7 +3661,7 @@ impl Document {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        self.saved_revision = self.revision;
+        self.saved_revision = self.place_revision;
         Ok(())
     }
 
@@ -3087,18 +3670,19 @@ impl Document {
         let xml = path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("rbxmx"));
-        let bytes = self.encode(&self.top_level(refs), xml)?;
+        let bytes = self.encode_local(&self.top_level(refs), xml)?;
         std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.place_revision != self.saved_revision
     }
 
-    /// Marks the document saved as of `revision` (a save that ran in the
-    /// background: edits made since stay unsaved).
-    pub fn mark_saved_at(&mut self, revision: u64) {
-        self.saved_revision = revision;
+    /// Marks the document saved as of `place_revision` (a save that ran in the
+    /// background: real place edits made since stay unsaved, while camera moves,
+    /// plugin/CoreGui ticks, and render rebuilds during the upload do not).
+    pub fn mark_saved_at(&mut self, place_revision: u64) {
+        self.saved_revision = place_revision;
     }
 
     /// Marks the document as having unsaved changes (used when opening a
@@ -3107,6 +3691,7 @@ impl Document {
     pub fn mark_dirty(&mut self) {
         if !self.dirty() {
             self.revision = self.revision.wrapping_add(1);
+            self.place_revision = self.place_revision.wrapping_add(1);
         }
     }
 
@@ -3420,11 +4005,14 @@ impl Document {
                 return Some(v);
             }
         } else if inst.class == "Model" && key.as_str() == "WorldPivot" {
-            if let Some(v) = inst.properties.get(&key) {
-                return Some(v.clone());
-            }
+            // WorldPivotData is canonical (written by draggers, Properties, and
+            // mirrored by WorldPivot writes via prop_twins); check it first so a
+            // previously written WorldPivot key never shadows newer drag edits.
             if let Some(Variant::OptionalCFrame(Some(cf))) = inst.properties.get(&ustr("WorldPivotData")) {
                 return Some(Variant::CFrame(*cf));
+            }
+            if let Some(v) = inst.properties.get(&key) {
+                return Some(v.clone());
             }
         }
         if let Some(v) = inst.properties.get(&key) {
@@ -3689,7 +4277,7 @@ impl Document {
         self.undo.clear();
         self.redo.clear();
         self.chs_reset();
-        self.saved_revision = self.revision;
+        self.saved_revision = self.place_revision;
     }
 
     fn prune_selection(&mut self) {
@@ -3711,11 +4299,11 @@ impl Document {
     ) {
         let mut changes = Vec::new();
         let mut edits = edits;
-        for (r, name, value) in &mut edits {
-            if let Some(inst) = self.dom.get_by_ref(*r) {
-                normalize_lighting_clock_time(inst.class.as_str(), name.as_str(), value);
-            }
-        }
+        edits.retain_mut(|(r, name, value)| {
+            let Some(inst) = self.dom.get_by_ref(*r) else { return false };
+            normalize_lighting_clock_time(inst.class.as_str(), name.as_str(), value);
+            normalize_part_size(&inst.class, name.as_str(), value)
+        });
         let mut twins: Vec<(Ref, Ustr, Variant)> = Vec::new();
         for (r, name, value) in &edits {
             let Some(inst) = self.dom.get_by_ref(*r) else {
@@ -3757,6 +4345,9 @@ impl Document {
         for (r, name, old, mut new) in changes {
             if let Some(inst) = self.dom.get_by_ref(r) {
                 let cls = inst.class;
+                if !normalize_part_size(&cls, name.as_str(), &mut new) {
+                    continue;
+                }
                 normalize_lighting_clock_time(cls.as_str(), name.as_str(), &mut new);
                 let new_twins = prop_twins(cls.as_str(), Some(inst), name.as_str(), &new);
                 if !new_twins.is_empty() {
@@ -3860,6 +4451,9 @@ impl Document {
                 return;
             };
             let class = inst.class;
+            if !normalize_part_size(&class, name.as_str(), &mut value) {
+                return;
+            }
             normalize_lighting_clock_time(class.as_str(), name.as_str(), &mut value);
             let twins: Vec<(Ustr, Variant)> = prop_twins(class.as_str(), Some(inst), name.as_str(), &value)
                 .into_iter()
@@ -3934,12 +4528,34 @@ impl Document {
         };
         let r = self.dom.insert(parent, builder);
         let class = self.class_of(r).map(|c| c.to_string()).unwrap_or_default();
-        self.push(
-            format!("Insert {class}"),
-            vec![Change::Create { r, parent }],
-            None,
-        );
+        if is_a(&class, "BasePart") {
+            let inst = self.dom.get_by_ref_mut(r).unwrap();
+            let key = ustr("Size");
+            if let Some(value) = inst.properties.get_mut(&key) {
+                if !normalize_part_size(&class, "Size", value) {
+                    inst.properties.remove(&key);
+                }
+            }
+        }
+        let mut changes = vec![Change::Create { r, parent }];
+        // StudioUIBlurInsertClearsParentBackground. This is an editor
+        // insertion, never a side effect of deserialization or Instance.new.
+        if class == "UIBlur" && editor_visible(&class) {
+            self.clear_blur_background(parent, &mut changes);
+        }
+        self.push(format!("Insert {class}"), changes, None);
         r
+    }
+
+    fn clear_blur_background(&mut self, parent: Ref, changes: &mut Vec<Change>) {
+        if self.class_of(parent).is_some_and(|c| is_a(&c, "GuiObject"))
+            && matches!(self.prop(parent, "BackgroundTransparency"), Some(Variant::Float32(0.)))
+        {
+            let name = ustr("BackgroundTransparency");
+            let new = Variant::Float32(1.);
+            let old = self.dom.get_by_ref_mut(parent).unwrap().properties.insert(name, new.clone());
+            changes.push(Change::Prop { r: parent, name, old, new: Some(new) });
+        }
     }
 
     pub fn remove(&mut self, refs: &[Ref]) -> usize {
@@ -4033,16 +4649,18 @@ impl Document {
         } else {
             self.default_parent()
         };
-        let roots: Vec<Ref> = tmp
-            .root()
-            .children()
-            .iter()
-            .copied()
+        let allow_root_services = self.kind != DocKind::Place || parent == self.dom.root_ref();
+        let roots: Vec<Ref> = prune_model_dom(&mut tmp, allow_root_services)
+            .into_iter()
             .filter(|r| {
-                self.kind != DocKind::Place
-                    || tmp
-                        .get_by_ref(*r)
-                        .is_none_or(|i| !is_singleton(&i.class))
+                if self.kind == DocKind::Place && parent == self.dom.root_ref() {
+                    tmp.get_by_ref(*r).is_some_and(|i| {
+                        !is_service(&i.class)
+                            || self.find_child(self.dom.root_ref(), &i.class).is_none()
+                    })
+                } else {
+                    true
+                }
             })
             .collect();
         if roots.is_empty() {
@@ -4080,16 +4698,18 @@ impl Document {
         for (bytes, parent) in groups {
             let Ok(mut tmp) = Self::decode(&bytes) else { continue };
             let parent = if self.exists(parent) { parent } else { self.default_parent() };
-            let roots: Vec<Ref> = tmp
-                .root()
-                .children()
-                .iter()
-                .copied()
+            let allow_root_services = self.kind != DocKind::Place || parent == self.dom.root_ref();
+            let roots: Vec<Ref> = prune_model_dom(&mut tmp, allow_root_services)
+                .into_iter()
                 .filter(|r| {
-                    self.kind != DocKind::Place
-                        || tmp
-                            .get_by_ref(*r)
-                            .is_none_or(|i| !is_singleton(&i.class))
+                    if self.kind == DocKind::Place && parent == self.dom.root_ref() {
+                        tmp.get_by_ref(*r).is_some_and(|i| {
+                            !is_service(&i.class)
+                                || self.find_child(self.dom.root_ref(), &i.class).is_none()
+                        })
+                    } else {
+                        true
+                    }
                 })
                 .collect();
             if roots.is_empty() {
@@ -4415,6 +5035,27 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_size_limits_apply_to_edits_live_writes_and_history() {
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let mesh = d.insert(ws, InstanceBuilder::new("MeshPart").with_property("Size", Vector3::new(1., 2., 9000.)));
+        let box_adornment = d.insert(ws, InstanceBuilder::new("BoxHandleAdornment"));
+        let key = ustr("Size");
+        let size = |x, y, z| Variant::Vector3(Vector3::new(x, y, z));
+        let raw = size(-1., 0.01, 4096.);
+        d.set_props("Size", vec![(mesh, key, raw.clone()), (box_adornment, key, raw.clone())], None);
+        assert_eq!(d.prop(mesh, "Size"), Some(size(0.001, 0.01, 2048.)));
+        assert_eq!(d.prop(box_adornment, "Size"), Some(raw));
+        d.undo().unwrap();
+        assert_eq!(d.prop(mesh, "Size"), Some(size(1., 2., 2048.)));
+        d.redo().unwrap();
+        d.set_prop_live(mesh, key, size(3., f32::NAN, 1.));
+        assert_eq!(d.prop(mesh, "Size"), Some(size(0.001, 0.01, 2048.)));
+        d.set_prop_live(mesh, key, size(4096., 0., 9.));
+        assert_eq!(d.prop(mesh, "Size"), Some(size(2048., 0.001, 9.)));
+    }
 
     /// `is_a`'s front table answers as the reflection walk does for names
     /// of every length class (under 4, 4–7, 8–16, over 16 bytes), asked
@@ -4977,6 +5618,39 @@ mod tests {
     }
 
     #[test]
+    fn blur_defaults_and_serialization() {
+        let mut d = Document::new_place();
+        let frame = d.insert(d.default_parent(), InstanceBuilder::new("Frame"));
+        let b = d.insert(frame, InstanceBuilder::new("UIBlur"));
+        assert!(is_a("UIBlur", "UIComponent"));
+        assert_eq!(d.prop(b, "Enabled"), Some(Variant::Bool(true)));
+        assert_eq!(d.prop(b, "Transparency"), Some(Variant::Float32(0.)));
+        assert_eq!(d.prop(b, "Strength"), Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2))));
+        assert_eq!(d.prop(b, "Color"), Some(Variant::Color3(rbx_dom_weak::types::Color3::new(1.,1.,1.))));
+        for (i, name) in ["Light","Medium","Heavy"].iter().enumerate() {
+            assert_eq!(enum_item_value("UIBlurStrength", name), Some(i as u32));
+        }
+        d.set_prop_live(b, ustr("Transparency"), Variant::Float32(0.4));
+        for xml in [true, false] {
+            let dom = Document::decode(&d.encode(&[b], xml).unwrap()).unwrap();
+            assert_eq!(dom.get_by_ref(dom.root().children()[0]).unwrap().properties.get(&ustr("Transparency")), Some(&Variant::Float32(0.4)));
+        }
+    }
+
+    #[test]
+    fn blur_only_clears_default_background() {
+        let mut d = Document::new_place();
+        let frame = d.insert(d.default_parent(), InstanceBuilder::new("Frame"));
+        let mut changes = Vec::new();
+        d.clear_blur_background(frame, &mut changes);
+        assert_eq!(d.prop(frame, "BackgroundTransparency"), Some(Variant::Float32(1.)));
+        d.set_prop_live(frame, ustr("BackgroundTransparency"), Variant::Float32(0.3));
+        d.clear_blur_background(frame, &mut changes);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(d.prop(frame, "BackgroundTransparency"), Some(Variant::Float32(0.3)));
+    }
+
+    #[test]
     fn undo_redo_insert_delete() {
         let mut d = Document::new_place();
         let ws = d.workspace().unwrap();
@@ -5002,6 +5676,27 @@ mod tests {
         let xml = d.encode_all(true).unwrap();
         let back = Document::from_place_bytes(&xml, "t".into()).unwrap();
         assert_eq!(back.count_class("BasePart"), d.count_class("BasePart"));
+    }
+
+    #[test]
+    fn place_chat_version_defaults_to_modern_and_preserves_explicit_versions() {
+        for (service, expected) in [
+            ("", 1),
+            (r#"<Item class="TextChatService"><Properties/></Item>"#, 1),
+            (r#"<Item class="TextChatService"><Properties><token name="ChatVersion">0</token></Properties></Item>"#, 0),
+            (r#"<Item class="TextChatService"><Properties><token name="ChatVersion">1</token></Properties></Item>"#, 1),
+        ] {
+            let xml = format!(r#"<roblox version="4">{service}</roblox>"#);
+            let doc = Document::from_place_bytes(xml.as_bytes(), "scene".into()).unwrap();
+            let chat = doc.find_child(doc.dom.root_ref(), "TextChatService").unwrap();
+            let version = Variant::Enum(Enum::from_u32(expected));
+            assert_eq!(doc.prop(chat, "ChatVersion"), Some(version.clone()), "{service}");
+
+            // Inspect the saved file before ensure_services can fill in missing properties.
+            let saved = Document::decode(&doc.encode_all(false).unwrap()).unwrap();
+            let chat = saved.descendants().find(|i| i.class == "TextChatService").unwrap();
+            assert_eq!(chat.properties.get(&ustr("ChatVersion")), Some(&version), "{service}");
+        }
     }
 
     #[test]
@@ -5154,6 +5849,21 @@ fn lighting_time_read(inst: &rbx_dom_weak::Instance, name: &str) -> Variant {
         }
         Variant::String(crate::mech::format_time_of_day(crate::mech::CLOCK_TIME))
     }
+}
+
+/// Apply the native part setter before recording or comparing a property.
+/// A non-finite vector rejects the whole write.
+pub fn normalize_part_size(class: &str, name: &str, value: &mut Variant) -> bool {
+    if matches!(name, "Size" | "size") && is_a(class, "BasePart") {
+        if let Variant::Vector3(v) = value {
+            let size = crate::math::v3(*v);
+            if !size.is_finite() {
+                return false;
+            }
+            *v = crate::math::rv3(mech::clamp_part_size(size, class == "TrussPart"));
+        }
+    }
+    true
 }
 
 fn normalize_lighting_clock_time(class: &str, name: &str, value: &mut Variant) {
@@ -5341,6 +6051,37 @@ fn stored_twin_name(inst: &rbx_dom_weak::Instance, name: &'static str) -> &'stat
 /// discrete edits (`set_props`), local saves, and Team Create replication stay
 /// consistent across every paired property family.
 pub fn prop_twins(
+    class: &str,
+    inst: Option<&rbx_dom_weak::Instance>,
+    name: &str,
+    value: &Variant,
+) -> Vec<(&'static str, Variant)> {
+    let mut twins = property_aliases(class, inst, name, value);
+    // A saved pack is derived from the maps and alpha mode. Keep its removal
+    // in the same undo step as an edit, so publishing can rebuild it. Scalar
+    // emission/tint changes do not affect the descriptor.
+    if class == "SurfaceAppearance" && matches!(name,
+        "AlphaMode" | "ColorMap" | "ColorMapContent" | "NormalMap" | "NormalMapContent"
+        | "MetalnessMap" | "MetalnessMapContent" | "RoughnessMap" | "RoughnessMapContent"
+        | "EmissiveMaskContent" | "EmissiveMask")
+    {
+        if let Some(i) = inst.filter(|i| i.properties.get(&ustr(name)) != Some(value)) {
+            for key in ["TexturePack", "TexturePackContent"] {
+                let Some(pack) = i.properties.get(&ustr(key)) else { continue };
+                if content_string(Some(pack.clone())).is_none() { continue; }
+                let empty = match pack {
+                    Variant::Content(_) => Variant::Content(rbx_dom_weak::types::Content::none()),
+                    Variant::String(_) => Variant::String(String::new()),
+                    _ => Variant::ContentId(rbx_dom_weak::types::ContentId::new()),
+                };
+                twins.push((key, empty));
+            }
+        }
+    }
+    twins
+}
+
+fn property_aliases(
     class: &str,
     inst: Option<&rbx_dom_weak::Instance>,
     name: &str,
@@ -8255,6 +8996,47 @@ mod spill_tests {
     }
 
     #[test]
+    fn model_paste_skips_non_deserializable_and_service_classes() {
+        let mut doc = Document::new_place();
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+
+        // Dropping a model XML with Player, ServerScriptService, ServerStorage,
+        // and DataModel into Workspace must insert none of them.
+        let bad_xml = br#"<roblox version="4">
+            <Item class="Player"><Properties><string name="Name">Player</string></Properties></Item>
+            <Item class="ServerScriptService"><Properties><string name="Name">ServerScriptService</string></Properties></Item>
+            <Item class="ServerStorage"><Properties><string name="Name">ServerStorage</string></Properties></Item>
+            <Item class="DataModel"><Properties><string name="Name">DataModel</string></Properties></Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(bad_xml, ws, "Insert from file").unwrap();
+        assert!(inserted.is_empty(), "expected no illegal classes in Workspace, got {inserted:?}");
+
+        // Valid models still paste cleanly, while nested illegal descendants are pruned.
+        let mixed_xml = br#"<roblox version="4">
+            <Item class="Model">
+                <Properties><string name="Name">ValidModel</string></Properties>
+                <Item class="Part"><Properties><string name="Name">KeepPart</string></Properties></Item>
+                <Item class="UnionOperation"><Properties><string name="Name">KeepUnion</string></Properties></Item>
+                <Item class="Player"><Properties><string name="Name">DropPlayer</string></Properties></Item>
+                <Item class="ServerScriptService"><Properties><string name="Name">DropSSS</string></Properties></Item>
+                <Item class="DataModel"><Properties><string name="Name">DropDM</string></Properties></Item>
+            </Item>
+        </roblox>"#;
+        let inserted = doc.try_paste(mixed_xml, ws, "Insert from file").unwrap();
+        assert_eq!(inserted.len(), 1);
+        let model = inserted[0];
+        let child_names: Vec<&str> = doc
+            .dom
+            .get_by_ref(model)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|c| doc.dom.get_by_ref(*c).map(|i| i.name.as_str()))
+            .collect();
+        assert_eq!(child_names, vec!["KeepPart", "KeepUnion"]);
+    }
+
+    #[test]
     fn sound_playback_speed_and_pitch_stay_in_sync() {
         let mut doc = Document::new_place();
         let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
@@ -8373,6 +9155,70 @@ mod spill_tests {
             raw.get_by_ref(bc_ref).unwrap().properties.get(&ustr("HeadColor3")),
             Some(Variant::Color3(_))
         ));
+    }
+
+    #[test]
+    fn decal_aliases_use_one_texture_content_without_mutating_imports() {
+        use rbx_dom_weak::types::Content;
+        let uri = "rbxassetid://123";
+        let stale = "rbxassetid://456";
+        let modern = Variant::Content(Content::from_uri(uri));
+        let legacy = Variant::ContentId(uri.into());
+        let cases = [
+            vec![("ColorMap", legacy.clone())],
+            vec![("ColorMapContent", modern.clone())],
+            vec![("Texture", legacy.clone())],
+            vec![("TextureContent", modern.clone())],
+            vec![("Texture", legacy), ("ColorMap", Variant::ContentId(stale.into()))],
+            vec![("ColorMapContent", modern.clone()), ("Texture", Variant::ContentId(stale.into()))],
+            vec![("TextureContent", modern.clone()), ("ColorMapContent", Variant::Content(Content::from_uri(stale)))],
+        ];
+        for class in ["Decal", "Texture"] {
+            for properties in &cases {
+                let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+                let mut builder = InstanceBuilder::new(class);
+                for (k, v) in properties {
+                    builder = builder.with_property(*k, v.clone());
+                }
+                let r = dom.insert(dom.root_ref(), builder);
+                let mut lz4 = Vec::new();
+                let mut zstd = Vec::new();
+                let mut xml = Vec::new();
+                binary_to_writer(&mut lz4, &dom, &[r]).unwrap();
+                binary_to_writer_zstd(&mut zstd, &dom, &[r]).unwrap();
+                xml_to_writer(&dom, &[r], &mut xml).unwrap();
+                let text = std::str::from_utf8(&xml).unwrap();
+                assert_eq!(text.matches("name=\"TextureContent\"").count(), 1);
+                assert!(!text.contains("ColorMap"));
+                for data in [lz4, zstd, xml] {
+                    let back = Document::decode(&data).unwrap();
+                    let inst = back.descendants().find(|i| i.class == class).unwrap();
+                    assert_eq!(inst.properties.get(&ustr("TextureContent")), Some(&modern), "{class} {properties:?}");
+                }
+                for (k, v) in properties {
+                    assert_eq!(dom.get_by_ref(r).unwrap().properties.get(&ustr(k)), Some(v));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decal_explicit_empty_beats_stale_aliases_alongside_legacy_colors() {
+        use rbx_dom_weak::types::Content;
+        let mut d = Document::new_place();
+        let ws = d.default_parent();
+        d.insert(ws, InstanceBuilder::new("BodyColors")
+            .with_property("HeadColor3", Color3uint8::new(255, 204, 153)));
+        d.insert(ws, InstanceBuilder::new("Decal")
+            .with_property("TextureContent", Content::none())
+            .with_property("ColorMapContent", Content::from_uri("rbxassetid://456")));
+        for xml in [false, true] {
+            let back = Document::decode(&d.encode_all(xml).unwrap()).unwrap();
+            let inst = back.descendants().find(|i| i.class == "Decal").unwrap();
+            assert_eq!(inst.properties.get(&ustr("TextureContent")), Some(&Variant::Content(Content::none())));
+            let body = back.descendants().find(|i| i.class == "BodyColors").unwrap();
+            assert!(matches!(body.properties.get(&ustr("HeadColor3")), Some(Variant::Color3(_))));
+        }
     }
 
     #[test]
@@ -8522,22 +9368,60 @@ mod spill_tests {
         let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui").with_name("CoreGui"));
         let widget = doc.dom.insert(core_gui, InstanceBuilder::new("Frame").with_name("ViewCube"));
         let cam = doc.dom.insert(ws, InstanceBuilder::new("Camera").with_name("Camera"));
+        let plugin = doc.dom.insert(Ref::none(), InstanceBuilder::new("Plugin").with_name("UserPlugin"));
+        let plugin_child = doc.dom.insert(plugin, InstanceBuilder::new("Folder").with_name("Cache"));
+        let orphan = doc.dom.insert(Ref::none(), InstanceBuilder::new("Frame").with_name("Temp"));
         let part = doc.dom.insert(ws, InstanceBuilder::new("Part").with_name("Block"));
 
         let base = doc.place_revision;
-        // Unsaved-service plugin ticks, Camera updates, and render-only mark_all()
-        // bump `revision` for rendering/caches but must NOT bump `place_revision`.
+        // Unsaved-service plugin ticks, orphan/Plugin bookkeeping, Camera updates,
+        // and render-only mark_all() bump `revision` for rendering/caches but must
+        // NOT bump `place_revision`.
         doc.mark_prop(widget, ustr("Position"));
         doc.mark_tree(widget);
         doc.mark_prop(cam, ustr("CFrame"));
+        doc.mark_tree(cam);
+        doc.mark_prop(ws, ustr("CurrentCamera"));
+        doc.mark_tree(plugin);
+        doc.mark_tree(plugin_child);
+        doc.mark_prop(plugin_child, ustr("Name"));
+        doc.mark_prop(orphan, ustr("Visible"));
         doc.mark_all();
         assert_eq!(doc.place_revision, base);
+        assert!(!doc.dirty(), "camera, CoreGui/plugin ticks, and mark_all must not dirty the doc");
 
-        // Real place edits MUST bump `place_revision`.
+        // Real place edits (including unparenting/deleting a place instance) MUST
+        // bump `place_revision` and dirty the document.
         doc.mark_prop(part, ustr("Anchored"));
         assert_eq!(doc.place_revision, base + 1);
+        assert!(doc.dirty());
+
+        // Async cloud save snapshots `place_revision` before upload: camera moves
+        // and plugin/CoreGui ticks while the upload is in flight bump `revision`
+        // only, so completing the save at the snapshotted `place_revision` must
+        // leave the document clean.
+        let save_rev = doc.place_revision;
+        doc.mark_prop(cam, ustr("CFrame"));
+        doc.mark_prop(widget, ustr("Position"));
+        doc.mark_all();
+        doc.mark_saved_at(save_rev);
+        assert!(!doc.dirty(), "camera/plugin ticks during async save must not leave doc dirty");
+
+        // Moving or updating the camera after saving keeps the document clean.
+        doc.mark_prop(cam, ustr("Focus"));
+        doc.mark_tree(cam);
+        doc.mark_prop(ws, ustr("CurrentCamera"));
+        assert!(!doc.dirty(), "camera changes after save must not dirty the doc");
+
+        // A real place edit made while an async save is in flight stays dirty.
         doc.mark_tree(part);
         assert_eq!(doc.place_revision, base + 2);
+        let save_rev_before_extra = doc.place_revision;
+        doc.dom.transfer_within(part, Ref::none());
+        doc.mark_tree(part);
+        assert_eq!(doc.place_revision, base + 3);
+        doc.mark_saved_at(save_rev_before_extra);
+        assert!(doc.dirty(), "real place edit made during async save must remain dirty");
     }
 
     #[test]
@@ -8555,7 +9439,7 @@ mod spill_tests {
         let _ = doc.marks_for(Reader::RenderSnapshot);
         let _ = doc.marks_for(Reader::Gui);
         let _ = doc.marks_for(Reader::Highlights);
-        doc.mark_saved_at(doc.revision);
+        doc.mark_saved_at(doc.place_revision);
 
         let rev_before = doc.revision;
         let place_rev_before = doc.place_revision;
@@ -8586,11 +9470,88 @@ mod spill_tests {
         }
 
         // Calling mark_render_readers on a clean document must not mark it dirty.
-        doc.mark_saved_at(doc.revision);
+        doc.mark_saved_at(doc.place_revision);
         doc.mark_render_readers();
         assert!(!doc.dirty());
         assert!(matches!(doc.marks_for(Reader::TeamCreate), Marks::Some(m) if m.is_empty()));
         assert_ne!(rev_after_edit, rev_before);
         assert_ne!(place_rev_after_edit, place_rev_before);
+    }
+
+    #[test]
+    fn save_snapshot_async_is_cow_and_excludes_unsaved_services() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let part = doc.insert(ws, InstanceBuilder::new("Part").with_name("SavedPart"));
+        let core_gui = doc.dom.insert(doc.dom.root_ref(), InstanceBuilder::new("CoreGui"));
+        doc.dom.insert(core_gui, InstanceBuilder::new("Folder").with_name("SessionOnly"));
+
+        let snap = doc.save_snapshot_async();
+        // O(1) Arc CoW share: no deep clone happened on the UI thread.
+        assert!(snap.dom().ptr_eq(&doc.dom));
+
+        // Unsaved session services must be excluded from traversal & instance_count.
+        let mut names = Vec::new();
+        snap.for_each_instance(|inst| names.push(inst.name.clone()));
+        assert!(names.iter().any(|n| n == "SavedPart"));
+        assert!(!names.iter().any(|n| n == "CoreGui" || n == "SessionOnly"));
+        assert_eq!(snap.instance_count(), names.len());
+
+        // Mutating the live document after taking the snapshot must not affect
+        // the encoded snapshot bytes.
+        doc.set_props(
+            "rename",
+            vec![(part, ustr("Name"), Variant::String("MutatedLater".into()))],
+            None,
+        );
+        assert!(!snap.dom().ptr_eq(&doc.dom));
+
+        let mut bytes = Vec::new();
+        snap.encode_binary_zstd(&mut bytes).expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "cow.rbxl".into()).expect("decode");
+        assert!(rt.dom.descendants().any(|i| i.name == "SavedPart"));
+        assert!(!rt.dom.descendants().any(|i| i.name == "MutatedLater"));
+        assert!(!rt.dom.descendants().any(|i| i.class == "CoreGui" || i.name == "SessionOnly"));
+    }
+
+    #[test]
+    fn save_snapshot_async_captures_shared_terrain_point_in_time() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let terrain = doc
+            .dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&c| doc.dom.get_by_ref(c).is_some_and(|i| i.class == "Terrain"))
+            .unwrap_or_else(|| doc.dom.insert(ws, InstanceBuilder::new("Terrain")));
+
+        let rock = crate::terrain::material_index("Rock").unwrap();
+        let water = crate::terrain::material_index("Water").unwrap();
+        let shared = crate::terrain_store::Shared::new();
+        shared.write([([0, 0, 0], (rock, 255, 0))]);
+        doc.dom.get_by_ref_mut(terrain).unwrap().properties.insert(
+            ustr("SmoothGrid"),
+            Variant::BinaryString(shared.stand_in().into()),
+        );
+
+        // Capture snapshot while terrain has Rock at [0,0,0].
+        let snap = doc.save_snapshot_async();
+
+        // Mutate the live Shared grid AND drop it before encoding on a "worker".
+        shared.write([([0, 0, 0], (water, 255, 0))]);
+        drop(shared);
+
+        let mut bytes = Vec::new();
+        snap.encode_binary_zstd(&mut bytes).expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "terrain.rbxl".into()).expect("decode");
+        let raw = crate::terrain::Voxels::smooth_grid_bytes(&rt.dom)
+            .expect("SmoothGrid present")
+            .expect("SmoothGrid binary");
+        assert!(crate::terrain_store::stand_in_of(raw).is_none());
+        let decoded = crate::terrain::Voxels::decode(raw).expect("decode voxels");
+        assert_eq!(decoded.get(0, 0, 0).0, rock);
     }
 }

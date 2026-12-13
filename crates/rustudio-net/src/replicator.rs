@@ -16,6 +16,7 @@
 
 use rbx_dom_weak::types::Ref;
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Roblox top-level packet ids (the first byte of a message).
 pub mod packet_id {
@@ -31,8 +32,10 @@ pub mod packet_id {
     pub const PROTOCOL_SYNC: u8 = 0x93;
     /// The replication schema [verified: capture].
     pub const NEW_SCHEMA: u8 = 0x97;
-    /// CSG / SolidMesh geometry fragments [inferred].
+    /// Chunked asset and frame-end messages (`0xa5`).
     pub const SOLID_MESH: u8 = 0xa5;
+    /// Secondary chunked-asset packet (`0xa6`, handled alongside `0xa5`).
+    pub const LARGE_REPLICATOR_PULL: u8 = 0xa6;
     /// LZ4-compressed packet wrapper: varint uncompressed length + raw LZ4 block
     /// containing a normal packet (packet id + body) [verified: capture].
     pub const COMPRESSED: u8 = 0xa9;
@@ -1400,14 +1403,45 @@ pub fn decode_ping_packet(frame: &[u8], ping_extra_float: bool) -> Option<PingDa
 }
 
 /// The stateful decoder for one replication stream (server → client).
+/// Decode a server `0xa5 0x06 <channel_id> <varint frame_id>` frame-end message.
+///
+/// `channel_id` is `0x01` (lane 1) or `0x0c` (lane 12); replying with a
+/// corresponding `0xa5 0x07` frame ACK keeps the session alive.
+pub fn decode_large_replicator_frame_end(packet_id: u8, body: &[u8]) -> Option<(u8, u32)> {
+    if !matches!(packet_id, packet_id::SOLID_MESH | packet_id::LARGE_REPLICATOR_PULL) {
+        return None;
+    }
+    let mut c = Cur::new(body);
+    if c.u8().ok()? != 0x06 {
+        return None;
+    }
+    let channel_id = c.u8().ok()?;
+    if !matches!(channel_id, 0x01 | 0x0c) {
+        return None;
+    }
+    let frame_id = u32::try_from(c.varint().ok()?).ok()?;
+    Some((channel_id, frame_id))
+}
+
+/// Decode a server `0x84` marker request packet: `[0x84, u32 LE id]`.
+///
+/// Replied to with a `0x83 0x04` marker item to acknowledge join sync.
+pub fn decode_marker_request(packet_id: u8, body: &[u8]) -> Option<u32> {
+    if packet_id != packet_id::MARKER || body.len() < 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes(body[..4].try_into().ok()?))
+}
+
 #[derive(Default)]
 pub struct Decoder {
     pub schema: Option<Schema>,
-    /// Shared strings by hash (script sources and other blobs).
+    /// Shared strings received from the server on this stream, keyed by hash.
     pub shared: HashMap<[u8; 16], Vec<u8>>,
-    /// Newly inserted shared-string hashes waiting to be synced incrementally
-    /// into `SharedSent` (keeps large-place joins O(N) instead of O(N^2)).
-    new_shared: Vec<[u8; 16]>,
+    /// Shared strings this client has sent to the server on this connection,
+    /// used to resolve `<hash> 0x01` echo markers when the server references a
+    /// string that only this client had sent.
+    sent_shared: Option<Arc<Mutex<crate::writer::SharedSent>>>,
     /// Undecoded tails of the initial-stream stages (records cross chunks).
     stage_buf: HashMap<u8, Vec<u8>>,
     began: bool,
@@ -1417,8 +1451,10 @@ pub struct Decoder {
     /// Item kinds this decoder does not know. Their length is unknown, so the
     /// rest of that message is skipped, but the session keeps going.
     pub skipped: Vec<u8>,
-    /// The 0xa5 transfer in progress: its key, compressed length, chunks.
-    net_asset: Option<(NetAssetId, usize, u16, Vec<u8>)>,
+    /// In-progress `0xa5` LargeReplicator transfers keyed by `stream_id`
+    /// (`0xfe` inline on lane 1, `0..20` async on lane 12): key, compressed
+    /// length, expected chunk index, accumulated bytes.
+    net_assets: HashMap<u8, (NetAssetId, usize, u16, Vec<u8>)>,
     /// Capability bit 56 (replicator capability flags): enables
     /// the optional third `u32` on `StreamDataInfoItem` (`0x14`).
     pub stream_data_info_v2: bool,
@@ -1467,7 +1503,9 @@ impl Decoder {
         let r = match packet_id {
             packet_id::NEW_SCHEMA => self.schema_msg(body),
             packet_id::DATA => self.data_msg(body, &mut ops),
-            packet_id::SOLID_MESH => self.net_asset_msg(body, &mut ops),
+            packet_id::SOLID_MESH | packet_id::LARGE_REPLICATOR_PULL => {
+                self.net_asset_msg(body, &mut ops)
+            }
             packet_id::TERRAIN => terrain_packet(body, self.terrain_streaming).map(|op| ops.push(op)),
             packet_id::SET_GLOBALS => {
                 if let Some(&flag) = body.first() {
@@ -1484,7 +1522,14 @@ impl Decoder {
                 }
                 Ok(())
             }
-            _ => Ok(()),
+            packet_id::MARKER | packet_id::PROTOCOL_SYNC => Ok(()),
+            other => {
+                log::debug!(
+                    "Team Create: unhandled top-level packet {other:#04x} ({} bytes)",
+                    body.len()
+                );
+                Ok(())
+            }
         };
         if let Err(e) = r {
             self.errors.push(format!("packet {packet_id:#x}: {e:?}"));
@@ -1503,35 +1548,45 @@ impl Decoder {
         ops
     }
 
-    /// The 0xa5 channel (2026-11-05, from the Place B [DEV] join capture): each
-    /// transfer is `02 fe 04 <id> 00 <varint compressed length>` (begin; id as
-    /// in a net asset handle, [`NetAssetId`]), then `01 fe <u16 LE chunk index>
-    /// <≤512 bytes>` chunks, then `03 fe <varint>` (end); `06 01 <varint>`
-    /// carries no geometry. The joined chunks are a varint of the decompressed
-    /// size, then an LZ4 block: the holder blob without its `03 01` prefix
-    /// (`<u32 size> … <u32 size> SolidMesh …`).
+    /// The `0xa5` chunked asset channel:
+    /// - `01 <stream_id:u8> <chunk_idx:u16 LE> <≤512B chunk>` (Chunk)
+    /// - `02 <stream_id:u8> <flags:u8> <NetAssetId> <asset_type:u8> <varint len>` (Header)
+    /// - `03 <stream_id:u8> <varint frame_id>` (End)
+    /// - `04 <stream_id:u8>` (Cancel)
+    /// - `05 ...` (Remove)
+    /// - `06 <channel_id:u8 (0x01|0x0c)> <varint frame_id>` (FrameEnd — ACKed via `0xa5 0x07` on lane 12)
+    ///
+    /// The joined chunks are a varint of the decompressed size, then an LZ4
+    /// block: the holder blob without its `03 01` prefix.
     fn net_asset_msg(&mut self, body: &[u8], ops: &mut Vec<RepOp>) -> R<()> {
         let mut c = Cur::new(body);
         match c.u8()? {
             2 => {
-                c.u8()?; // fe
-                c.u8()?; // 04
+                let stream_id = c.u8()?;
+                let flags = c.u8()?;
+                // Delta transfers (flags & 1) carry a base handle + delta chain
+                // rather than a standalone SolidMesh blob; clear any stale slot
+                // without aborting the session.
+                if flags & 0x01 != 0 {
+                    self.net_assets.remove(&stream_id);
+                    return Ok(());
+                }
                 let key = NetAssetId::read(&mut c)?;
-                c.u8()?; // 00
+                let _asset_type = c.u8()?;
                 let len = c.varint()? as usize;
                 if len > MAX_NET_ASSET_BYTES {
-                    self.net_asset = None;
+                    self.net_assets.remove(&stream_id);
                     return bad("net asset compressed size exceeds limit");
                 }
-                self.net_asset = Some((key, len, 0, Vec::new()));
+                self.net_assets.insert(stream_id, (key, len, 0, Vec::new()));
             }
             1 => {
-                c.u8()?;
+                let stream_id = c.u8()?;
                 let index = c.u16()?;
-                if let Some((_, len, next, buf)) = &mut self.net_asset {
+                if let Some((_, len, next, buf)) = self.net_assets.get_mut(&stream_id) {
                     let chunk = &body[c.o..];
                     if index != *next || chunk.len() > 512 || buf.len() + chunk.len() > *len {
-                        self.net_asset = None;
+                        self.net_assets.remove(&stream_id);
                         return bad("net asset chunk index or size mismatch");
                     }
                     *next = next.wrapping_add(1);
@@ -1539,7 +1594,8 @@ impl Decoder {
                 }
             }
             3 => {
-                if let Some((key, len, _, buf)) = self.net_asset.take() {
+                let stream_id = c.u8()?;
+                if let Some((key, len, _, buf)) = self.net_assets.remove(&stream_id) {
                     if buf.len() != len {
                         return bad("net asset truncated transfer");
                     }
@@ -1560,7 +1616,14 @@ impl Decoder {
                     }
                 }
             }
-            // `06 01 <varint>`: no geometry (3 in the Place B join; release or ack, not decoded).
+            // Cancel an in-flight LargeReplicator stream without terminating the session.
+            4 => {
+                let stream_id = c.u8()?;
+                self.net_assets.remove(&stream_id);
+            }
+            // Remove (cache eviction notification from sender): no geometry to install.
+            5 => {}
+            // FrameEnd (`06 <0x01|0x0c> <varint frame_id>`): ACKed by live.rs/live_web.rs.
             6 => {}
             k => return bad(format!("net asset message kind {k}")),
         }
@@ -2110,49 +2173,62 @@ impl Decoder {
         Ok(())
     }
 
-    /// Drains shared-string hashes newly added to `self.shared` since the last
-    /// drain, allowing callers to sync `SharedSent` in O(delta) instead of O(N).
-    pub fn drain_new_shared(&mut self) -> std::vec::Drain<'_, [u8; 16]> {
-        self.new_shared.drain(..)
+    /// Attaches the client → server [`crate::writer::SharedSent`] map so the
+    /// decoder can resolve server `<hash> 0x01` echo markers.
+    pub fn set_sent_shared(&mut self, sent: Arc<Mutex<crate::writer::SharedSent>>) {
+        self.sent_shared = Some(sent);
     }
 
-    pub fn has_new_shared(&self) -> bool {
-        !self.new_shared.is_empty()
-    }
-
-    fn insert_shared(&mut self, hash: [u8; 16], data: Vec<u8>) {
-        if self.shared.insert(hash, data).is_none() {
-            self.new_shared.push(hash);
+    fn resolve_echo_shared(&mut self, hash: [u8; 16]) {
+        if let Some(bytes) = self
+            .sent_shared
+            .as_ref()
+            .and_then(|s| s.lock().ok()?.get(&hash).cloned())
+        {
+            self.shared.insert(hash, bytes);
         }
     }
 
-    /// The inline copy of a shared string after its hash: `<hash> 00
-    /// <varint len> <bytes>`. The server leaves it out when this peer already
-    /// holds the string (a live place, 2026-11-21: a 37-byte frame echoing a Source our
-    /// File Sync had just sent: hash only, then the next item), so it is read
-    /// only when the next 16 bytes repeat the hash.
+    /// The inline copy of a shared string after its hash:
+    /// - `<hash> 00 <varint len> <bytes>`: fresh contents sent by the server.
+    /// - `<hash> 01`: echo marker — the server saw `<hash>` in its received
+    ///   dictionary (this client sent it earlier) and omits the body.
+    /// Once the server has already sent `<hash>` on this stream, it omits the
+    /// inline entry altogether, so it is read only when the next 16 bytes
+    /// repeat the hash.
     fn inline_shared(&mut self, c: &mut Cur, expected: &[u8; 16]) -> R<()> {
         if c.left() < 16 || c.d[c.o..c.o + 16] != expected[..] {
             return Ok(());
         }
         c.take(16)?;
-        if c.u8()? != 0 {
-            return bad("shared-string encoding");
+        match c.u8()? {
+            0 => {
+                let len = c.varint()? as usize;
+                let data = c.take(len)?.to_vec();
+                self.shared.insert(*expected, data);
+                Ok(())
+            }
+            1 => {
+                self.resolve_echo_shared(*expected);
+                Ok(())
+            }
+            _ => bad("shared-string encoding"),
         }
-        let len = c.varint()? as usize;
-        let data = c.take(len)?.to_vec();
-        self.insert_shared(*expected, data);
-        Ok(())
     }
 
     fn shared_strings(&mut self, d: &[u8]) -> R<()> {
         let mut c = Cur::new(d);
         while c.left() > 0 {
             let h: [u8; 16] = c.take(16)?.try_into().unwrap();
-            c.u8()?;
-            let n = c.varint()? as usize;
-            let data = c.take(n)?.to_vec();
-            self.insert_shared(h, data);
+            match c.u8()? {
+                0 => {
+                    let n = c.varint()? as usize;
+                    let data = c.take(n)?.to_vec();
+                    self.shared.insert(h, data);
+                }
+                1 => self.resolve_echo_shared(h),
+                _ => return bad("shared-string encoding"),
+            }
         }
         Ok(())
     }
@@ -3224,5 +3300,34 @@ mod tests {
         // Overlapping multi-byte match (off=3, len=8 = 4+4): "abc" + "abcabcab"
         let overlap = [0x34, b'a', b'b', b'c', 3, 0];
         assert_eq!(lz4_block(&overlap).as_deref(), Some(b"abcabcabcab".as_slice()));
+    }
+
+    #[test]
+    fn large_replicator_frame_end_and_marker_decode() {
+        // Frame-end on lane 1 (channel 0x01) and lane 12 (channel 0x0c)
+        assert_eq!(
+            decode_large_replicator_frame_end(0xa5, &[0x06, 0x01, 0x94, 0x07]),
+            Some((0x01, 0x394))
+        );
+        assert_eq!(
+            decode_large_replicator_frame_end(0xa5, &[0x06, 0x0c, 0xc0, 0xb2, 0x04]),
+            Some((0x0c, 72_000))
+        );
+        // Reject invalid channel id and non-frame-end subtypes
+        assert_eq!(decode_large_replicator_frame_end(0xa5, &[0x06, 0x02, 0x01]), None);
+        assert_eq!(decode_large_replicator_frame_end(0xa5, &[0x03, 0xfe, 0x94, 0x07]), None);
+        assert_eq!(decode_large_replicator_frame_end(0x83, &[0x06, 0x01, 0x01]), None);
+
+        // Marker request: 84 01 00 00 00
+        assert_eq!(decode_marker_request(0x84, &[0x01, 0x00, 0x00, 0x00]), Some(1));
+        assert_eq!(decode_marker_request(0x84, &[0x01, 0x00]), None);
+        assert_eq!(decode_marker_request(0x83, &[0x01, 0x00, 0x00, 0x00]), None);
+
+        // Cancel (4), Remove (5), and FrameEnd (6) must not record decode errors
+        let mut dec = Decoder::new();
+        assert!(dec.decode_frame(0xa5, &[0x04, 0xfe]).is_empty());
+        assert!(dec.decode_frame(0xa5, &[0x05, 0x00, 0x01, 0x02]).is_empty());
+        assert!(dec.decode_frame(0xa5, &[0x06, 0x01, 0x94, 0x07]).is_empty());
+        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
     }
 }

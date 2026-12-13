@@ -23,11 +23,11 @@ use rustudio_render::scene::Scene;
 
 use crate::anim_editor::constants::{PROP_POSITION, PROP_ROTATION, PROP_X, PROP_Y, PROP_Z};
 use crate::anim_editor::model::{KeyframeValue, TrackType};
-use crate::anim_editor::rig_viz;
+use crate::anim_editor::{ik::r6, rig_viz};
 use crate::anim_editor::state::{
-    ActiveDialog, EditorState, PlayState, RigCache, RigJointKind, ToolMode,
+    EditorState, PivotMode, PlayState, RigCache, RigJointKind, ToolMode,
 };
-use crate::viewport::AXIS_COLORS;
+use crate::viewport::{gizmo_color, gizmo_size, gizmo_thickness};
 
 const HOVER_COLOR: Color32 = Color32::from_rgb(255, 214, 92);
 const IDENTITY_XFORM: Xform = Xform {
@@ -50,36 +50,86 @@ pub struct ViewportAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct GizmoHandle {
-    tool: ToolMode,
-    axis: usize,
-    sign: f32,
+pub(crate) struct GizmoHandle {
+    pub(crate) tool: ToolMode,
+    pub(crate) axis: usize,
+    pub(crate) sign: f32,
 }
 
 #[derive(Debug, Clone)]
 struct BoneDragSnapshot {
+    parent_world: Xform,
     orig_bone_cframe: Xform,
     orig_transformed_world: Xform,
 }
 
+/// Distances are in studs or degrees. Snap each normal-speed segment relative
+/// to its starting pose so releasing Shift preserves the fine adjustment.
+#[derive(Debug, Clone, Default)]
+struct DragAmount {
+    last_raw: f32,
+    raw_origin: f32,
+    pose_origin: f32,
+    applied: f32,
+    precise: bool,
+}
+
+impl DragAmount {
+    fn update(&mut self, raw: f32, increment: Option<f32>, shift: bool, plus: bool) -> f32 {
+        let precise = plus && shift;
+        if precise != self.precise {
+            self.raw_origin = self.last_raw;
+            self.pose_origin = self.applied;
+            self.precise = precise;
+        }
+        self.last_raw = raw;
+        let delta = raw - self.raw_origin;
+        self.applied = self.pose_origin + if precise {
+            delta * 0.1
+        } else if shift {
+            // Legacy Clip Editor only bypasses snapping.
+            delta
+        } else {
+            snap(delta, increment.unwrap_or_default())
+        };
+        self.applied
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlaneDrag {
+    start: Pos2,
+    scale: f32,
+    right: Vec3,
+    up: Vec3,
+    x: DragAmount,
+    y: DragAmount,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveGizmoDrag {
+    plane: Option<PlaneDrag>,
     handle: GizmoHandle,
     pivot: Xform,
+    /// Origins and axes at mouse-down, independent of subsequent pose updates.
+    individual: HashMap<String, Xform>,
     start_param: f32,
     last_angle: f32,
     turned_rad: f32,
     center_px: Pos2,
-    /// Snapshotted `Part1.CFrame` for Motor6D / AnimationConstraint joints.
-    orig_part1_cframes: HashMap<String, Xform>,
+    /// Freeze both ends so a selected parent cannot feed back into the next drag frame.
+    motor_frames: HashMap<String, (Xform, Xform)>,
     /// Snapshotted `Bone.CFrame` + `Bone.TransformedWorldCFrame` for Bones.
     orig_bone_snapshots: HashMap<String, BoneDragSnapshot>,
     /// Ordered joint/bone names being dragged.
     dragged_joints: Vec<String>,
     /// Snapshotted effector world CFrame when IK is enabled.
     orig_effector_world: Option<Xform>,
-    /// Last applied amount (studs for Move, degrees for Rotate) for the HUD pill.
-    amount: f32,
+    /// Joint-local frames in rig units, baked into the clip only on release.
+    ik_preview: Vec<(String, Xform)>,
+    rig_root: Option<Ref>,
+    tick: i32,
+    amount: DragAmount,
 }
 
 fn drag_session_id() -> egui::Id {
@@ -92,7 +142,7 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t - p).length()
 }
 
-fn part_world_xform(doc: &Document, scene: &Scene, r: Ref) -> Option<Xform> {
+pub(crate) fn part_world_xform(doc: &Document, scene: &Scene, r: Ref) -> Option<Xform> {
     scene
         .get(r)
         .map(|sp| sp.xf)
@@ -154,6 +204,64 @@ pub fn compute_joint_pivot(
             rot: Mat3::IDENTITY,
         }
     })
+}
+
+fn r6_control(doc: &Document, state: &EditorState, name: &str) -> Option<Xform> {
+    let rig = &state.rig_cache;
+    let offset = r6::offset(doc, rig, &state.ik, name)?;
+    let part = doc::xform_of(doc, *rig.part_refs.get(name)?)?;
+    Some(Xform {
+        pos: part.apply(offset),
+        rot: if state.viewport_dragger.world_space { Mat3::IDENTITY } else { part.rot },
+    })
+}
+
+fn selection_pivot(
+    doc: &Document,
+    scene: &Scene,
+    state: &EditorState,
+    names: &[String],
+) -> Option<Xform> {
+    let local = !state.viewport_dragger.world_space;
+    if state.ik.enabled && r6::supported(&state.rig_cache) {
+        if let Some(target) = r6_control(doc, state, names.last()?) {
+            return Some(target);
+        }
+    }
+    let mut pivots = names.iter().rev().filter_map(|name|
+        compute_joint_pivot(doc, scene, &state.rig_cache, name, local)
+    );
+    // Local axes always follow the active joint. IK targets only that effector.
+    let mut pivot = pivots.next()?;
+    if !state.ik.enabled && matches!(state.viewport_dragger.pivot_mode,
+        Some(PivotMode::Median | PivotMode::Individual)) {
+        let mut count = 1;
+        for other in pivots {
+            pivot.pos += other.pos;
+            count += 1;
+        }
+        pivot.pos /= count as f32;
+    }
+    Some(pivot)
+}
+
+fn rotation_delta(pivot: Xform, axis: usize, degrees: f32) -> Xform {
+    let dir = pivot.rot.col(axis).normalize_or(Vec3::X);
+    let rot = Mat3::from_axis_angle(dir, degrees.to_radians());
+    Xform { pos: pivot.pos - rot * pivot.pos, rot }
+}
+
+// Descendants inherit a shared rotation from their selected ancestor via FK.
+fn inherits_rotation(rig: &RigCache, selected: &HashSet<String>, name: &str) -> bool {
+    let mut current = name;
+    for _ in 0..rig.parent_map.len() {
+        let Some(parent) = rig.parent_map.get(current) else { break };
+        if selected.contains(parent) && (rig.joints_by_part.contains_key(parent) || rig.bone_map.contains_key(parent)) {
+            return true;
+        }
+        current = parent;
+    }
+    false
 }
 
 fn is_descendant_of(doc: &Document, mut r: Ref, ancestor: Ref) -> bool {
@@ -448,7 +556,7 @@ fn commit_joint_transform(state: &mut EditorState, joint_name: &str, transform: 
 
 /// Builds screen-space handle polylines for Move (3 axis arrows) or Rotate
 /// (3 axis rings) centered at `pivot`.
-fn build_gizmo_handles(
+pub(crate) fn build_gizmo_handles(
     rect: Rect,
     cam: &Camera,
     pivot: &Xform,
@@ -457,7 +565,7 @@ fn build_gizmo_handles(
     let mut out = Vec::new();
     let origin = pivot.pos;
     let axes = pivot.rot;
-    let wpp = cam.world_per_px(rect, origin);
+    let wpp = cam.world_per_px(rect, origin) * gizmo_size();
 
     for axis in 0..3 {
         let dir = axes.col(axis);
@@ -497,12 +605,13 @@ fn build_gizmo_handles(
     out
 }
 
-fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
+pub(crate) fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<GizmoHandle> {
+    let size = gizmo_size();
     let mut best: Option<(f32, GizmoHandle)> = None;
     for (h, pts) in handles {
         let d = match h.tool {
             ToolMode::Move if pts.len() >= 2 => {
-                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * 16.0;
+                let head_tip = pts[1] + (pts[1] - pts[0]).normalized() * (16.0 * size);
                 dist_to_segment(p, pts[0], head_tip)
             }
             _ => pts
@@ -517,21 +626,23 @@ fn hit_test_handles(handles: &[(GizmoHandle, Vec<Pos2>)], p: Pos2) -> Option<Giz
     best.map(|(_, h)| h)
 }
 
-fn draw_gizmo_handles(
+pub(crate) fn draw_gizmo_handles(
     painter: &egui::Painter,
     handles: &[(GizmoHandle, Vec<Pos2>)],
     hovered: Option<GizmoHandle>,
     active: Option<GizmoHandle>,
 ) {
+    let size = gizmo_size();
+    let thickness = gizmo_thickness();
     for (h, pts) in handles {
         let is_active = active == Some(*h);
         let is_hover = !is_active && hovered == Some(*h);
         let color = if is_active || is_hover {
             HOVER_COLOR
         } else {
-            AXIS_COLORS[h.axis]
+            gizmo_color(h.axis)
         };
-        let width = if is_active {
+        let width = thickness * if is_active {
             7.0
         } else if is_hover {
             6.0
@@ -546,9 +657,9 @@ fn draw_gizmo_handles(
                 let dir = (b - a).normalized();
                 if dir.length_sq() > 0.5 {
                     let perp = Vec2::new(-dir.y, dir.x);
-                    let tip = b + dir * 16.0;
-                    let left = b - dir * 4.0 + perp * 9.0;
-                    let right = b - dir * 4.0 - perp * 9.0;
+                    let tip = b + dir * (16.0 * size);
+                    let left = b + (perp * 9.0 - dir * 4.0) * size;
+                    let right = b - (perp * 9.0 + dir * 4.0) * size;
                     painter.add(egui::Shape::convex_polygon(
                         vec![tip, left, right],
                         color,
@@ -565,14 +676,17 @@ fn draw_gizmo_handles(
 }
 
 /// Draws the on-screen drag readout pill (e.g. `45.0°` or `1.25 studs`).
-fn draw_drag_readout_pill(
+pub(crate) fn draw_drag_readout_pill(
     painter: &egui::Painter,
     rect: Rect,
     pivot_px: Option<Pos2>,
     tool: ToolMode,
     amount: f32,
+    precise: bool,
 ) {
     let text = match tool {
+        ToolMode::Rotate if precise => format!("{amount:.2}°  ·  0.1×"),
+        ToolMode::Move if precise => format!("{amount:.3} studs  ·  0.1×"),
         ToolMode::Rotate => format!("{amount:.1}°"),
         ToolMode::Move => format!("{amount:.2} studs"),
     };
@@ -679,7 +793,7 @@ fn select_joint_in_state(state: &mut EditorState, joint_name: &str, additive: bo
 /// Handles:
 /// - Hover highlighting & click-picking of rig candidates (`InstanceSelector`)
 /// - Hover highlighting & click-picking of rig joints/microbones (Ctrl/Shift multi-select)
-/// - Move (3 axis arrows) and Rotate (3 axis rings) gizmo handles at the last selected joint pivot
+/// - Move (3 axis arrows) and Rotate (3 axis rings) gizmo handles at the selected pivot
 /// - Snapping (Shift disables snapping!)
 /// - FK Motor6D / AnimationConstraint / Bone drags and IK drags via `ik::solve_ik_drag`
 /// - Single undo waypoint on drag start/commit
@@ -722,58 +836,14 @@ pub fn handle_viewport_interaction(
         state.sync_selected_track_instances();
     }
 
-    // Handle Animation Editor viewport hotkeys (Space, R, Ctrl+L, Ctrl+Z/Y) when hovering 3D viewport.
-    if has_active_clip
-        && resp.hovered()
-        && !ctx.egui_wants_keyboard_input()
-        && matches!(state.active_dialog, ActiveDialog::None)
-    {
-        ctx.input_mut(|i| {
-            let ctrl = i.modifiers.ctrl || i.modifiers.command;
-            let shift = i.modifiers.shift;
-            if !ctrl && i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
-                if state.playback.play_state == PlayState::Pause {
-                    let end_tick = state
-                        .animation_data
-                        .as_ref()
-                        .map(|a| a.metadata.end_tick)
-                        .unwrap_or(0);
-                    if end_tick > 0 {
-                        if state.playback.playhead >= end_tick {
-                            state.playback.playhead = 0;
-                        }
-                        state.playback.set_play_state(PlayState::Play);
-                    }
-                } else {
-                    state.playback.set_play_state(PlayState::Pause);
-                }
-            }
-            if !ctrl && i.consume_key(egui::Modifiers::NONE, egui::Key::R) {
-                state.viewport_dragger.tool = match state.viewport_dragger.tool {
-                    ToolMode::Rotate => ToolMode::Move,
-                    ToolMode::Move => ToolMode::Rotate,
-                };
-            }
-            if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::L) {
-                state.viewport_dragger.world_space = !state.viewport_dragger.world_space;
-            }
-            if ctrl && shift && i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z) {
-                crate::anim_editor::history::redo(state);
-                action.pose_changed = true;
-            } else if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
-                crate::anim_editor::history::undo(state);
-                action.pose_changed = true;
-            } else if ctrl && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y) {
-                crate::anim_editor::history::redo(state);
-                action.pose_changed = true;
-            }
-        });
+    if has_active_clip && resp.hovered() && resp.sense.interactive() {
+        action.pose_changed = super::shortcuts::handle(ctx, state, false);
     }
 
     let mut active_drag: Option<ActiveGizmoDrag> = ctx.data_mut(|d| d.get_temp(drag_session_id()));
 
     // ------------------------------------------------------------------------
-    // 1. Collect bones & compute gizmo pivot for the last selected joint/bone
+    // 1. Collect bones & compute the selected gizmo pivot
     // ------------------------------------------------------------------------
     let mut selected_names = resolve_selected_joint_names(doc, state);
     let mut selected_set: HashSet<String> = selected_names.iter().cloned().collect();
@@ -785,10 +855,29 @@ pub fn handle_viewport_interaction(
         Vec::new()
     };
 
+    // R6 control centres are draggable in the camera plane, even when
+    // the current tool is Rotate. The usual gizmo still handles axis edits.
+    let r6_active = has_active_clip && state.ik.enabled && r6::supported(&state.rig_cache);
+    let target_hit = if r6_active && in_rect && active_drag.is_none() && resp.contains_pointer() {
+        pointer_pos.and_then(|p| {
+            r6::CONTROLS.into_iter().filter_map(|name| {
+                let center = cam.project(rect, r6_control(doc, state, name)?.pos)?;
+                let d = p.distance(center);
+                (d <= 10.0 * gizmo_size()).then_some((name, d))
+            }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(name, _)| name)
+        })
+    } else {
+        None
+    };
+    if let Some(name) = target_hit.filter(|_| primary_pressed) {
+        select_joint_in_state(state, name, false);
+        selected_names = vec![name.to_owned()];
+        selected_set = selected_names.iter().cloned().collect();
+        action.consumed_pointer = true;
+    }
+
     let gizmo_pivot = if has_active_clip {
-        selected_names
-            .last()
-            .and_then(|name| compute_joint_pivot(doc, scene, &state.rig_cache, name, local_space))
+        selection_pivot(doc, scene, state, &selected_names)
     } else {
         None
     };
@@ -798,7 +887,10 @@ pub fn handle_viewport_interaction(
         .map(|piv| build_gizmo_handles(rect, cam, piv, state.viewport_dragger.tool))
         .unwrap_or_default();
 
-    let hovered_handle = if active_drag.is_none() && in_rect && (!primary_down || primary_pressed) {
+    let hovered_handle = if target_hit.is_some() {
+        // Zero sign denotes the centre, independent of either axis arrow.
+        Some(GizmoHandle { tool: ToolMode::Move, axis: 0, sign: 0.0 })
+    } else if active_drag.is_none() && in_rect && (!primary_down || primary_pressed) {
         pointer_pos.and_then(|p| hit_test_handles(&handles, p))
     } else {
         None
@@ -810,31 +902,36 @@ pub fn handle_viewport_interaction(
     if let Some(mut drag) = active_drag.take() {
         action.consumed_pointer = true;
 
-        if primary_down {
+        let valid = has_active_clip && state.viewport_dragger.dragging
+            && drag.rig_root == state.rig_cache.root_ref && drag.tick == state.playback.playhead
+            && state.playback.play_state == PlayState::Pause && !state.read_only;
+        if primary_down && valid {
             if let Some(p) = pointer_pos {
                 let ray = cam.ray(rect, p);
-                // Shift temporarily disables snapping (`DraggerContext_PluginImpl`).
-                let disable_snap = modifiers.shift;
-                let global_delta = match drag.handle.tool {
-                    ToolMode::Move => {
+                let plus = state.viewport_dragger.pivot_mode.is_some();
+                let global_delta = match (drag.handle.tool, &mut drag.plane) {
+                    (ToolMode::Move, Some(plane)) => {
+                        let mouse = (p - plane.start) * plane.scale;
+                        let x = plane.x.update(mouse.x, snap_move, modifiers.shift, plus);
+                        let y = plane.y.update(-mouse.y, snap_move, modifiers.shift, plus);
+                        let pos = plane.right * x + plane.up * y;
+                        drag.amount.applied = pos.length();
+                        drag.amount.precise = plane.x.precise;
+                        Some(Xform { pos, rot: Mat3::IDENTITY })
+                    }
+                    (ToolMode::Move, None) => {
                         let dir = drag.pivot.rot.col(drag.handle.axis) * drag.handle.sign;
                         let raw_d = ray
                             .closest_on_line(drag.pivot.pos, dir)
                             .map(|t| t - drag.start_param)
-                            .unwrap_or(drag.amount);
-                        let inc = if disable_snap {
-                            0.0
-                        } else {
-                            snap_move.unwrap_or(0.0)
-                        };
-                        let d = snap(raw_d, inc);
-                        drag.amount = d;
+                            .unwrap_or(drag.amount.last_raw);
+                        let d = drag.amount.update(raw_d, snap_move, modifiers.shift, plus);
                         Some(Xform {
                             pos: dir * d,
                             rot: Mat3::IDENTITY,
                         })
                     }
-                    ToolMode::Rotate => {
+                    (ToolMode::Rotate, _) => {
                         let a = (p.y - drag.center_px.y).atan2(p.x - drag.center_px.x);
                         let pi = std::f32::consts::PI;
                         drag.turned_rad += (a - drag.last_angle + pi).rem_euclid(2.0 * pi) - pi;
@@ -846,32 +943,20 @@ pub fn handle_viewport_interaction(
                         if facing {
                             deg = -deg;
                         }
-                        let inc = if disable_snap {
-                            0.0
-                        } else {
-                            snap_rotate_deg.unwrap_or(0.0)
-                        };
-                        let snapped_deg = snap(deg, inc);
-                        drag.amount = snapped_deg;
-                        let rad = snapped_deg.to_radians();
-                        let rot = Mat3::from_axis_angle(axis.normalize_or(Vec3::X), rad);
-                        let pivot_pos = drag.pivot.pos;
-                        // pivot * R * pivot^-1
-                        Some(Xform {
-                            pos: pivot_pos - rot * pivot_pos,
-                            rot,
-                        })
+                        let snapped_deg = drag.amount.update(deg, snap_rotate_deg, modifiers.shift, plus);
+                        Some(rotation_delta(drag.pivot, drag.handle.axis, snapped_deg))
                     }
                 };
 
                 if let Some(delta) = global_delta {
                     if !state.read_only
                         && state.playback.play_state == PlayState::Pause
-                        && (drag.amount.abs() > 1e-4 || state.viewport_dragger.has_drag_waypoint)
+                        && (drag.amount.applied.abs() > 1e-4 || state.viewport_dragger.has_drag_waypoint
+                            || !drag.ik_preview.is_empty())
                     {
                         // Add ONE undo waypoint on the first actual move/rotate so
                         // clicking a gizmo handle without moving never pushes a no-op waypoint.
-                        if !state.viewport_dragger.has_drag_waypoint {
+                        if !state.ik.enabled && !state.viewport_dragger.has_drag_waypoint {
                             state.add_waypoint();
                             state.viewport_dragger.has_drag_waypoint = true;
                             action.commit_waypoint = true;
@@ -892,51 +977,27 @@ pub fn handle_viewport_interaction(
                                     target_world,
                                     drag.handle.tool == ToolMode::Rotate,
                                 );
-                                let scale = if rig_scale.abs() > 1e-6 {
-                                    rig_scale
-                                } else {
-                                    1.0
-                                };
                                 if let Some(solved) = solved {
-                                    for (j_name, mut xf) in solved.joint_transforms {
-                                        xf.pos /= scale;
-                                        commit_joint_transform(
-                                            state,
-                                            &j_name,
-                                            xf.orthonormalized(),
-                                        );
-                                        action.pose_changed = true;
-                                    }
+                                    drag.ik_preview = solved.joint_transforms;
+                                    super::rig::preview_ik(doc, &state.rig_cache, &drag.ik_preview);
+                                    ctx.request_repaint();
                                 }
                             }
                         } else {
                             // FK drag: Motor6D, AnimationConstraint, and Bone.
                             let joint_names = drag.dragged_joints.clone();
                             for j_name in joint_names {
+                                let delta = drag.individual.get(&j_name).map_or(delta, |&origin| {
+                                    rotation_delta(origin, drag.handle.axis, drag.amount.applied)
+                                });
                                 if let Some(joint) =
                                     state.rig_cache.joints_by_part.get(&j_name).cloned()
                                 {
                                     match joint.kind {
                                         RigJointKind::Motor6D
                                         | RigJointKind::AnimationConstraint => {
-                                            let Some(part0_ref) = joint.part0_ref else {
+                                            let Some(&(part0_world, orig_p1)) = drag.motor_frames.get(&j_name) else {
                                                 continue;
-                                            };
-                                            let Some(orig_p1) =
-                                                drag.orig_part1_cframes.get(&j_name).copied()
-                                            else {
-                                                continue;
-                                            };
-                                            let part0_world = if doc
-                                                .class_of(part0_ref)
-                                                .is_some_and(|c| c == "Bone")
-                                            {
-                                                rig_viz::bone_transformed_world_cframe(
-                                                    doc, part0_ref,
-                                                )
-                                            } else {
-                                                part_world_xform(doc, scene, part0_ref)
-                                                    .unwrap_or(IDENTITY_XFORM)
                                             };
                                             let new_tf = fk_motor6d_transform(
                                                 part0_world,
@@ -955,12 +1016,8 @@ pub fn handle_viewport_interaction(
                                             else {
                                                 continue;
                                             };
-                                            let parent_world = rig_viz::bone_parent_world_cframe(
-                                                doc,
-                                                joint.joint_ref,
-                                            );
                                             let new_tf = fk_bone_transform(
-                                                parent_world,
+                                                snap_b.parent_world,
                                                 snap_b.orig_bone_cframe,
                                                 snap_b.orig_transformed_world,
                                                 delta,
@@ -970,16 +1027,12 @@ pub fn handle_viewport_interaction(
                                             action.pose_changed = true;
                                         }
                                     }
-                                } else if let Some(&bone_ref) =
-                                    state.rig_cache.bone_map.get(&j_name)
-                                {
+                                } else if state.rig_cache.bone_map.contains_key(&j_name) {
                                     if let Some(snap_b) =
                                         drag.orig_bone_snapshots.get(&j_name).cloned()
                                     {
-                                        let parent_world =
-                                            rig_viz::bone_parent_world_cframe(doc, bone_ref);
                                         let new_tf = fk_bone_transform(
-                                            parent_world,
+                                            snap_b.parent_world,
                                             snap_b.orig_bone_cframe,
                                             snap_b.orig_transformed_world,
                                             delta,
@@ -994,16 +1047,26 @@ pub fn handle_viewport_interaction(
                     }
                 }
             }
+        }
 
-            if !primary_released {
-                state.viewport_dragger.dragging = true;
-                active_drag = Some(drag);
-            } else {
-                state.viewport_dragger.dragging = false;
-                state.viewport_dragger.has_drag_waypoint = false;
-                state.viewport_dragger.drag_start_transforms.clear();
-            }
+        if valid && primary_down && !primary_released {
+            active_drag = Some(drag);
         } else {
+            if !drag.ik_preview.is_empty() {
+                if valid && state.ik.enabled && primary_released {
+                    state.add_waypoint();
+                    action.commit_waypoint = true;
+                    let scale = state.rig_cache.rig_scale;
+                    for (name, mut xf) in drag.ik_preview {
+                        if scale.is_finite() && scale > 0.0 {
+                            xf.pos /= scale;
+                        }
+                        commit_joint_transform(state, &name, xf);
+                    }
+                }
+                // Re-evaluate the clip also when a preview is cancelled.
+                action.pose_changed = true;
+            }
             state.viewport_dragger.dragging = false;
             state.viewport_dragger.has_drag_waypoint = false;
             state.viewport_dragger.drag_start_transforms.clear();
@@ -1023,12 +1086,36 @@ pub fn handle_viewport_interaction(
             if primary_pressed && !state.read_only && state.playback.play_state == PlayState::Pause
             {
                 action.consumed_pointer = true;
+                let plane = target_hit.map(|_| PlaneDrag {
+                    start: p,
+                    scale: cam.world_per_px(rect, pivot.pos),
+                    right: cam.right(),
+                    up: cam.up(),
+                    x: DragAmount::default(),
+                    y: DragAmount::default(),
+                });
                 let dir = pivot.rot.col(handle.axis) * handle.sign;
                 let start_param = ray.closest_on_line(pivot.pos, dir).unwrap_or(0.0);
                 let center_px = cam.project(rect, pivot.pos).unwrap_or(p);
                 let last_angle = (p.y - center_px.y).atan2(p.x - center_px.x);
 
-                let mut orig_part1_cframes = HashMap::new();
+                let mut individual = HashMap::new();
+                if !state.ik.enabled && handle.tool == ToolMode::Rotate && selected_names.len() > 1 {
+                    match state.viewport_dragger.pivot_mode {
+                        Some(PivotMode::Individual) => {
+                            for name in &selected_names {
+                                if let Some(origin) = compute_joint_pivot(doc, scene, &state.rig_cache, name, local_space) {
+                                    individual.insert(name.clone(), origin);
+                                }
+                            }
+                        }
+                        Some(PivotMode::Median | PivotMode::Active) => {
+                            selected_names.retain(|n| !inherits_rotation(&state.rig_cache, &selected_set, n));
+                        }
+                        None => {}
+                    }
+                }
+                let mut motor_frames = HashMap::new();
                 let mut orig_bone_snapshots = HashMap::new();
                 state.viewport_dragger.drag_start_transforms.clear();
 
@@ -1038,7 +1125,13 @@ pub fn handle_viewport_interaction(
                             RigJointKind::Motor6D | RigJointKind::AnimationConstraint => {
                                 if let Some(p1_ref) = joint.part1_ref {
                                     if let Some(xf) = part_world_xform(doc, scene, p1_ref) {
-                                        orig_part1_cframes.insert(name.clone(), xf);
+                                        let Some(parent) = joint.part0_ref else { continue };
+                                        let parent_world = if doc.class_of(parent).as_deref() == Some("Bone") {
+                                            rig_viz::bone_transformed_world_cframe(doc, parent)
+                                        } else {
+                                            part_world_xform(doc, scene, parent).unwrap_or(IDENTITY_XFORM)
+                                        };
+                                        motor_frames.insert(name.clone(), (parent_world, xf));
                                         state
                                             .viewport_dragger
                                             .drag_start_transforms
@@ -1054,6 +1147,7 @@ pub fn handle_viewport_interaction(
                                 orig_bone_snapshots.insert(
                                     name.clone(),
                                     BoneDragSnapshot {
+                                        parent_world: rig_viz::bone_parent_world_cframe(doc, joint.joint_ref),
                                         orig_bone_cframe,
                                         orig_transformed_world,
                                     },
@@ -1071,6 +1165,7 @@ pub fn handle_viewport_interaction(
                         orig_bone_snapshots.insert(
                             name.clone(),
                             BoneDragSnapshot {
+                                parent_world: rig_viz::bone_parent_world_cframe(doc, bone_ref),
                                 orig_bone_cframe,
                                 orig_transformed_world,
                             },
@@ -1083,7 +1178,7 @@ pub fn handle_viewport_interaction(
                 }
 
                 let orig_effector_world = selected_names.last().and_then(|name| {
-                    orig_part1_cframes.get(name).copied().or_else(|| {
+                    motor_frames.get(name).map(|&(_, child)| child).or_else(|| {
                         orig_bone_snapshots
                             .get(name)
                             .map(|b| b.orig_transformed_world)
@@ -1096,17 +1191,25 @@ pub fn handle_viewport_interaction(
                 state.viewport_dragger.dragging = true;
 
                 active_drag = Some(ActiveGizmoDrag {
+                    plane,
                     handle,
                     pivot,
+                    individual,
                     start_param,
                     last_angle,
                     turned_rad: 0.0,
                     center_px,
-                    orig_part1_cframes,
+                    motor_frames,
                     orig_bone_snapshots,
                     dragged_joints: selected_names.clone(),
                     orig_effector_world,
-                    amount: 0.0,
+                    ik_preview: Vec::new(),
+                    rig_root: state.rig_cache.root_ref,
+                    tick: state.playback.playhead,
+                    amount: DragAmount {
+                        precise: modifiers.shift && state.viewport_dragger.pivot_mode.is_some(),
+                        ..Default::default()
+                    },
                 });
             }
         } else {
@@ -1141,9 +1244,7 @@ pub fn handle_viewport_interaction(
                         // Refresh selected names & gizmo handles immediately on the click frame.
                         selected_names = resolve_selected_joint_names(doc, state);
                         selected_set = selected_names.iter().cloned().collect();
-                        if let Some(new_piv) = selected_names.last().and_then(|name| {
-                            compute_joint_pivot(doc, scene, &state.rig_cache, name, local_space)
-                        }) {
+                        if let Some(new_piv) = selection_pivot(doc, scene, state, &selected_names) {
                             handles = build_gizmo_handles(
                                 rect,
                                 cam,
@@ -1199,9 +1300,31 @@ pub fn handle_viewport_interaction(
         );
     }
 
+    if r6_active {
+        for name in r6::CONTROLS {
+            let Some(p) = r6_control(doc, state, name).and_then(|cf| cam.project(rect, cf.pos)) else {
+                continue;
+            };
+            let hovered = target_hit == Some(name);
+            let color = if hovered || selected_set.contains(name) {
+                HOVER_COLOR
+            } else {
+                Color32::from_rgb(70, 220, 241)
+            };
+            let radius = 7.0 * gizmo_size();
+            painter.circle(p, radius, Color32::from_black_alpha(180), Stroke::new(2.0, color));
+            painter.circle_filled(p, radius * 0.4, color);
+            if hovered {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
+        }
+    }
+
     if let Some(ref drag) = active_drag {
         let pivot_px = cam.project(rect, drag.pivot.pos);
-        draw_drag_readout_pill(painter, rect, pivot_px, drag.handle.tool, drag.amount);
+        draw_drag_readout_pill(
+            painter, rect, pivot_px, drag.handle.tool, drag.amount.applied, drag.amount.precise,
+        );
         ctx.data_mut(|d| d.insert_temp(drag_session_id(), drag.clone()));
     } else {
         ctx.data_mut(|d| d.remove::<ActiveGizmoDrag>(drag_session_id()));
@@ -1216,6 +1339,22 @@ mod tests {
     use rbx_dom_weak::{InstanceBuilder, WeakDom};
 
     use crate::anim_editor::state::RigJointInfo;
+
+    #[test]
+    fn precision_drag_can_start_with_shift_and_reverse_direction() {
+        let mut drag = DragAmount::default();
+        let mut apply = |raw, shift| drag.update(raw, Some(15.0), shift, true);
+        assert_eq!(apply(-30.0, true), -3.0);
+        assert_eq!(apply(-30.0, false), -3.0);
+        assert_eq!(apply(-16.0, false), 12.0);
+        assert_eq!(apply(-16.0, true), 12.0);
+        assert_eq!(apply(-6.0, true), 13.0);
+        assert_eq!(apply(-6.0, false), 13.0);
+
+        let mut legacy = DragAmount::default();
+        assert_eq!(legacy.update(28.0, Some(15.0), true, false), 28.0);
+        assert_eq!(legacy.update(28.0, Some(15.0), false, false), 30.0);
+    }
 
     fn approx_vec3(a: Vec3, b: Vec3, eps: f32) {
         assert!(

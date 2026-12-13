@@ -482,6 +482,21 @@ pub mod audio_scene {
         })
     }
 
+    pub fn listener_frame(
+        d: &Document,
+        cam: Vec3,
+        right: Vec3,
+        listener: Option<(u32, Option<Xform>, Option<Ref>)>,
+    ) -> (Vec3, Vec3) {
+        match listener {
+            Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
+            Some((mode, _, Some(part))) if mode == 2 || mode == 3 => world(d, part, 0)
+                .map(|x| (x.pos, if mode == 3 { x.rot.x_axis } else { right }))
+                .unwrap_or((cam, right)),
+            _ => (cam, right),
+        }
+    }
+
     pub fn settings(
         d: &Document,
         r: Ref,
@@ -489,13 +504,7 @@ pub mod audio_scene {
         right: Vec3,
         listener: Option<(u32, Option<Xform>, Option<Ref>)>,
     ) -> (Vec<(u64, Settings)>, Settings) {
-        let (cam, right) = match listener {
-            Some((1, Some(cf), _)) => (cf.pos, cf.rot.x_axis),
-            Some((mode, _, Some(part))) if mode == 2 || mode == 3 => world(d, part, 0)
-                .map(|x| (x.pos, if mode == 3 { x.rot.x_axis } else { right }))
-                .unwrap_or((cam, right)),
-            _ => (cam, right),
-        };
+        let (cam, right) = listener_frame(d, cam, right, listener);
         let mut groups = Vec::new();
         let mut group = match d.prop(r, "SoundGroup") {
             Some(Variant::Ref(g)) => g,
@@ -538,6 +547,66 @@ pub mod audio_scene {
             }
         }
         (groups, s)
+    }
+
+    pub fn emitter_pos_and_part(d: &Document, r: Ref) -> Option<(Vec3, Ref)> {
+        let parent = d.dom.get_by_ref(r)?.parent();
+        let c = d.class_of(parent)?;
+        if doc::is_a(&c, "BasePart") {
+            let xf = world(d, parent, 0)?;
+            Some((xf.pos, parent))
+        } else if doc::is_a(&c, "Attachment") {
+            let xf = world(d, parent, 0)?;
+            let mut cur = d.dom.get_by_ref(parent)?.parent();
+            for _ in 0..8 {
+                if d.class_of(cur).is_some_and(|k| doc::is_a(&k, "BasePart")) {
+                    return Some((xf.pos, cur));
+                }
+                cur = d.dom.get_by_ref(cur)?.parent();
+            }
+            Some((xf.pos, parent))
+        } else {
+            None
+        }
+    }
+
+    pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Vec3) -> f32 {
+        let Some((emitter_pos, host_part)) = emitter_pos_and_part(d, r) else {
+            return 1.0;
+        };
+        let service = d.find_child(d.dom.root_ref(), "SoundService").unwrap_or_else(Ref::none);
+        let doppler_scale = number(d, service, "DopplerScale", 1.0).max(0.0);
+        if doppler_scale <= 1e-4 {
+            return 1.0;
+        }
+        let emitter_vel = match d
+            .prop(host_part, "AssemblyLinearVelocity")
+            .or_else(|| d.prop(host_part, "Velocity"))
+        {
+            Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
+                Vec3::new(v.x, v.y, v.z)
+            }
+            _ => Vec3::ZERO,
+        };
+        if listener_vel.length_squared() < 1e-4 && emitter_vel.length_squared() < 1e-4 {
+            return 1.0;
+        }
+        let dir = (emitter_pos - listener_pos).normalize_or_zero();
+        if dir == Vec3::ZERO {
+            return 1.0;
+        }
+        let dist_factor = number(d, service, "DistanceFactor", 3.33).max(0.1);
+        let c = 340.0 * dist_factor;
+        let vl = listener_vel.dot(dir) * doppler_scale;
+        let vs = emitter_vel.dot(dir) * doppler_scale;
+        (((c + vl).max(c * 0.25)) / ((c + vs).max(c * 0.25))).clamp(0.25, 4.0)
+    }
+
+    pub fn apply_occlusion(settings: &mut Settings, occlusion: f32) {
+        let occ = occlusion.clamp(0.0, 1.0);
+        if occ > 0.01 {
+            settings.gain *= 1.0 - 0.5 * occ;
+        }
     }
 }
 

@@ -28,9 +28,8 @@ mod moderation;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_group.rs"]
 mod group;
-#[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_user.rs"]
-mod user;
+pub(crate) mod user;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_cancel_subscription.rs"]
 mod cancel_subscription;
@@ -45,39 +44,52 @@ mod http;
 mod web_http;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_purchase.rs"]
-mod purchase;
+pub(crate) mod purchase;
 #[cfg(not(target_arch = "wasm32"))]
 pub use purchase::{engine_message, is_engine_msg};
 #[cfg(target_arch = "wasm32")]
-mod purchase {
+pub(crate) mod purchase {
     use mlua::{AnyUserData, Function, Lua};
-    struct HandlerConnection {
-        connected: bool,
-        disconnect: Option<Function>,
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    #[derive(Clone)]
+    pub(crate) struct HandlerConnection(Arc<AtomicBool>);
+    #[derive(Default)]
+    struct Disconnects(Vec<(Arc<AtomicBool>, Function)>);
+    pub(crate) fn drain_disconnects(lua: &Lua) -> mlua::Result<()> {
+        let callbacks: Vec<_> = match lua.app_data_mut::<Disconnects>() {
+            Some(mut d) => {
+                let mut callbacks = Vec::new();
+                d.0.retain(|(live, f)| {
+                    if !live.load(Ordering::Acquire) { callbacks.push(f.clone()); false }
+                    else { Arc::strong_count(live) > 1 }
+                });
+                callbacks
+            }
+            None => return Ok(()),
+        };
+        for f in callbacks { f.call::<()>(())?; }
+        Ok(())
     }
     impl mlua::UserData for HandlerConnection {
         fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
             fields.add_meta_field("__type", "RBXScriptConnection");
-            fields.add_field_method_get("Connected", |_, this| Ok(this.connected));
+            fields.add_field_method_get("Connected", |_, this| Ok(this.0.load(Ordering::Acquire)));
         }
         fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
             methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Connection"));
             for name in ["Disconnect", "disconnect"] {
-                methods.add_method_mut(name, |_, this, ()| {
-                    this.connected = false;
-                    if let Some(f) = this.disconnect.take() {
-                        f.call::<()>(())?;
-                    }
-                    Ok(())
+                methods.add_method(name, |lua, this, ()| {
+                    this.0.store(false, Ordering::Release);
+                    drain_disconnects(lua)
                 });
             }
         }
     }
     pub(super) fn connection(lua: &Lua, disconnect: Function) -> mlua::Result<AnyUserData> {
-        lua.create_userdata(HandlerConnection {
-            connected: true,
-            disconnect: Some(disconnect),
-        })
+        if lua.app_data_ref::<Disconnects>().is_none() { lua.set_app_data(Disconnects::default()); }
+        let live = Arc::new(AtomicBool::new(true));
+        lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
+        lua.create_userdata(HandlerConnection(live))
     }
 }
 #[cfg(target_arch = "wasm32")]
@@ -85,7 +97,7 @@ pub fn is_engine_msg(_args: &[Xfer]) -> bool { false }
 #[cfg(target_arch = "wasm32")]
 pub fn engine_message(_rt: &Runtime, _inst: Ref, _player: Ref, _args: &[Xfer], _map: &dyn Fn(Ref) -> Option<Ref>) {}
 #[path = "web_social_studio.rs"]
-mod studio;
+pub(crate) mod studio;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "web_social_prompts.rs"]
 mod prompts;
@@ -171,20 +183,34 @@ pub const EVENTS: &[(&str, &str)] = &[
 // Roblox variants copy containers across the engine boundary, retaining instance
 // references. Shared child tables become separate containers; cycles reject.
 fn copy(lua: &Lua, value: Value, seen: &mut Vec<(Table, Table)>) -> mlua::Result<Value> {
-    let Value::Table(source) = value else {
-        return Ok(value);
-    };
-    if seen.iter().any(|(t, _)| t == &source) {
-        return Err(rt_err("tables cannot be cyclic"));
+    match value {
+        Value::Thread(_) => Ok(Value::Nil),
+        Value::Function(f) => Ok(Value::Function(f)),
+        Value::Table(source) => {
+            if seen.iter().any(|(t, _)| t == &source) {
+                return Err(rt_err("tables cannot be cyclic"));
+            }
+            let target = lua.create_table()?;
+            seen.push((source.clone(), target.clone()));
+            // Roblox variant table copy keeps array entries only when table has
+            // sequential 1..#t array keys (drops mixed dictionary keys).
+            let arr_len = source.raw_len();
+            if arr_len > 0 {
+                for i in 1..=arr_len {
+                    let v: Value = source.raw_get(i)?;
+                    target.raw_set(i, copy(lua, v, seen)?)?;
+                }
+            } else {
+                for pair in source.pairs::<Value, Value>() {
+                    let (key, val) = pair?;
+                    target.raw_set(key, copy(lua, val, seen)?)?;
+                }
+            }
+            seen.pop();
+            Ok(Value::Table(target))
+        }
+        other => Ok(other),
     }
-    let target = lua.create_table()?;
-    seen.push((source.clone(), target.clone()));
-    for pair in source.pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        target.raw_set(key, copy(lua, value, seen)?)?;
-    }
-    seen.pop();
-    Ok(Value::Table(target))
 }
 fn state(lua: &Lua) -> mlua::Result<Table> {
     if let Ok(t) = lua.named_registry_value::<Table>("web_social.teleport") {
@@ -207,11 +233,18 @@ pub fn call(
         return None;
     }
     Some((|| {
+        if matches!(name, "SetTeleportSetting") {
+            let value = arg(args, 2);
+            if args.len() < 3 || value.is_nil() {
+                return Err(rt_err("Argument 2 missing or nil"));
+            }
+            let key = format!("setting:{}", arg_str(args, 1, "string")?);
+            state(lua)?.raw_set(key, copy(lua, value, &mut Vec::new())?)?;
+            return Ok(MultiValue::new());
+        }
         let key = match name {
             "GetTeleportData" | "SetTeleportData" => format!("data:{this:?}"),
-            "GetTeleportSetting" | "SetTeleportSetting" => {
-                format!("setting:{}", arg_str(args, 1, "string")?)
-            }
+            "GetTeleportSetting" => format!("setting:{}", arg_str(args, 1, "string")?),
             _ => String::new(),
         };
         let value = match name {
@@ -226,11 +259,10 @@ pub fn call(
             "GetTeleportData" | "GetTeleportSetting" => {
                 copy(lua, state(lua)?.raw_get::<Value>(key)?, &mut Vec::new())?
             }
-            "SetTeleportData" | "SetTeleportSetting" => {
-                let index = if name == "SetTeleportData" { 1 } else { 2 };
-                let value = arg(args, index);
+            "SetTeleportData" => {
+                let value = arg(args, 1);
                 if value.is_nil() {
-                    return Err(rt_err(format!("Argument {index} missing or nil")));
+                    return Err(rt_err("Argument 1 missing or nil"));
                 }
                 state(lua)?.raw_set(key, copy(lua, value, &mut Vec::new())?)?;
                 return Ok(MultiValue::new());
@@ -313,13 +345,13 @@ pub fn write_acts(class: &str, key: &str) -> bool {
     false
 }
 pub fn install(lua: &Lua) -> mlua::Result<()> {
+    user::install(lua)?;
     #[cfg(target_arch = "wasm32")]
     {
         return web_http::install(lua);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-    user::install(lua)?;
     http::install(lua)?;
     user::install_service(lua)?;
     group::install(lua)?;
@@ -552,8 +584,10 @@ response={details={subscriptionState='NeverSubscribed'}}
 local d=m.GetUserSubscriptionDetailsAsync({},{UserId=1},'EXP-1');assert(d.SubscriptionState=='NeverSubscribed' and d.NextRenewTime==nil)
 response={isSubscribed=false,isRenewing=false};local d=m.GetUserSubscriptionStatusAsync({},{UserId=1},'EXP-1');assert(d.IsSubscribed==false and d.IsRenewing==false)
 response={subscriptionProductInfo={name='Subscription',subscriptionPeriod='Month',isForSale=true,priceInRobux=99,priceDiscountDetails={{type='Sale',percent=10,endTimeMs=1700000000000}}}}
+run.IsClient=function()return true end
 local d=m.GetSubscriptionProductInfoAsync({},'EXP-1');assert(d.Name=='Subscription' and d.SubscriptionPeriod=='Month' and d.DisplaySubscriptionPeriod=='/month' and d.PriceInRobux==99 and d.PriceDiscountDetails[1].EndTime.UnixTimestampMillis==1700000000000)
 response={};local ok,e=pcall(m.GetSubscriptionProductInfoAsync,{},'EXP-1');assert(not ok and e=='Product info not found for subscription: EXP-1')
+run.IsClient=function()return false end
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-2');assert(#h==3 and h[1].PaymentStatus=='Refunded' and h[1].CycleStartTime.UnixTimestampMillis==1677801600000)
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-3');assert(#h==2 and h[1].CycleEndTime.UnixTimestampMillis-h[1].CycleStartTime.UnixTimestampMillis==2592000000)
 local h=m.GetUserSubscriptionPaymentHistoryAsync({},{UserId=1},'EXP-4');assert(#h==0 and #warnings==1)

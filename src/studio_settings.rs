@@ -91,6 +91,11 @@ const HAS_EFFECT: &[(&str, &str)] = &[
     ("Studio", "Use Bounding Box Move Handles"),
     ("Studio", "DraggerShowTargetSnap"),
     ("Studio", "DraggerShowMeasurement"),
+    ("Studio", "GizmoSizePercent"),
+    ("Studio", "GizmoThicknessPercent"),
+    ("Studio", "GizmoXColor"),
+    ("Studio", "GizmoYColor"),
+    ("Studio", "GizmoZColor"),
     ("Studio", "DraggerActiveColor"),
     ("Studio", "DraggerPassiveColor"),
     ("Studio", "Pivot Snap To Geometry Color"),
@@ -404,6 +409,13 @@ fn apply_all() {
 }
 
 // ------------------------------------------------------------------ typed reads (the wired settings)
+
+pub(crate) const GIZMO_PERCENT: std::ops::RangeInclusive<i32> = 50..=200;
+
+pub(crate) fn gizmo_factor(prop: &str) -> f32 {
+    let pct = num("Studio", prop, 100.0) as i32;
+    pct.clamp(*GIZMO_PERCENT.start(), *GIZMO_PERCENT.end()) as f32 / 100.0
+}
 
 pub fn num(class: &str, prop: &str, or: f64) -> f64 {
     match get(class, prop) {
@@ -780,18 +792,24 @@ impl Dialog {
 
     fn matches_opt(&self, o: &rustudio_core::rustudio_settings::Opt) -> bool {
         let q = self.search.trim().to_lowercase();
-        q.is_empty() || (o.key == "resolution" && "quality preset".contains(&q)) || o.cat.to_lowercase().contains(&q) || o.label.to_lowercase().contains(&q) || RUSTUDIO_PAGE_NAME.contains(&q)
+        q.is_empty()
+            || (o.key == "resolution" && "quality preset".contains(&q))
+            || (o.key == "rotation_lock" && "screen orientation".contains(&q))
+            || o.cat.to_lowercase().contains(&q)
+            || o.label.to_lowercase().contains(&q)
+            || RUSTUDIO_PAGE_NAME.contains(&q)
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) {
         if !self.open {
             return;
         }
-        let screen = ctx.content_rect();
+        let screen = crate::android_bridge::safe_rect_for(ctx);
         let mut open = true;
         let mut win = egui::Window::new("Studio Settings")
             .id(egui::Id::new("studio_settings_dialog"))
             .collapsible(false)
+            .constrain_to(screen)
             .frame(egui::Frame::window(&ctx.global_style()).fill(c::bg()).inner_margin(egui::Margin::same(0)).corner_radius(0));
         if self.fill {
             win = win.title_bar(false).fixed_rect(screen);
@@ -1044,6 +1062,35 @@ impl Dialog {
         }
         if ui.clip_rect().intersects(vr) {
             self.hits.push((Hit::Value(i), vr.intersect(ui.clip_rect())));
+        }
+        if d.cat == "Transform Gizmos" {
+            let mut child = ui.new_child(
+                egui::UiBuilder::new().id_salt(("gizmo", i))
+                    .max_rect(vr.shrink2(Vec2::new(4.0, 1.0)))
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            child.spacing_mut().item_spacing.x = 5.0;
+            match v {
+                Val::Num(n) => {
+                    let mut percent = n as i32;
+                    child.spacing_mut().slider_width = (child.available_width() - 110.0).clamp(32.0, 180.0);
+                    if child.add(egui::Slider::new(&mut percent, GIZMO_PERCENT).suffix("%")).changed() {
+                        set(d.class, d.prop, Val::Num(percent as f64));
+                    }
+                }
+                Val::Color(rgb) => {
+                    let mut bytes = rgb.map(byte);
+                    if egui::color_picker::color_edit_button_srgb(&mut child, &mut bytes).changed() {
+                        set(d.class, d.prop, Val::Color(bytes.map(|x| x as f32 / 255.0)));
+                    }
+                    child.label(shown(d, &v));
+                }
+                _ => unreachable!(),
+            }
+            if v != d.default_val() && child.small_button("Reset").clicked() {
+                set(d.class, d.prop, d.default_val());
+            }
+            return;
         }
         let mut value_tip: Option<String> = None;
         match (d.kind, &v) {
@@ -1508,6 +1555,10 @@ impl Dialog {
                         });
                     if let Some(n) = picked {
                         rs::set_choice(o.key, items[n].0, items[0].0);
+                        if o.key == "rotation_lock" {
+                            crate::android_bridge::set_orientation(rs::rotation_lock_mode());
+                            rs::flush();
+                        }
                     }
                 }
                 (OptKind::UiTheme, Shown::Text(current_id)) => {
@@ -2076,7 +2127,7 @@ mod tests {
             assert!(rustudio_engine::runtime::domains::settings_host::is_item_class(d.class), "{}", d.class);
         }
         let count = |p: &str| DEFS.iter().filter(|d| d.page == p).count();
-        assert_eq!(count("Selection"), 25);
+        assert_eq!(count("Selection"), 30);
         assert_eq!(count("Diagnostics"), 8);
         assert_eq!(count("Network"), 13);
         assert_eq!(count("Rendering"), 11);

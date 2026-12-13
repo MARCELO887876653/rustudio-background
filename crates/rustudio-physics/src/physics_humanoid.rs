@@ -98,6 +98,9 @@ pub struct HumBody {
     /// slot 0, the bounding box's, and slot 6, the position correction's
     /// (0 = none yet).
     arb: [u8; 2],
+    /// Owning client's `Workspace.Gravity` when it differs from the server's
+    /// (e.g. client-side low-gravity / space zones).
+    gravity_override: Option<f32>,
 }
 
 /// World ticks a loose floor keeps the character's level after the character's last
@@ -334,12 +337,29 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
     }
 }
 
+/// State of a living character whose limbs are temporarily articulated as
+/// separate dynamic bodies (`State::Ragdoll` / `State::Physics` / loose-joint `FallingDown`).
+pub struct ArticulatedHum {
+    pub root: Ref,
+    pub parts: Vec<Ref>,
+    pub non_rigid_motors: Vec<Ref>,
+    pub synth_joints: Vec<rp::ImpulseJointHandle>,
+    pub synth_studio_descs: Vec<(Ref, crate::solver::joints::instance::Desc)>,
+    pub synth_no_collide: Vec<(u32, u32)>,
+    pub ragdoll_synth: bool,
+}
+
 #[derive(Default)]
 pub struct Hums {
     force_models: Vec<Ref>,
     pub by_model: HashMap<Ref, HumBody>,
     /// Part → its character model.
     pub of_part: HashMap<Ref, Ref>,
+    /// Characters currently articulated as multi-body ragdolls/physics assemblies.
+    pub articulated: HashMap<Ref, ArticulatedHum>,
+    /// `Motor6D`/`Motor` joints temporarily excluded from rigid assembly merging
+    /// while their character is in `Ragdoll` state.
+    pub articulated_non_rigid: HashSet<Ref>,
     /// Force / torque this step from force-type movers (VectorForce,
     /// BodyForce, BodyThrust, Torque) by body: Studio's accumulator reads them.
     pub fext: HashMap<rp::RigidBodyHandle, (Vec3, Vec3)>,
@@ -716,10 +736,34 @@ fn repl_delay(role: OwnRole) -> f32 {
     if role == OwnRole::GhostOfClient { d.0 } else { d.1 }
 }
 
+/// Client-owned character overrides: client-side `CustomPhysicalProperties`
+/// on replicated body parts and client-only parts rigidly welded to the
+/// character (e.g. a custom gravity sphere collider welded to HumanoidRootPart).
+pub struct ClientHumOverlay<'a> {
+    pub doc: &'a Document,
+    /// Server part Ref -> Client part Ref.
+    pub s2c: &'a rustudio_core::RefMap,
+    /// Client-only BaseParts welded to the character: `(client_ref, local_xform_from_root)`.
+    pub extra_parts: &'a [(Ref, Xform)],
+}
+
 impl Physics {
     /// Builds (or rebuilds) a character's body at its parts' current poses.
     /// `parts`: every BasePart of the character with its world pose.
     pub fn add_humanoid(&mut self, doc: &Document, model: Ref, root: Ref, parts: &[(Ref, Xform)]) {
+        self.add_humanoid_with_client(doc, model, root, parts, None);
+    }
+
+    /// Builds (or rebuilds) a character's body, incorporating client-owned
+    /// physical property overrides and client-only welded parts when provided.
+    pub fn add_humanoid_with_client(
+        &mut self,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) {
         self.remove_humanoid(model);
         let Some(root_xf) = parts.iter().find(|(r, _)| *r == root).map(|(_, x)| *x) else { return };
         let root_pose = pose(&root_xf);
@@ -728,7 +772,7 @@ impl Physics {
         self.dyn_version += 1;
         let inv = root_pose.inverse();
         let mut list = Vec::new();
-        let sig_hash = Self::humanoid_sig(doc, root, parts);
+        let sig_hash = Self::humanoid_sig_with(doc, root, parts, client);
         for (r, xf) in parts {
             let Some((_, mut sig)) = part_sig(doc, *r) else { continue };
             // A part's volume comes from its physics geometry
@@ -760,7 +804,12 @@ impl Physics {
                 rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
             };
             // Contacts use the part's own friction () and elasticity.
-            let props = crate::physics::phys_props(doc, *r);
+            let props = client
+                .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
+                .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
+            let groups = client
+                .and_then(|c| c.s2c.get(r).map(|cr| self.part_groups(c.doc, *cr)))
+                .unwrap_or_else(|| self.part_groups(doc, *r));
             let b = b
                 .mass_properties(rp::MassProperties::default())
                 .friction(props.friction)
@@ -769,7 +818,7 @@ impl Physics {
                 // the manifolds' points itself)
                 .active_hooks(if self.studio.is_some() { rp::ActiveHooks::empty() } else { rp::ActiveHooks::MODIFY_SOLVER_CONTACTS })
                 .user_data(weights_data(props.friction_weight, props.elasticity_weight))
-                .collision_groups(self.part_groups(doc, *r));
+                .collision_groups(groups);
             let local = inv * pose(xf);
             let c = self.world.insert_collider(b.position(local * offset), Some(body));
             if let Some(sv) = self.studio.as_mut() {
@@ -780,6 +829,39 @@ impl Physics {
             let size = sig.size.max(Vec3::splat(0.05));
             let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
             list.push(HumPart { part: *r, collider: c, offset, friction: props.friction, mp, size, volume });
+        }
+        if let Some(ov) = client {
+            for &(cr, local_xf) in ov.extra_parts {
+                let Some((_, sig)) = part_sig(ov.doc, cr) else { continue };
+                let (b, offset, _) = collider(&sig);
+                let massless = matches!(ov.doc.prop(cr, "Massless"), Some(Variant::Bool(true)));
+                let pm = part_mass(ov.doc, cr);
+                let mp = if massless {
+                    rp::MassProperties::default()
+                } else {
+                    let com = offset.inverse() * rv(pm.com);
+                    rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
+                };
+                let props = crate::physics::phys_props(ov.doc, cr);
+                let collide = !matches!(ov.doc.prop(cr, "CanCollide"), Some(Variant::Bool(false)));
+                let b = b
+                    .mass_properties(rp::MassProperties::default())
+                    .friction(props.friction)
+                    .restitution(props.elasticity)
+                    .sensor(!collide)
+                    .active_hooks(if self.studio.is_some() { rp::ActiveHooks::empty() } else { rp::ActiveHooks::MODIFY_SOLVER_CONTACTS })
+                    .user_data(weights_data(props.friction_weight, props.elasticity_weight))
+                    .collision_groups(self.part_groups(ov.doc, cr));
+                let c = self.world.insert_collider(b.position(pose(&local_xf) * offset), Some(body));
+                if let Some(sv) = self.studio.as_mut() {
+                    sv.note_character_collider(c);
+                }
+                self.register_collider(c, cr);
+                self.hums.of_part.insert(cr, model);
+                let size = sig.size.max(Vec3::splat(0.05));
+                let volume = if props.density > 1e-6 { pm.mass / props.density } else { 0.0 };
+                list.push(HumPart { part: cr, collider: c, offset, friction: props.friction, mp, size, volume });
+            }
         }
         let total = list
             .iter()
@@ -798,14 +880,28 @@ impl Physics {
                 eprintln!("HUMDBG   {name} {:?} doc {:.4}", p.mp.mass(), part_mass(doc, p.part).mass);
             }
         }
-        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0] });
+        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
     }
 
     /// What a character's body depends on besides its pose: each part's
     /// size, shape, mesh (and whether it has loaded), mass and Massless.
     fn humanoid_sig(doc: &Document, root: Ref, parts: &[(Ref, Xform)]) -> u64 {
+        Self::humanoid_sig_with(doc, root, parts, None)
+    }
+
+    fn humanoid_sig_with(
+        doc: &Document,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        let hash_props = |h: &mut std::collections::hash_map::DefaultHasher, p: rustudio_core::mech::PhysicalProperties| {
+            for v in [p.density, p.friction, p.elasticity, p.friction_weight, p.elasticity_weight] {
+                v.to_bits().hash(h);
+            }
+        };
         root.hash(&mut h);
         for (r, _) in parts {
             let Some((_, mut sig)) = part_sig(doc, *r) else { continue };
@@ -829,6 +925,29 @@ impl Physics {
             pending.hash(&mut h);
             part_mass(doc, *r).mass.to_bits().hash(&mut h);
             matches!(doc.prop(*r, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
+            let props = client
+                .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
+                .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
+            hash_props(&mut h, props);
+        }
+        if let Some(ov) = client {
+            ov.extra_parts.len().hash(&mut h);
+            for &(cr, _) in ov.extra_parts {
+                let Some((_, sig)) = part_sig(ov.doc, cr) else { continue };
+                cr.hash(&mut h);
+                for v in [sig.size.x, sig.size.y, sig.size.z] {
+                    v.to_bits().hash(&mut h);
+                }
+                sig.kind.hash(&mut h);
+                sig.fidelity.hash(&mut h);
+                sig.mesh.as_deref().hash(&mut h);
+                let (b, _, pending) = collider(&sig);
+                std::mem::discriminant(&b.shape.shape_type()).hash(&mut h);
+                pending.hash(&mut h);
+                part_mass(ov.doc, cr).mass.to_bits().hash(&mut h);
+                matches!(ov.doc.prop(cr, "Massless"), Some(Variant::Bool(true))).hash(&mut h);
+                hash_props(&mut h, crate::physics::phys_props(ov.doc, cr));
+            }
         }
         h.finish()
     }
@@ -893,13 +1012,28 @@ impl Physics {
     /// its velocity, its controller and its seat. Studio's assembly takes
     /// its mass from the parts as they are (AssemblyMass follows a resize).
     pub fn refresh_humanoid(&mut self, doc: &Document, model: Ref, root: Ref, parts: &[(Ref, Xform)]) {
+        self.refresh_humanoid_with_client(doc, model, root, parts, None);
+    }
+
+    /// Rebuilds the character's body when its parts, client physical properties,
+    /// or client-only welded parts changed, preserving velocity, controller, seat,
+    /// and per-humanoid gravity override.
+    pub fn refresh_humanoid_with_client(
+        &mut self,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        parts: &[(Ref, Xform)],
+        client: Option<&ClientHumOverlay<'_>>,
+    ) {
         let Some(h) = self.hums.by_model.get(&model) else { return };
-        if h.sig == Self::humanoid_sig(doc, root, parts) {
+        if h.sig == Self::humanoid_sig_with(doc, root, parts, client) {
             return;
         }
         let Some((xf, _, _)) = self.humanoid_root_now(model) else { return };
         let vel = self.world.bodies.get(h.body).map(|b| (b.linvel(), b.angvel()));
         let seat = h.seat.map(|(s, _)| s);
+        let grav_override = h.gravity_override;
         let ctl = self.hums.by_model.get_mut(&model).and_then(|h| h.ctl.take());
         // The parts' poses relative to the root as the document has them,
         // at the body's own pose.
@@ -907,9 +1041,10 @@ impl Physics {
         use rustudio_core::math::{cf_inv, cf_mul};
         let inv = cf_inv(&doc_root);
         let placed: Vec<(Ref, Xform)> = parts.iter().map(|(r, x)| (*r, cf_mul(&xf, &cf_mul(&inv, x)))).collect();
-        self.add_humanoid(doc, model, root, &placed);
+        self.add_humanoid_with_client(doc, model, root, &placed, client);
         if let Some(h) = self.hums.by_model.get_mut(&model) {
             h.ctl = ctl;
+            h.gravity_override = grav_override;
             if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
                 b.set_linvel(v, true);
                 b.set_angvel(w, true);
@@ -923,6 +1058,14 @@ impl Physics {
             if let Some(at) = at {
                 self.seat_humanoid(model, Some((seat, at)));
             }
+        }
+    }
+
+    /// Sets the owning client's `Workspace.Gravity` override for a character
+    /// (None = use the world's server gravity).
+    pub fn set_humanoid_gravity(&mut self, model: Ref, gravity: Option<f32>) {
+        if let Some(h) = self.hums.by_model.get_mut(&model) {
+            h.gravity_override = gravity.filter(|g| g.is_finite());
         }
     }
 
@@ -1246,8 +1389,228 @@ impl Physics {
         self.hums.by_model.contains_key(&model)
     }
 
+    /// Whether `model` is currently articulated as separate dynamic limb bodies
+    /// (`State::Ragdoll` / `State::Physics`).
+    pub fn is_humanoid_articulated(&self, model: Ref) -> bool {
+        self.hums.articulated.contains_key(&model)
+    }
+
+    /// Switches a living character between a single rigid compound `HumBody`
+    /// and articulated multi-body limb simulation (`Ragdoll` / `Physics`).
+    ///
+    /// - When `articulate == true`: releases the character's parts from `skip`
+    ///   into general physics so any enabled `BallSocketConstraint`s / `HingeConstraint`s
+    ///   articulate naturally, and when `ragdoll_synth == true` treats non-root
+    ///   `Motor6D`/`Motor` joints as synthetic spherical joints (without mutating
+    ///   the DOM) with parent-child self-collision disabled.
+    /// - When `articulate == false`: removes synthetic joints, restores rigid
+    ///   assembly merging, re-adds parts to `skip`, and returns the composite
+    ///   `(root_xf, mass_weighted_vel)` so the caller can re-couple cleanly.
+    pub fn set_humanoid_articulated(
+        &mut self,
+        doc: &mut Document,
+        model: Ref,
+        root: Ref,
+        articulate: bool,
+        ragdoll_synth: bool,
+    ) -> Option<(Xform, Vec3)> {
+        if articulate {
+            if let Some(existing) = self.hums.articulated.get(&model) {
+                if existing.ragdoll_synth == ragdoll_synth {
+                    return None;
+                }
+            }
+            let snap = self.humanoid_root(model);
+            let parts: Vec<Ref> = doc
+                .dom
+                .descendants_of(model)
+                .filter(|i| doc::is_a(&i.class, "BasePart"))
+                .map(|i| i.referent())
+                .collect();
+            if parts.is_empty() {
+                return None;
+            }
+            // Tear down any previous articulation first if switching ragdoll_synth mode.
+            if self.hums.articulated.contains_key(&model) {
+                let _ = self.set_humanoid_articulated(doc, model, root, false, false);
+            }
+            let mut non_rigid_motors: Vec<Ref> = Vec::new();
+            if ragdoll_synth {
+                for inst in doc.dom.descendants_of(model) {
+                    if !matches!(inst.class.as_str(), "Motor6D" | "Motor") {
+                        continue;
+                    }
+                    let jr = inst.referent();
+                    if !joint_enabled(doc, jr) {
+                        continue;
+                    }
+                    let Some((p0, p1)) = joint_parts(doc, jr) else { continue };
+                    // Keep the Root / RootJoint between HumanoidRootPart and Torso/LowerTorso rigid
+                    // so the root part stays coupled to the torso (matching Studio).
+                    if p0 == root || p1 == root {
+                        continue;
+                    }
+                    non_rigid_motors.push(jr);
+                }
+            }
+            for &jr in &non_rigid_motors {
+                self.hums.articulated_non_rigid.insert(jr);
+            }
+            self.remove_humanoid(model);
+            self.skip.retain(|r| !parts.contains(r));
+            if let Some(ws) = self.root_of(doc) {
+                for &jr in &non_rigid_motors {
+                    let _ = self.read_joint(doc, ws, jr);
+                }
+            }
+            self.refresh(parts.iter().copied());
+            self.sync(doc);
+
+            // Transfer assembly linear + angular velocity to every articulated limb body.
+            if let Some((rxf, rv_lin, rv_ang)) = snap {
+                let mut seen_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
+                for &p in &parts {
+                    let Some(bh) = self.body_of(p) else { continue };
+                    if !seen_bodies.insert(bh) {
+                        continue;
+                    }
+                    if let Some(b) = self.world.bodies.get_mut(bh) {
+                        if b.is_dynamic() {
+                            let com = gv(b.center_of_mass());
+                            let v_part = rv_lin + rv_ang.cross(com - rxf.pos);
+                            b.set_linvel(rv(v_part), true);
+                            b.set_angvel(rv(rv_ang), true);
+                        }
+                    }
+                }
+            }
+
+            // Synthesize spherical joints for non-rigid Motor6Ds so standard rigs
+            // ragdoll smoothly under both Rapier and StudioSolver.
+            let mut synth_joints = Vec::new();
+            let mut synth_studio_descs = Vec::new();
+            let mut synth_no_collide = Vec::new();
+            for &jr in &non_rigid_motors {
+                let Some((p0, p1)) = joint_parts(doc, jr) else { continue };
+                let (Some(b0), Some(b1)) = (self.body_of(p0), self.body_of(p1)) else { continue };
+                if b0 == b1 {
+                    continue;
+                }
+                let c0 = match doc.prop(jr, "C0") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let c1 = match doc.prop(jr, "C1") {
+                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                    _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+                };
+                let f0 = self.parts.get(&p0).map(|pb| pb.local * pose(&c0)).unwrap_or_else(|| pose(&c0));
+                let f1 = self.parts.get(&p1).map(|pb| pb.local * pose(&c1)).unwrap_or_else(|| pose(&c1));
+                let gj = rp::GenericJointBuilder::new(rp::JointAxesMask::LOCKED_SPHERICAL_AXES)
+                    .local_frame1(f0)
+                    .local_frame2(f1)
+                    .contacts_enabled(false)
+                    .build();
+                synth_joints.push(self.world.impulse_joints.insert(b0, b1, gj, true));
+
+                let x0 = xform(&f0);
+                let x1 = xform(&f1);
+                let m0 = self.world.bodies.get(b0).map(|b| b.mass()).unwrap_or(1.0);
+                let m1 = self.world.bodies.get(b1).map(|b| b.mass()).unwrap_or(1.0);
+                let desc = crate::solver::joints::instance::Desc {
+                    class: crate::solver::joints::instance::Class::BallSocket {
+                        max_friction: 5.0,
+                        restitution: 0.0,
+                        twist_lower: -45.0,
+                        twist_upper: 45.0,
+                        upper: 75.0,
+                        limits: true,
+                        twist_limits: true,
+                    },
+                    a: crate::solver::joints::instance::End {
+                        body: Some(b0),
+                        pos: x0.pos,
+                        rot: x0.rot,
+                        mass: m0,
+                    },
+                    b: crate::solver::joints::instance::End {
+                        body: Some(b1),
+                        pos: x1.pos,
+                        rot: x1.rot,
+                        mass: m1,
+                    },
+                    in_world: false,
+                };
+                synth_studio_descs.push((jr, desc));
+                if let (Some(pb0), Some(pb1)) = (self.parts.get(&p0), self.parts.get(&p1)) {
+                    let (i0, i1) = (pb0.collider.into_raw_parts().0, pb1.collider.into_raw_parts().0);
+                    synth_no_collide.push(if i0 <= i1 { (i0, i1) } else { (i1, i0) });
+                }
+            }
+            self.hums.articulated.insert(
+                model,
+                ArticulatedHum {
+                    root,
+                    parts,
+                    non_rigid_motors,
+                    synth_joints,
+                    synth_studio_descs,
+                    synth_no_collide,
+                    ragdoll_synth,
+                },
+            );
+            return snap.map(|(xf, v, _)| (xf, v));
+        }
+
+        // De-articulate: compute composite momentum, remove synthetic joints, restore `skip`.
+        let Some(art) = self.hums.articulated.remove(&model) else { return None };
+        let root_xf = self.live_part_xform(art.root);
+        let mut total_m = 0.0f32;
+        let mut mom = Vec3::ZERO;
+        let mut seen_bodies: HashSet<rp::RigidBodyHandle> = HashSet::default();
+        for &p in &art.parts {
+            if let Some(bh) = self.body_of(p) {
+                if seen_bodies.insert(bh) {
+                    if let Some(b) = self.world.bodies.get(bh) {
+                        if b.is_dynamic() {
+                            let m = b.mass();
+                            total_m += m;
+                            mom += gv(b.linvel()) * m;
+                        }
+                    }
+                }
+            }
+        }
+        let v_avg = if total_m > 1e-6 { mom / total_m } else { Vec3::ZERO };
+        for jh in art.synth_joints {
+            self.world.impulse_joints.remove(jh, true);
+        }
+        for &jr in &art.non_rigid_motors {
+            self.hums.articulated_non_rigid.remove(&jr);
+        }
+        if let Some(ws) = self.root_of(doc) {
+            for &jr in &art.non_rigid_motors {
+                if doc.exists(jr) {
+                    let _ = self.read_joint(doc, ws, jr);
+                }
+            }
+        }
+        self.skip.extend(art.parts.iter().copied());
+        self.refresh(art.parts.iter().copied());
+        self.sync(doc);
+        root_xf.map(|xf| (xf, v_avg))
+    }
+
     /// Takes a character's body out of the world (death splits it; Play stops).
     pub fn remove_humanoid(&mut self, model: Ref) {
+        if let Some(art) = self.hums.articulated.remove(&model) {
+            for jh in art.synth_joints {
+                self.world.impulse_joints.remove(jh, true);
+            }
+            for jr in art.non_rigid_motors {
+                self.hums.articulated_non_rigid.remove(&jr);
+            }
+        }
         let Some(h) = self.hums.by_model.remove(&model) else { return };
         for p in &h.parts {
             self.by_collider.remove(&p.collider);
@@ -1322,10 +1685,22 @@ impl Physics {
     /// The root's world pose, its velocity and the assembly's angular
     /// velocity, as of the assembly's last solve (`HumBody::shown`).
     pub fn humanoid_root(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
-        match self.hums.by_model.get(&model)?.shown {
-            Some(s) => Some(s),
-            None => self.humanoid_root_now(model),
+        if let Some(h) = self.hums.by_model.get(&model) {
+            return match h.shown {
+                Some(s) => Some(s),
+                None => self.humanoid_root_now(model),
+            };
         }
+        if let Some(art) = self.hums.articulated.get(&model) {
+            let xf = self.live_part_xform(art.root)?;
+            let (v, w) = self
+                .body_of(art.root)
+                .and_then(|bh| self.world.bodies.get(bh))
+                .map(|b| (gv(b.linvel()), gv(b.angvel())))
+                .unwrap_or((Vec3::ZERO, Vec3::ZERO));
+            return Some((xf, v, w));
+        }
+        None
     }
 
     /// `humanoid_root` as it is drawn and published: between two solves of
@@ -1334,7 +1709,9 @@ impl Physics {
     /// `humanoid_root`.
     pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let (xf, v, w) = self.humanoid_root(model)?;
-        let body = self.hums.by_model.get(&model)?.body;
+        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+            return Some((xf, v, w));
+        };
         let rot = glam::Quat::from_mat3(&xf.rot).normalize();
         match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
             Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
@@ -1988,13 +2365,28 @@ impl Physics {
     /// clients' movers (used in multi-client Play after `clear_client_movers`).
     /// `owned_joint_edits` then reposes this client's assemblies.
     pub fn add_owned_movers(&mut self, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap, owned: &[Ref]) {
+        self.add_grouped_movers(cd, s2c, c2s, &[], owned);
+    }
+
+    /// The server has already expanded `grouped` through its own active
+    /// spanning edges. Never let a client-side constraint connect a second
+    /// owner's assemblies. Only seat and external simulation overrides
+    /// (`owned`) still require local expansion.
+    pub fn add_grouped_movers(
+        &mut self,
+        cd: &Document,
+        s2c: &rustudio_core::RefMap,
+        c2s: &rustudio_core::RefMap,
+        grouped: &[Ref],
+        owned: &[Ref],
+    ) {
         self.hums.owned_asms.clear();
-        if owned.is_empty() {
+        if owned.is_empty() && grouped.is_empty() {
             return;
         }
         let Some(cws) = cd.workspace() else { return };
         let mut asms: HashSet<_> = owned.iter().filter_map(|r| self.parts.get(r).and_then(|p| p.asm)).collect();
-        if asms.is_empty() {
+        if asms.is_empty() && grouped.is_empty() {
             return;
         }
         // The joint constraints, with their attachments' parts (client, server).
@@ -2014,10 +2406,6 @@ impl Physics {
                 (r, cr, parts)
             })
             .collect();
-        // Ownership goes by mechanism, the assemblies constraints join (a
-        // car's wheels on their hinges, the knuckles its servos turn): Roblox
-        // gives a whole network ownership unit one owner [verified: matches
-        // Roblox; the mechanism as the unit is an inference].
         // Only moving assemblies: a hinge to an anchored part ends the unit.
         let asm_of = |sp: &Ref| {
             self.parts
@@ -2025,7 +2413,7 @@ impl Physics {
                 .and_then(|p| p.asm)
                 .filter(|a| self.asms.get(a).and_then(|x| self.world.bodies.get(x.body)).is_some_and(|b| b.is_dynamic()))
         };
-        loop {
+        while !asms.is_empty() {
             let before = asms.len();
             for (_, _, parts) in &cons {
                 if parts.iter().any(|(_, sp)| asm_of(sp).is_some_and(|a| asms.contains(&a))) {
@@ -2035,6 +2423,10 @@ impl Physics {
             if asms.len() == before {
                 break;
             }
+        }
+        asms.extend(grouped.iter().filter_map(asm_of));
+        if asms.is_empty() {
+            return;
         }
         let list: Vec<Ref> = self
             .movers
@@ -2094,7 +2486,9 @@ impl Physics {
         // its mechanism from its own DataModel, as with the movers above).
         if self.studio.is_some() {
             for (r, cr, parts) in cons {
-                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a))) {
+                if !parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| asms.contains(&a)))
+                    || parts.iter().any(|(_, sp)| self.parts.get(sp).and_then(|p| p.asm).is_some_and(|a| !asms.contains(&a)))
+                {
                     continue;
                 }
                 self.hums.desc_remap.clear();
@@ -2117,6 +2511,9 @@ impl Physics {
             .collect();
         for sp in asm_parts {
             let Some(&cp) = s2c.get(&sp) else { continue };
+            if cd.dom.get_by_ref(cp).is_none_or(|i| i.children().is_empty()) {
+                continue;
+            }
             let local_movers: Vec<Ref> = cd
                 .dom
                 .descendants_of(cp)
@@ -2180,7 +2577,7 @@ impl Physics {
     pub fn owned_joint_edits(&mut self, server: &Document, cd: &Document, s2c: &rustudio_core::RefMap, c2s: &rustudio_core::RefMap) {
         let asms = self.hums.owned_asms.clone();
         for asm in asms {
-            let Some(parts) = self.asms.get(&asm).map(|a| a.parts.clone()) else { continue };
+            let Some(parts) = self.asms.get(&asm).filter(|a| a.parts.len() > 1).map(|a| a.parts.clone()) else { continue };
             let mut edges: HashMap<Ref, rp::Pose> = HashMap::default();
             for p in &parts {
                 let Some(js) = self.adj.get(p) else { continue };
@@ -2192,6 +2589,12 @@ impl Physics {
                     let local = |r: Ref| self.parts.get(&r).filter(|x| x.asm == Some(asm)).map(|x| x.local);
                     let (Some(l0), Some(l1)) = (local(p0), local(p1)) else { continue };
                     let Some(&cj) = s2c.get(&j) else { continue };
+                    // A WeldConstraint keeps its captured offset. It has no
+                    // C0/C1 pair, so treating the missing frames as identity
+                    // collapses the two parts on ownership transfer.
+                    if cd.class_of(cj).is_some_and(|k| k == "WeldConstraint") {
+                        continue;
+                    }
                     let Some((cp0, cp1, c0, c1)) = joint_frames(cd, cj) else { continue };
                     if c2s.get(&cp0) != Some(&p0) || c2s.get(&cp1) != Some(&p1) {
                         continue;
@@ -2538,6 +2941,7 @@ impl Physics {
         let (fx, tx) = self.hums.fext.get(&h.body).copied().unwrap_or((Vec3::ZERO, Vec3::ZERO));
         let hrp = h.ctl.as_ref().map(|c| c.hrp).unwrap_or(h.root);
         let hrp_xf = self.humanoid_part_pose(h, hrp).unwrap_or(xf);
+        let grav = h.gravity_override.unwrap_or(self.gravity);
         Some(Body {
             mass,
             rot: xf.rot,
@@ -2545,12 +2949,12 @@ impl Physics {
             v: gv(b.velocity_at_point(rv(xf.pos))),
             w: gv(b.angvel()),
             inertia,
-            fext: fx + Vec3::new(0.0, -mass * self.gravity, 0.0),
+            fext: fx + Vec3::new(0.0, -mass * grav, 0.0),
             text: tx,
             hrp_up: hrp_xf.rot.y_axis,
             hrp_back: hrp_xf.rot.z_axis,
             hrp_y: hrp_xf.pos.y,
-            gravity: self.gravity,
+            gravity: grav,
             contacts: if force && h.ctl.as_ref().is_some_and(|ctl| ctl.hum.needs_force_contacts(xf.pos.y)) {
                 self.humanoid_contacts(model)
             } else {
@@ -2698,6 +3102,9 @@ impl Physics {
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
+            if self.controller_bodies.contains(&handle) {
+                continue;
+            }
             let mut level = None;
             if let Some(sv) = self.studio.as_mut() {
                 // RUSTUDIO_SOLVER=studio (Studio observations): the Humanoid's level
@@ -2751,15 +3158,20 @@ impl Physics {
                     );
                 }
                 let floor_part = ctl.floor_part;
+                let (g_scale, extra_grav_y) = match hb.gravity_override {
+                    Some(g) if self.gravity.abs() > 1e-6 => (g / self.gravity, 0.0),
+                    Some(g) => (0.0, -body.mass * g),
+                    None => (1.0, 0.0),
+                };
                 if let Some(b) = self.world.bodies.get_mut(handle) {
                     if f.dv != Vec3::ZERO {
                         let v = gv(b.linvel()) + f.dv;
                         b.set_linvel(rv(v), true);
                     }
-                    b.add_force(rv(f.force + f_buoy), true);
+                    b.add_force(rv(f.force + f_buoy + Vec3::new(0.0, extra_grav_y, 0.0)), true);
                     b.add_torque(rv(f.torque + t_buoy), true);
-                    if b.gravity_scale() != 1.0 {
-                        b.set_gravity_scale(1.0, true);
+                    if (b.gravity_scale() - g_scale).abs() > 1e-6 {
+                        b.set_gravity_scale(g_scale, true);
                     }
                     self.pushed.insert(handle);
                 }
@@ -2873,15 +3285,21 @@ impl Physics {
                 );
             }
             let floor_part = ctl.floor_part;
+            let (g_scale, extra_grav_y) = match hb.gravity_override {
+                Some(g) if self.gravity.abs() > 1e-6 => (g / self.gravity, 0.0),
+                Some(g) => (0.0, -body.mass * g),
+                None => (1.0, 0.0),
+            };
             if let Some(b) = self.world.bodies.get_mut(handle) {
                 if f.dv != Vec3::ZERO {
                     let v = gv(b.linvel()) + f.dv;
                     b.set_linvel(rv(v), true);
                 }
-                b.add_force(rv((f.force + f_buoy) * scale), true);
+                b.add_force(rv((f.force + f_buoy + Vec3::new(0.0, extra_grav_y, 0.0)) * scale), true);
                 b.add_torque(rv((f.torque + t_buoy) * scale), true);
-                if b.gravity_scale() != scale {
-                    b.set_gravity_scale(scale, true);
+                let target_gs = scale * g_scale;
+                if (b.gravity_scale() - target_gs).abs() > 1e-6 {
+                    b.set_gravity_scale(target_gs, true);
                 }
                 self.pushed.insert(handle);
             }

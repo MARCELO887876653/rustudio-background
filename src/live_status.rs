@@ -40,6 +40,10 @@ pub struct EndedLive {
     pub universe: u64,
     pub place: u64,
     pub reason: String,
+    /// `Document::place_revision` when the session ended, so closing/reconnecting
+    /// only prompts for edits made *after* disconnect (earlier edits were already
+    /// pushed to the Team Create server).
+    pub disconnect_revision: u64,
     /// Edits that never reached the server, or were sent just before the end.
     pub lost: Vec<String>,
 }
@@ -106,7 +110,12 @@ fn lacking(doc: &rustudio_core::doc::Document, live: &LiveView) -> Vec<String> {
 }
 
 /// The decision, from what is known (kept apart for the tests).
-pub fn leave_decision(dirty: bool, live: Option<Vec<String>>, ended: Option<&EndedLive>) -> Leave {
+pub fn leave_decision(
+    dirty: bool,
+    live: Option<Vec<String>>,
+    ended: Option<&EndedLive>,
+    edited_since_disconnect: bool,
+) -> Leave {
     if let Some(lacking) = live {
         return if lacking.is_empty() {
             Leave::Free
@@ -118,13 +127,23 @@ pub fn leave_decision(dirty: bool, live: Option<Vec<String>>, ended: Option<&End
         };
     }
     if let Some(ended) = ended {
-        if dirty || !ended.lost.is_empty() {
+        let local_edits = dirty && edited_since_disconnect;
+        if local_edits || !ended.lost.is_empty() {
+            let detail = match (local_edits, !ended.lost.is_empty()) {
+                (true, true) => {
+                    "Edits made since then are only in this window, and those listed below may not be on the server."
+                }
+                (true, false) => {
+                    "Edits made since then are only in this window and are not on the server."
+                }
+                (false, true) => {
+                    "The edits listed below may not have reached the server."
+                }
+                (false, false) => unreachable!(),
+            };
             return Leave::Ask {
                 lacking: ended.lost.clone(),
-                note: format!(
-                    "Team Create disconnected ({}). Edits made since then are only in this window, and those listed may not be on the server.",
-                    ended.reason
-                ),
+                note: format!("Team Create disconnected ({}). {detail}", ended.reason),
             };
         }
         return Leave::Free;
@@ -150,7 +169,9 @@ impl crate::app::Editor {
         let doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
         let live = self.live_of_this_document().map(|l| lacking(doc, l));
         let ended = self.cloud.ended_live.as_ref().filter(|e| e.document_id == doc.id);
-        leave_decision(doc.dirty(), live, ended)
+        let edited_since_disconnect =
+            ended.is_some_and(|e| doc.place_revision != e.disconnect_revision);
+        leave_decision(doc.dirty(), live, ended, edited_since_disconnect)
     }
 
     pub(crate) fn live_indicator(&self) -> Option<Indicator> {
@@ -293,26 +314,44 @@ impl crate::app::Editor {
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         let screen = ctx.content_rect();
         let compact = mobile && screen.height() > screen.width();
+        let stack_offset = if self.game.is_play_starting() { 42.0 } else { 0.0 };
 
         let area = egui::Area::new(egui::Id::new("tc_connection_banner"))
             .order(egui::Order::Foreground);
         let area = if mobile {
-            let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
+            let insets = crate::android_bridge::safe_insets_for(ctx);
             let base_y = if compact { 90.0 } else { 52.0 };
-            let top_y = screen.min.y + insets[1].max(6.0) + base_y;
+            let top_y = screen.min.y + insets[1].max(6.0) + base_y + stack_offset;
             area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_y))
         } else if self.game.viewport_rect.is_positive() && self.game.viewport_rect.width() > 240.0 {
             let vp = self.game.viewport_rect;
-            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 10.0))
+            area.fixed_pos(egui::pos2(vp.center().x, vp.min.y + 12.0 + stack_offset))
+                .pivot(egui::Align2::CENTER_TOP)
+        } else if let Some(ribbon) = self.hud.ribbon_rect {
+            area.fixed_pos(egui::pos2(screen.center().x, ribbon.max.y + 12.0 + stack_offset))
                 .pivot(egui::Align2::CENTER_TOP)
         } else {
-            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+            area.anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.top() + 56.0 + stack_offset))
+        };
+
+        let pill_frame = |fill: egui::Color32, border: egui::Color32| {
+            egui::Frame::new()
+                .fill(fill)
+                .stroke(egui::Stroke::new(1.25, border))
+                .corner_radius(egui::CornerRadius::same(16))
+                .inner_margin(egui::Margin::symmetric(14, 7))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(140),
+                })
         };
 
         let max_w = if mobile {
             (screen.width() - 24.0).clamp(220.0, 460.0)
         } else {
-            540.0
+            (screen.width() - 32.0).max(260.0)
         };
 
         let mut retry_now = false;
@@ -330,55 +369,57 @@ impl crate::app::Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(42, 33, 18, 242))
-                        .stroke(egui::Stroke::new(1.0, theme::warn()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::warn()).size(11.0));
-                                let resp = ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 232, 194))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                                if let Some(r) = reason {
-                                    resp.on_hover_text(r);
-                                }
-                                if !in_flight {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Retry now")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .clicked()
-                                    {
-                                        retry_now = true;
-                                    }
-                                }
-                                if ui
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(54, 39, 16, 248),
+                        theme::warn(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.spinner();
+                            let resp = ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 240, 208))
+                                    .strong(),
+                            );
+                            if let Some(r) = reason {
+                                resp.on_hover_text(r);
+                            }
+                            if !in_flight
+                                && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("Cancel")
+                                            egui::RichText::new("Retry now")
                                                 .size(11.5)
-                                                .color(egui::Color32::from_rgb(235, 215, 185)),
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
                                         )
-                                        .frame(false),
+                                        .fill(theme::accent())
+                                        .corner_radius(10.0),
                                     )
                                     .clicked()
-                                {
-                                    cancel_reconnect = true;
-                                }
-                            });
-                        });
+                            {
+                                retry_now = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Cancel")
+                                            .size(11.5)
+                                            .color(egui::Color32::from_rgb(235, 215, 185)),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                cancel_reconnect = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
             }
             Banner::Disconnected { universe, place, reason, lost_count } => {
@@ -391,58 +432,60 @@ impl crate::app::Editor {
                 };
                 area.show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(48, 22, 24, 245))
-                        .stroke(egui::Stroke::new(1.0, theme::error()))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(252, 218, 220))
-                                        .size(12.5)
-                                        .strong(),
-                                )
-                                .on_hover_text(format!(
-                                    "{reason}. Save a local copy if you have unsynced changes, then reconnect."
-                                ));
-                                if universe > 0 && place > 0 {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("Reconnect")
-                                                    .size(11.5)
-                                                    .color(egui::Color32::WHITE)
-                                                    .strong(),
-                                            )
-                                            .fill(theme::accent())
-                                            .corner_radius(5.0),
-                                        )
-                                        .on_hover_text("Rejoin the live Team Create session")
-                                        .clicked()
-                                    {
-                                        manual_reconnect = Some((universe, place));
-                                    }
-                                }
-                                if ui
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(56, 20, 26, 248),
+                        theme::error(),
+                    )
+                    .show(ui, |ui| {
+                        let content = |ui: &mut egui::Ui| {
+                            ui.label(egui::RichText::new("●").color(theme::error()).size(11.0));
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(255, 232, 234))
+                                    .strong(),
+                            )
+                            .on_hover_text(format!(
+                                "{reason}. Save a local copy if you have unsynced changes, then reconnect."
+                            ));
+                            if universe > 0
+                                && place > 0
+                                && ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new("×")
-                                                .size(14.0)
-                                                .color(egui::Color32::from_rgb(230, 185, 188)),
+                                            egui::RichText::new("Reconnect")
+                                                .size(11.5)
+                                                .color(egui::Color32::WHITE)
+                                                .strong(),
                                         )
-                                        .frame(false),
+                                        .fill(theme::error())
+                                        .corner_radius(10.0),
                                     )
-                                    .on_hover_text("Dismiss")
+                                    .on_hover_text("Rejoin the live Team Create session")
                                     .clicked()
-                                {
-                                    dismiss_banner = true;
-                                }
-                            });
-                        });
+                            {
+                                manual_reconnect = Some((universe, place));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("×")
+                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(236, 192, 196)),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Dismiss")
+                                .clicked()
+                            {
+                                dismiss_banner = true;
+                            }
+                        };
+                        if compact {
+                            ui.horizontal_wrapped(content);
+                        } else {
+                            ui.horizontal(content);
+                        }
+                    });
                 });
             }
             Banner::Reconnected { opacity, fading, remaining_s } => {
@@ -459,27 +502,24 @@ impl crate::app::Editor {
                 area.interactable(false).show(ctx, |ui| {
                     ui.multiply_opacity(opacity);
                     ui.set_max_width(max_w);
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgba_unmultiplied(20, 44, 28, 242))
-                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(76, 195, 114)))
-                        .corner_radius(egui::CornerRadius::same(if mobile { 12 } else { 7 }))
-                        .inner_margin(egui::Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.label(
-                                    egui::RichText::new("●")
-                                        .color(egui::Color32::from_rgb(90, 215, 128))
-                                        .size(11.0),
-                                );
-                                ui.label(
-                                    egui::RichText::new(label)
-                                        .color(egui::Color32::from_rgb(214, 248, 224))
-                                        .size(12.5)
-                                        .strong(),
-                                );
-                            });
+                    pill_frame(
+                        egui::Color32::from_rgba_unmultiplied(18, 48, 28, 246),
+                        egui::Color32::from_rgb(76, 195, 114),
+                    )
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("●")
+                                    .color(egui::Color32::from_rgb(90, 215, 128))
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .color(egui::Color32::from_rgb(220, 252, 228))
+                                    .strong(),
+                            );
                         });
+                    });
                 });
             }
         }
@@ -586,14 +626,20 @@ impl crate::app::Editor {
     /// for leaving the document (what the server may lack).
     pub(super) fn note_live_ended(&mut self, live: &LiveView, reason: &str) {
         let Some(document_id) = live.document_id else { return };
+        let doc = self
+            .game
+            .play_saved_doc()
+            .filter(|d| d.id == document_id)
+            .unwrap_or(&self.game.doc);
         let window = live.unconfirmed_window();
-        let mut lost: Vec<String> = live.unsynced.iter().map(|u| u.message.clone()).collect();
+        let mut lost: Vec<String> = lacking(doc, live);
         lost.extend(live.sent.iter().filter(|(at, _)| at.elapsed() <= window).map(|(_, l)| format!("{l} (sent just before the disconnect)")));
         self.cloud.ended_live = Some(EndedLive {
             document_id,
             universe: live.universe,
             place: live.place,
             reason: reason.to_string(),
+            disconnect_revision: doc.place_revision,
             lost,
         });
     }
@@ -605,12 +651,12 @@ mod tests {
 
     #[test]
     fn a_synced_live_document_closes_without_asking() {
-        assert_eq!(leave_decision(true, Some(Vec::new()), None), Leave::Free);
+        assert_eq!(leave_decision(true, Some(Vec::new()), None, false), Leave::Free);
     }
 
     #[test]
     fn edits_the_server_lacks_are_listed() {
-        let Leave::Ask { lacking, note } = leave_decision(true, Some(vec!["Workspace.Sign.Source: script draft not committed".into()]), None) else {
+        let Leave::Ask { lacking, note } = leave_decision(true, Some(vec!["Workspace.Sign.Source: script draft not committed".into()]), None, false) else {
             panic!("must ask")
         };
         assert_eq!(lacking.len(), 1);
@@ -618,18 +664,70 @@ mod tests {
     }
 
     #[test]
-    fn an_ended_session_asks_and_says_so() {
-        let ended = EndedLive { document_id: 1, universe: 0, place: 0, reason: "stream reset".into(), lost: vec![] };
-        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended)) else { panic!("must ask") };
+    fn an_ended_session_without_post_disconnect_edits_or_loss_closes_freely() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec![],
+        };
+        // Earlier synced edits leave `doc.dirty() == true` in Team Create,
+        // but nothing was edited after disconnect and nothing was lost.
+        assert_eq!(leave_decision(true, None, Some(&ended), false), Leave::Free);
+        assert_eq!(leave_decision(false, None, Some(&ended), false), Leave::Free);
+    }
+
+    #[test]
+    fn an_ended_session_with_post_disconnect_edits_asks_without_empty_list_wording() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec![],
+        };
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), true) else {
+            panic!("must ask")
+        };
         assert!(lacking.is_empty());
         assert!(note.contains("disconnected (stream reset)"), "{note}");
-        assert_eq!(leave_decision(false, None, Some(&ended)), Leave::Free);
+        assert!(!note.contains("listed"), "must not reference an empty list: {note}");
+        // Once saved locally (`dirty == false`), leaving is free.
+        assert_eq!(leave_decision(false, None, Some(&ended), true), Leave::Free);
+    }
+
+    #[test]
+    fn an_ended_session_with_lost_edits_lists_them() {
+        let ended = EndedLive {
+            document_id: 1,
+            universe: 0,
+            place: 0,
+            reason: "stream reset".into(),
+            disconnect_revision: 5,
+            lost: vec!["Workspace.Part.Position (sent just before the disconnect)".into()],
+        };
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), false) else {
+            panic!("must ask")
+        };
+        assert_eq!(lacking.len(), 1);
+        assert!(note.contains("listed below"), "{note}");
+        assert!(!note.contains("Edits made since then"), "{note}");
+
+        let Leave::Ask { lacking, note } = leave_decision(true, None, Some(&ended), true) else {
+            panic!("must ask")
+        };
+        assert_eq!(lacking.len(), 1);
+        assert!(note.contains("Edits made since then"), "{note}");
+        assert!(note.contains("listed below"), "{note}");
     }
 
     #[test]
     fn ordinary_documents_keep_the_unsaved_prompt() {
-        assert_eq!(leave_decision(true, None, None), Leave::Ask { lacking: Vec::new(), note: String::new() });
-        assert_eq!(leave_decision(false, None, None), Leave::Free);
+        assert_eq!(leave_decision(true, None, None, false), Leave::Ask { lacking: Vec::new(), note: String::new() });
+        assert_eq!(leave_decision(false, None, None, false), Leave::Free);
     }
 
     #[test]

@@ -36,7 +36,7 @@ fn safe_name(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
 }
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn sanitized_base_name(base_name: &str) -> String {
+pub(crate) fn sanitized_base_name(base_name: &str) -> String {
     let stem = safe_name(base_name.trim());
     if stem.is_empty() { "model".to_string() } else { stem }
 }
@@ -1115,7 +1115,7 @@ fn replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(),String> {
     write_atomic_with(path,Some(data.len()),|f|f.write_all(data))
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -1685,6 +1685,43 @@ fn base64_data(bytes:&[u8])->String {
         out.push(if c.len()>2{ALPHABET[d&63] as char}else{'='});
     }out
 }
+/// One geometry-only model per local MeshPart source. Never bake the
+/// instance's transform, Size or TextureID into its shared mesh.
+pub(crate) fn local_mesh_glb(m: &mesh::MeshData) -> Result<Vec<u8>, String> {
+    // Upload::prepare only passes single-level static geometry here.
+    debug_assert!(m.skin.is_none());
+    let count = m.positions.len();
+    if count == 0 || count % 3 != 0 || m.normals.len() != count || m.uvs.len() != count
+        || m.positions.iter().any(|p| !p.is_finite())
+        || m.normals.iter().any(|n| n.try_normalize().is_none())
+        || m.uvs.iter().any(|uv| !uv.is_finite())
+        || (!m.colors.is_empty() && (m.colors.len() != count || m.colors.iter().any(|c| !c.is_finite())))
+    {
+        return Err("Mesh has invalid positions, normals, colors or texture coordinates.".into());
+    }
+    let mut writer = GltfWriter::default();
+    let unit = DEFAULT_METERS_PER_STUD;
+    let v = Some(34962);
+    let position = writer.floats(m.positions.iter().flat_map(|p| (*p * unit).to_array()), "VEC3", count, v,
+        Some(((m.min * unit).to_array(), (m.max * unit).to_array())));
+    let normal = writer.floats(m.normals.iter().flat_map(|n| n.normalize().to_array()), "VEC3", count, v, None);
+    let uv = writer.floats(m.uvs.iter().flat_map(|uv| uv.to_array()), "VEC2", count, v, None);
+    let mut attributes = json!({"POSITION":position, "NORMAL":normal, "TEXCOORD_0":uv});
+    if !m.colors.is_empty() {
+        let rgba = m.colors.iter().flat_map(|c| [srgb_linear(c.x), srgb_linear(c.y), srgb_linear(c.z), c.w]);
+        attributes["COLOR_0"] = json!(writer.floats(rgba, "VEC4", count, v, None));
+    }
+    // Keep the parser's triangle order, including UV and normal seams.
+    let indices: Vec<_> = (0..count as u32).flat_map(u32::to_le_bytes).collect();
+    let index = writer.accessor(&indices, 5125, "SCALAR", count, Some(34963), None);
+    writer.meshes.push(json!({"primitives":[{"attributes":attributes, "indices":index, "mode":4}]}));
+    writer.nodes.push(json!({"name":"Mesh", "mesh":0}));
+    writer.roots.push(0);
+    let (mut json, bin) = writer.finish(vec![], vec![], false);
+    json.as_object_mut().unwrap().remove("materials");
+    glb_bytes(serde_json::to_vec(&json).map_err(|e| e.to_string())?, bin)
+}
+
 fn glb_lengths(json:usize,bin:usize)->Result<(u32,u32,u32),String>{
     let align=|n:usize|n.checked_add(3).map(|v|v&!3).and_then(|v|u32::try_from(v).ok()).ok_or_else(||"GLB chunk exceeds 4 GiB".to_string());
     let j=align(json)?;let b=align(bin)?;
@@ -1753,7 +1790,7 @@ fn crc32(data: &[u8]) -> u32 {
 // Self-contained stored (method 0) ZIP archive writer with IEEE CRC-32.
 // Works identically on native and wasm32 with zero external dependencies.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
+pub(crate) fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
     let entry_count = u16::try_from(entries.len())
         .map_err(|_| "ZIP archive exceeds 65535 entries".to_string())?;
     let approx: usize = entries
@@ -1761,7 +1798,9 @@ fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
         .map(|(name, data)| 30 + 46 + name.len() * 2 + data.len())
         .sum::<usize>()
         + 22;
-    let mut out = Vec::with_capacity(approx);
+    if approx > u32::MAX as usize { return Err("ZIP archive exceeds 4 GiB limit".into()); }
+    let mut out = Vec::new();
+    out.try_reserve_exact(approx).map_err(|_| "Not enough memory for ZIP archive".to_string())?;
     let mut central = Vec::new();
     const DOS_TIME: u16 = 0;
     const DOS_DATE: u16 = 0x0021; // 1980-01-01
@@ -1769,6 +1808,7 @@ fn write_stored_zip(entries: &[(String, &[u8])]) -> Result<Vec<u8>, String> {
     const UNIX_FILE_ATTR: u32 = 0o100644 << 16;
 
     for (name, data) in entries {
+        progress::check()?;
         let name_bytes = name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| format!("ZIP entry filename too long: {name}"))?;
@@ -2567,12 +2607,46 @@ mod in_memory_export_tests {
             sub,
             InstanceBuilder::new("MeshPart")
                 .with_name("TexturedTri")
-                .with_property("MeshId", mesh_id.to_owned())
-                .with_property("TextureID", tex_id.to_owned())
+                .with_property("MeshId", Variant::ContentId(mesh_id.into()))
+                .with_property("MeshContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(mesh_id)))
+                .with_property("TextureID", Variant::ContentId(tex_id.into()))
+                .with_property("TextureContent", Variant::Content(rbx_dom_weak::types::Content::from_uri(tex_id)))
                 .with_property("Size", Vector3::new(2.0, 2.0, 2.0))
                 .with_property("CFrame", CFrame::identity()),
         );
         (doc, root)
+    }
+
+    #[test]
+    fn export_bundle_tracks_shared_and_missing_assets() {
+        let mesh = "rbxtemp://rustudio/bundle/mesh";
+        let image = "rbxtemp://rustudio/bundle/image";
+        let audio = "rbxtemp://rustudio/bundle/audio";
+        let (mut doc, root) = make_test_model(mesh, image);
+        assets::register_generated(audio, b"RIFF1234WAVE".to_vec());
+        let sound = doc.insert(root, InstanceBuilder::new("Sound").with_name("../track")
+            .with_property("SoundId", Variant::ContentId(audio.into())));
+        doc.insert(root, InstanceBuilder::new("SurfaceAppearance")
+            .with_property("NormalMap", Variant::ContentId(image.into()))
+            .with_property("RoughnessMap", Variant::ContentId("rbxtemp://rustudio/bundle/missing".into())));
+        let result = crate::asset_bundle::build(&doc, &[root, sound]);
+        for uri in [mesh, image, audio] { assets::unregister_generated(uri); }
+        let bundle = result.unwrap();
+        assert_eq!((bundle.saved, bundle.missing), (3, 1));
+        let files = parse_stored_zip(&bundle.bytes);
+        assert_eq!(files.len(), 5);
+        assert!(files["model.rbxm"].starts_with(b"<roblox!"));
+        assert!(files.keys().any(|name| name.ends_with(".obj")));
+        assert!(files.keys().all(|name| !name.contains("..")));
+        let manifest: Vec<serde_json::Value> = serde_json::from_slice(&files["manifest.json"]).unwrap();
+        assert_eq!(manifest.len(), 5);
+        let entry = |key: &str| manifest.iter().find(|row| row["property"] == key).unwrap();
+        assert_eq!(entry("NormalMap")["file"], entry("TextureID")["file"]);
+        assert!(entry("RoughnessMap")["error"].is_string());
+        let name = entry("SoundId")["file"].as_str().unwrap();
+        assert!(name.starts_with("audio/") && name.ends_with(".wav"));
+        assert_eq!(files[name], b"RIFF1234WAVE");
+        assert!(crate::asset_bundle::build(&doc, &[]).is_err());
     }
 
     #[test]

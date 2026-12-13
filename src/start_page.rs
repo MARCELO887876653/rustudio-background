@@ -35,6 +35,7 @@ use templates::{Kind, Source, TemplateInfo};
 mod builtin;
 mod group_cache;
 mod mobile;
+mod recent_files;
 pub mod template_prefs;
 #[cfg(test)]
 mod studio_diff;
@@ -67,6 +68,11 @@ enum Msg {
     /// (key, name, the place file)
     CustomPlace(String, String, Result<Vec<u8>, String>),
     Done,
+}
+
+enum PreviewTarget {
+    Template(String),
+    Recent(PathBuf),
 }
 
 struct OpeningTemplate {
@@ -119,11 +125,10 @@ pub struct StartPage {
     opened_custom: Option<(String, String, Result<Vec<u8>, String>)>,
     /// Place IDs of Roblox templates already cached on disk (checked once).
     cached_templates: Option<HashSet<u64>>,
-    /// A template just opened: its preview is taken from the 3D view once
-    /// the place has loaded (key, document, when it opened).
-    tpl_capture: Option<(String, u64, Instant)>,
-    /// A preview being saved off the UI thread: (key, the picture or why not).
-    tpl_preview_rx: Option<Receiver<(String, Result<Option<PathBuf>, String>)>>,
+    /// Capture the settled viewport for this document only.
+    preview_capture: Option<(PreviewTarget, u64, Instant)>,
+    /// One background writer at a time, including refreshes of the same file.
+    preview_rx: Option<Receiver<(PreviewTarget, PathBuf)>>,
     /// Hidden templates, the person's own and the order (templates.json).
     pub tpl: TemplatePrefs,
     /// The "My Templates" tab (template_tab is then ignored).
@@ -135,7 +140,7 @@ pub struct StartPage {
     /// The last thing a template edit said (text, is an error).
     tpl_note: Option<(String, bool)>,
     /// Custom thumbnails by file.
-    tpl_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    local_thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     /// Active primary section in the mobile Start Page.
     mobile_tab: MobileTab,
     /// Optional selected group inside the mobile Groups tab (`None` = all).
@@ -217,14 +222,14 @@ impl Default for StartPage {
             opened: None,
             opened_custom: None,
             cached_templates: None,
-            tpl_capture: None,
-            tpl_preview_rx: None,
+            preview_capture: None,
+            preview_rx: None,
             tpl: TemplatePrefs::load(),
             tpl_mine: false,
             tpl_rename: None,
             tpl_remove: None,
             tpl_note: None,
-            tpl_thumbs: HashMap::new(),
+            local_thumbs: HashMap::new(),
             mobile_tab: MobileTab::Recent,
             mobile_group: None,
             mobile_url_sheet: false,
@@ -259,6 +264,7 @@ pub(super) enum Do {
     Refresh,
     More(ExperienceSource),
     Account,
+    Settings,
     Copy(String),
 }
 
@@ -721,43 +727,46 @@ impl Editor {
         match r.and_then(|b| rustudio_core::doc::Document::from_place_bytes(&b, name.clone())) {
             Ok(doc) => {
                 self.set_document(doc);
-                self.start.tpl_capture = Some((key, self.game.doc.id, Instant::now()));
+                self.start.preview_capture = Some((PreviewTarget::Template(key), self.game.doc.id, Instant::now()));
                 self.info(format!("New place from your {name} template"));
             }
             Err(e) => self.start.tpl_note = Some((format!("Couldn't open {name}: {e}"), true)),
         }
     }
 
-    /// Once a frame: a template opened a moment ago gets its preview, the 3D
-    /// view as drawn once the place and its assets have loaded (through the
-    /// place's saved camera, unless the person already moved it). One frame
-    /// read back, nothing rendered for it.
-    pub fn template_preview_tick(&mut self) {
-        #[cfg(target_arch = "wasm32")]
-        {
-            return;
-        }
+    /// Read back one already-rendered frame after the place and its assets
+    /// have settled. Keep polling even if the editor is otherwise idle.
+    pub fn start_preview_tick(&mut self, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some(rx) = &self.start.tpl_preview_rx {
+            if let Some(rx) = &self.start.preview_rx {
                 match rx.try_recv() {
-                    Ok((key, Ok(Some(path)))) => {
+                    Ok((PreviewTarget::Template(key), path)) => {
                         self.start.tpl.set_preview(&key, path);
                         self.start_save_templates();
-                        self.start.tpl_preview_rx = None;
                     }
-                    Ok(_) | Err(std::sync::mpsc::TryRecvError::Disconnected) => self.start.tpl_preview_rx = None,
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Ok((PreviewTarget::Recent(file), path)) => {
+                        self.start.local_thumbs.remove(&path);
+                        if !self.ui.recent.contains(&file) {
+                            let _ = std::fs::remove_file(path);
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
                 }
+                self.start.preview_rx = None;
             }
-            let Some((key, doc, at)) = self.start.tpl_capture.clone() else { return };
-            if self.game.doc.id != doc || at.elapsed().as_secs() > 120 {
-                // Closed, or Play started, or it never settled.
-                self.start.tpl_capture = None;
+            let Some((target, doc, at)) = &self.start.preview_capture else { return };
+            // File picker results can arrive before start_page_ui hides the
+            // previous page. The document ID is the authoritative close check.
+            if self.game.doc.id != *doc || self.game.play.is_some()
+                || at.elapsed().as_secs() > 120
+                || matches!(target, PreviewTarget::Recent(file) if self.game.doc.path.as_ref() != Some(file))
+            {
+                self.start.preview_capture = None;
                 return;
             }
             let settled = at.elapsed().as_secs_f32() >= 2.0
-                && self.game.play.is_none()
                 && self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
@@ -765,16 +774,28 @@ impl Editor {
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding();
             if !settled {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
                 return;
             }
-            self.start.tpl_capture = None;
+            let Some((target, _, _)) = self.start.preview_capture.take() else { return };
             let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
             let Some((w, h, rgba)) = frame else { return };
-            let Some(id) = key.strip_prefix("c:").map(str::to_string) else { return };
             let (tx, rx) = channel();
-            self.start.tpl_preview_rx = Some(rx);
+            self.start.preview_rx = Some(rx);
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let _ = tx.send((key, template_prefs::save_preview(&id, w, h, rgba)));
+                let result = match &target {
+                    PreviewTarget::Template(key) => {
+                        let Some(id) = key.strip_prefix("c:") else { return };
+                        template_prefs::save_preview(id, w, h, rgba)
+                    }
+                    PreviewTarget::Recent(file) => recent_files::save_preview(file, w, h, rgba),
+                };
+                if let Ok(Some(path)) = result {
+                    let _ = tx.send((target, path));
+                }
+                drop(tx);
+                ctx.request_repaint();
             });
         }
     }
@@ -897,12 +918,15 @@ impl Editor {
                 if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::O)) {
                     todo.push(Do::OpenFile(None));
                 }
+                if i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, Key::S)) {
+                    todo.push(Do::Settings);
+                }
             });
         }
 
         let screen = ctx.content_rect();
-        let insets = crate::android_bridge::safe_insets_dp(ctx.pixels_per_point());
-        let ime_h = crate::android_bridge::ime_height_dp(ctx.pixels_per_point());
+        let insets = crate::android_bridge::safe_insets_for(&ctx);
+        let ime_h = crate::android_bridge::ime_height_for(&ctx);
         let touch = cfg!(any(target_os = "android", target_os = "ios")) || rustudio_core::rustudio_settings::mobile_ui();
         let narrow = screen.width() < 680.0;
 
@@ -911,32 +935,39 @@ impl Editor {
         } else {
             let clamp_i8 = |v: f32| v.clamp(0.0, 120.0).round() as i8;
             let top_inset = insets[1].clamp(0.0, 120.0);
-            let top_h = 48.0 + top_inset;
-            let top_side = 16.0;
+            let top_h = 32.0 + top_inset;
+            let top_side = 6.0;
 
             egui::Panel::top("start_top")
                 .exact_size(top_h)
                 .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: clamp_i8(insets[0].max(top_side)),
                     right: clamp_i8(insets[2].max(top_side)),
-                    top: clamp_i8(top_inset),
-                    bottom: 0,
+                    top: clamp_i8(top_inset + 2.0),
+                    bottom: 2,
                 }))
-                .show(ui, |ui| self.start_top(ui, false, false, &mut todo));
+                .show(ui, |ui| self.start_top(ui, &mut todo));
+            egui::Panel::top("start_account")
+                .exact_size(36.0)
+                .frame(egui::Frame::new().fill(theme::panel()).inner_margin(egui::Margin {
+                    right: clamp_i8(insets[2].max(10.0)),
+                    ..Default::default()
+                }))
+                .show(ui, |ui| self.start_account_bar(ui, &mut todo));
             let nav_left = insets[0].max(10.0);
             egui::Panel::left("start_nav")
                 .exact_size(220.0)
                 .resizable(false)
-                .frame(egui::Frame::new().fill(theme::panel_dark()).inner_margin(egui::Margin {
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: clamp_i8(nav_left),
                     right: 10,
-                    top: 14,
+                    top: 15,
                     bottom: clamp_i8(insets[3].max(14.0)),
                 }))
                 .show(ui, |ui| self.start_nav(ui, false, &mut todo));
             let body_right = insets[2].max(20.0);
             egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(theme::bg()).inner_margin(egui::Margin {
+                .frame(egui::Frame::new().fill(theme::menu_bar()).inner_margin(egui::Margin {
                     left: 28,
                     right: clamp_i8(body_right),
                     top: 20,
@@ -1047,9 +1078,11 @@ impl Editor {
                 }
                 Do::ForgetFile(p) => {
                     self.ui.recent.retain(|r| *r != p);
+                    self.start.forget_file_preview(&p);
                     crate::studio_ui::save_recent(&self.ui);
                 }
                 Do::Account => self.game.account.open = !self.game.account.open,
+                Do::Settings => self.ui.studio_settings.open = !self.ui.studio_settings.open,
                 Do::Copy(s) => ctx.copy_text(s),
             }
         }
@@ -1131,54 +1164,123 @@ impl Editor {
             });
     }
 
-    fn start_top(&mut self, ui: &mut egui::Ui, touch: bool, narrow: bool, todo: &mut Vec<Do>) {
-        ui.horizontal_centered(|ui| {
-            crate::icons::logo(ui, if narrow { 24.0 } else { 26.0 });
-            if !narrow || ui.available_width() > 300.0 {
-                ui.add_space(4.0);
-                ui.label(RichText::new("rustudio").size(if narrow { 15.0 } else { 16.0 }).strong().color(theme::text()));
+    fn start_top(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+        use crate::studio_ui::M::{I, S, Sub};
+        use crate::studio_ui::M;
+        const FILE: &[M] = &[
+            I("New Experience", "Ctrl+N", "new"),
+            I("Open from File…", "Ctrl+O", "open"),
+            I("Open Folder…", "", "open_folder"),
+            I("Open from Roblox…", "Ctrl+Shift+O", "open_roblox"),
+            Sub("Recent", &[]),
+            S,
+            I("Studio Settings…", "Alt+S", "studio_settings"),
+            #[cfg(not(target_arch = "wasm32"))]
+            S,
+            #[cfg(not(target_arch = "wasm32"))]
+            I("Exit", "", "exit"),
+        ];
+        const PLUGINS: &[M] = &[
+            I("Manage Plugins", "", "manage_plugins"),
+            #[cfg(target_arch = "wasm32")]
+            I("Import Local Plugin…", "", "plugins_folder"),
+            #[cfg(not(target_arch = "wasm32"))]
+            I("Plugins Folder", "", "plugins_folder"),
+            I("Manage Addons…", "", "manage_addons"),
+        ];
+        const HELP: &[M] = &[
+            I("Documentation", "", "documentation"),
+            I("Tutorials", "", "tutorials"),
+            I("Developer Forum", "", "developer_forum"),
+            S,
+            I("Send Debug Report…", "", "debug_report"),
+            I("Debug Logging", "", "debug_logging"),
+            I("About Rustudio", "", "about"),
+        ];
+
+        let mut chosen = None;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.spacing_mut().button_padding.x = 7.0;
+            let (badge, _) = ui.allocate_exact_size(Vec2::new(20.0, 28.0), Sense::hover());
+            crate::icons::paint_menu_logo(ui.painter(), badge);
+            for (title, items) in [("File", FILE), ("Plugins", PLUGINS), ("Help", HELP)] {
+                let menu = ui.menu_button(title, |ui| self.menu_items(ui, items, &mut chosen));
+                self.ui_rects.insert(crate::studio_ui::menu_rect_key(title), menu.response.rect);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let mut label = match &self.game.account.state {
-                    crate::account_ui::SessionState::SignedIn(who) => who.clone(),
-                    crate::account_ui::SessionState::Checking(Some(who)) => format!("Checking {who}…"),
-                    crate::account_ui::SessionState::Checking(None) => "Checking…".to_string(),
-                    crate::account_ui::SessionState::SignedOut(_) => "Sign in".to_string(),
+            let (rect, close) = crate::window_chrome::caption_rect(ui);
+            if close {
+                chosen = Some("exit".into());
+            }
+            crate::window_chrome::caption(ui, rect, "Rustudio");
+        });
+        match chosen.as_deref() {
+            Some("new") => todo.push(Do::Template(self.start.default_template())),
+            Some("open") => todo.push(Do::OpenFile(None)),
+            Some("open_folder") => todo.push(Do::OpenFolder),
+            Some(action) => self.ui_action(ui.ctx(), action),
+            None => {}
+        }
+    }
+
+    fn start_account_bar(&mut self, ui: &mut egui::Ui, todo: &mut Vec<Do>) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let account = &self.game.account;
+            let acct = if let (true, Some(uid)) = (account.signed_in(), account.active_id()) {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(25.0), Sense::click());
+                let name = account.profile().map(|p| p.name.as_str()).unwrap_or("");
+                account.paint_head(ui, rect, uid, name);
+                resp.on_hover_text(format!("Roblox account  @{name}"))
+            } else {
+                let label = match &account.state {
+                    crate::account_ui::SessionState::Checking(_) => "Checking…",
+                    _ => "Sign in",
                 };
-                if narrow && label.chars().count() > 12 {
-                    label = format!("{}…", label.chars().take(11).collect::<String>());
+                ui.button(label)
+            };
+            self.ui_rects.insert("account", acct.rect);
+            if acct.clicked() {
+                todo.push(Do::Account);
+            }
+
+            let icon = |ui: &mut egui::Ui, name: &str, tip: &str, active: bool| {
+                let (r, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                if active || resp.hovered() {
+                    ui.painter().rect_filled(r, 4.0, theme::hover_bg());
                 }
-                let acct_btn = egui::Button::new(RichText::new(label).color(theme::text()))
-                    .fill(theme::panel_alt())
-                    .min_size(Vec2::new(0.0, if touch { 32.0 } else { 24.0 }));
-                let acct_resp = ui.add(acct_btn).on_hover_text("Roblox account");
-                self.ui_rects.insert("account", acct_resp.rect);
-                if acct_resp.clicked() {
-                    todo.push(Do::Account);
+                rustudio_engine::ti::paint(ui.painter(), r.shrink(5.5), name, theme::text());
+                resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
+            };
+            let alerts = [self.start.open_error.as_deref(), self.cloud.open_error.as_deref(), self.start.url_error.as_deref()];
+            let bell = icon(ui, "bell", "Notifications", false);
+            if alerts.iter().any(Option::is_some) {
+                ui.painter().circle_filled(bell.rect.right_top() + egui::vec2(-5.0, 5.0), 3.0, theme::error());
+            }
+            egui::Popup::menu(&bell).show(|ui| {
+                ui.set_width(232.0);
+                ui.strong("Notifications");
+                ui.separator();
+                if alerts.iter().all(Option::is_none) {
+                    ui.label("No new notifications");
                 }
-                if let (true, Some(uid)) = (self.game.account.signed_in(), self.game.account.active_id()) {
-                    let sz = if touch { 30.0 } else { 24.0 };
-                    let (ar, aresp) = ui.allocate_exact_size(Vec2::splat(sz), Sense::click());
-                    let name = self.game.account.profile().map(|p| p.name.as_str()).unwrap_or("");
-                    self.game.account.paint_head(ui, ar, uid, name);
-                    if aresp.on_hover_text("Roblox account").clicked() {
-                        todo.push(Do::Account);
-                    }
+                for message in alerts.into_iter().flatten() {
+                    ui.add(egui::Label::new(message).wrap());
                 }
-                ui.add_space(if narrow { 6.0 } else { 8.0 });
-                let search_w = if narrow {
-                    (ui.available_width() - 8.0).clamp(88.0, 220.0)
-                } else {
-                    240.0f32.min((ui.available_width() - 8.0).max(120.0))
-                };
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.start.search)
-                        .id(egui::Id::new("start_page_search"))
-                        .hint_text("🔍  Search")
-                        .margin(egui::Margin::symmetric(8, if touch { 6 } else { 4 }))
-                        .desired_width(search_w),
-                );
             });
+            let settings = icon(ui, "settings", "Studio Settings", self.ui.studio_settings.open);
+            self.ui_rects.insert("settings", settings.rect);
+            if settings.clicked() {
+                todo.push(Do::Settings);
+            }
+            let search = ui.add(
+                egui::TextEdit::singleline(&mut self.start.search)
+                    .id(egui::Id::new("start_page_search"))
+                    .hint_text("Search")
+                    .margin(egui::Margin { left: 28, right: 8, top: 4, bottom: 4 })
+                    .desired_width(224.0),
+            );
+            let center = egui::pos2(search.rect.left() + 14.0, search.rect.center().y);
+            rustudio_engine::ti::paint(ui.painter(), Rect::from_center_size(center, Vec2::splat(15.0)), "search", theme::text_dim());
         });
     }
 
@@ -1213,6 +1315,13 @@ impl Editor {
     fn start_nav(&mut self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
         ui.spacing_mut().item_spacing.y = if touch { 4.0 } else { 2.0 };
         let w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.add_space(10.0);
+            crate::icons::logo(ui, 40.0);
+            ui.label(RichText::new("Rustudio").size(22.0).strong().color(theme::text()));
+        });
+        ui.add_space(11.0);
         let btn_h = if touch { 38.0 } else { 34.0 };
         let big = |ui: &mut egui::Ui, text: &str, fill: Color32| {
             ui.add_sized(
@@ -1319,7 +1428,14 @@ impl Editor {
             });
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Home").size(if touch { 23.0 } else { 22.0 }).strong().color(theme::text()));
+            let welcome = self.game.account.profile()
+                .filter(|p| self.game.account.signed_in() && !p.name.is_empty())
+                .map(|p| format!("Welcome, {}", p.name))
+                .unwrap_or_else(|| "Welcome to Rustudio".to_owned());
+            let width = (ui.available_width() - 164.0).max(80.0);
+            ui.allocate_ui_with_layout(Vec2::new(width, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(RichText::new(welcome).size(26.0).strong().color(theme::text())).truncate());
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let refresh_btn = egui::Button::new("Refresh")
                     .min_size(Vec2::new(0.0, if touch { 34.0 } else { 24.0 }));
@@ -1519,15 +1635,7 @@ impl Editor {
                     let r = card(ui, cs, &o.name, &sub, |p, rect| {
                         icon_thumb(p, rect, icon, &o.name);
                         if is_sub_place {
-                            let b = Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(72.0, 18.0));
-                            p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
-                            p.text(
-                                b.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Sub-place",
-                                egui::FontId::proportional(11.0),
-                                Color32::WHITE,
-                            );
+                            artwork_badge(p, rect, "Sub-place");
                         }
                     });
                     let r = r.on_hover_text(format!(
@@ -1598,9 +1706,9 @@ impl Editor {
             ui.add_space(8.0);
         }
 
-        let files = self.ui.recent.iter().filter(|p| self.matches(&p.display().to_string())).count();
-        if !(searching && files == 0) && self.fold_header(ui, "files", "Recent Files", Some(files.to_string()), touch, todo) {
-            self.start_files(ui, usize::MAX, touch, todo);
+        let files = self.matching_files();
+        if !(searching && files.is_empty()) && self.fold_header(ui, "files", "Recent Files", Some(files.len().to_string()), touch, todo) {
+            self.start_files(ui, &files, todo);
             ui.add_space(8.0);
         }
 
@@ -1816,19 +1924,19 @@ impl Editor {
 
     /// A custom template's thumbnail, loaded once.
     fn template_thumb(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
-        self.template_thumb_sized(ctx, path).map(|(id, _)| id)
+        self.local_thumb_sized(ctx, path).map(|(id, _)| id)
     }
 
-    /// A custom template's thumbnail texture ID and natural pixel size.
-    pub(super) fn template_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
+    /// A template or local place thumbnail and its natural pixel size.
+    pub(super) fn local_thumb_sized(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<(egui::TextureId, Vec2)> {
         self.start
-            .tpl_thumbs
+            .local_thumbs
             .entry(path.clone())
             .or_insert_with(|| {
                 let img = image::open(path).ok()?.to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                Some(ctx.load_texture(format!("tpl_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
+                Some(ctx.load_texture(format!("local_thumb_{}", path.display()), ci, egui::TextureOptions::LINEAR))
             })
             .as_ref()
             .map(|t| (t.id(), t.size_vec2()))
@@ -1995,98 +2103,6 @@ impl Editor {
             egui::Popup::menu(mr).show(|ui| menu(ui, todo, &mut self.start));
         }
         resp.context_menu(|ui| menu(ui, todo, &mut self.start));
-    }
-
-    fn start_files(&mut self, ui: &mut egui::Ui, max: usize, touch: bool, todo: &mut Vec<Do>) {
-        let files: Vec<PathBuf> = self
-            .ui
-            .recent
-            .iter()
-            .filter(|p| self.matches(&p.display().to_string()))
-            // Home lists what still exists; Recent Files shows everything.
-            .filter(|p| max == usize::MAX || p.exists())
-            .take(max)
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            ui.label(RichText::new("Files and folders you open show up here.").color(theme::text_dim()));
-            return;
-        }
-        let w = ui.available_width().min(900.0);
-        let row_h = if touch { 48.0 } else { 40.0 };
-        for p in files {
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.display().to_string());
-            let exists = p.exists();
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click());
-            if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(4), theme::hover_bg());
-            }
-            let kind = if p.is_dir() {
-                "Folder"
-            } else {
-                p.extension().and_then(|e| e.to_str()).unwrap_or("")
-            };
-            let badge = Rect::from_min_size(
-                Pos2::new(r.min.x + 8.0, r.center().y - 14.0),
-                Vec2::new(28.0, 28.0),
-            );
-            ui.painter().rect_filled(badge, CornerRadius::same(4), theme::panel_alt());
-            let tag = if p.is_dir() { "DIR".to_string() } else { kind.to_uppercase().chars().take(5).collect() };
-            ui.painter().text(
-                badge.center(),
-                egui::Align2::CENTER_CENTER,
-                tag,
-                egui::FontId::proportional(8.5),
-                theme::text(),
-            );
-            let text_x = badge.max.x + 12.0;
-            let text_max = (r.max.x - text_x - 8.0).max(40.0);
-            let name_font = egui::FontId::proportional(14.0);
-            let elided_name = elide(ui.painter(), &name, &name_font, text_max);
-            ui.painter().text(
-                Pos2::new(text_x, r.center().y - 7.0),
-                egui::Align2::LEFT_CENTER,
-                elided_name,
-                name_font,
-                if exists { theme::text() } else { theme::text_dim() },
-            );
-            let sub = if exists {
-                format!("{}  ·  {}", kind, p.parent().map(|d| d.display().to_string()).unwrap_or_default())
-            } else {
-                format!("missing  ·  {}", p.display())
-            };
-            let sub_font = egui::FontId::proportional(11.5);
-            let elided_sub = elide(ui.painter(), &sub, &sub_font, text_max);
-            ui.painter().text(
-                Pos2::new(text_x, r.center().y + 9.0),
-                egui::Align2::LEFT_CENTER,
-                elided_sub,
-                sub_font,
-                theme::text_dim(),
-            );
-            if resp.clicked() && exists {
-                if p.is_dir() {
-                    self.open_folder(p.clone(), true);
-                } else {
-                    todo.push(Do::OpenFile(Some(p.clone())));
-                }
-            }
-            resp.context_menu(|ui| {
-                if ui.add_enabled(exists, egui::Button::new("Open")).clicked() {
-                    todo.push(Do::OpenFile(Some(p.clone())));
-                    ui.close();
-                }
-                if ui.button("Copy path").clicked() {
-                    todo.push(Do::Copy(p.display().to_string()));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Remove from Recent").clicked() {
-                    todo.push(Do::ForgetFile(p.clone()));
-                    ui.close();
-                }
-            });
-        }
     }
 
     fn start_signed_out_or_loading(&self, ui: &mut egui::Ui, touch: bool, todo: &mut Vec<Do>) {
@@ -2369,6 +2385,14 @@ fn paint_card(ui: &egui::Ui, r: Rect, cs: CardSize, hov: bool, title: &str, sub:
     if hov {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+}
+
+fn artwork_badge(p: &egui::Painter, r: Rect, label: &str) {
+    let font = egui::FontId::proportional(11.0);
+    let text = p.layout_no_wrap(label.to_owned(), font, Color32::WHITE);
+    let b = Rect::from_min_size(r.min + Vec2::splat(6.0), Vec2::new(text.size().x + 12.0, 18.0));
+    p.rect_filled(b, CornerRadius::same(3), Color32::from_black_alpha(190));
+    p.galley(b.center() - text.size() * 0.5, text, Color32::WHITE);
 }
 
 /// What a template card carries while it's dragged: its key.

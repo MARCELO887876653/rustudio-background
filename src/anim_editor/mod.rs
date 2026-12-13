@@ -3,6 +3,7 @@
 
 pub mod constants;
 pub mod curves;
+pub mod event_preview;
 pub mod events;
 pub mod facs;
 pub mod history;
@@ -17,8 +18,10 @@ pub mod rig;
 pub mod rig_viz;
 pub mod selection;
 pub mod serialization;
+pub(crate) mod shortcuts;
 pub mod state;
 pub mod theme;
+pub(crate) mod surfaces;
 pub mod ui_control_panel;
 pub mod ui_curve_editor;
 pub mod ui_dialogs;

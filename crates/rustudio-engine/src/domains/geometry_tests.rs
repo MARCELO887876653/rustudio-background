@@ -33,10 +33,10 @@ local AS=game:GetService("AssetService")
 local em=AS:CreateEditableMesh()
 local a=em:AddVertex(Vector3.new(0,0,0)) local b=em:AddVertex(Vector3.new(1,0,0)) local c=em:AddVertex(Vector3.new(0,1,0)) local d=em:AddVertex(Vector3.new(1,1,0))
 print("ids",a,b,em:IdDebugString(a))
-print(pcall(function() return em:AddFace(a,b,d,c) end))
-local f=em:AddFace({a,b,d,c})
+print(pcall(function() return em:AddFace({a,b,d,c}) end))
+local f=em:AddFace(a,b,d,c)
 print("quad",f,table.concat(em:GetFaceNormals(f),","))
-print(pcall(function() return em:AddFace({a,b}) end))
+print(pcall(function() return em:AddFace(a,b) end))
 local t=em:AddTriangle(a,b,c)
 print("counts",#em:GetNormals(),#em:GetUVs(),#em:GetColors())
 em:Triangulate()
@@ -60,13 +60,13 @@ print("fixed", em.FixedSize)
 "#);
     for want in [
         "ids 4294967297 4294967298 v1",
-        "Unable to cast double to Array",
+        "AddFace takes vertex IDs as separate arguments, e.g. AddFace(v0, v1, v2).",
         "quad 21474836481 8589934593,8589934594,8589934595,8589934596",
         "AddFace called with 2 vertices, currently only supports 3 or 4 vertices",
         "counts 4 4 4",
         "face f2 4294967297,4294967298,4294967299",
-        "face f3 4294967297,4294967298,4294967300",
-        "face f1,2 4294967300,4294967299,4294967297",
+        "face f1,2 4294967297,4294967298,4294967300",
+        "face f3 4294967300,4294967299,4294967297",
         "false Invalid id",
         "Expected Vertex id, received value that doesn't appear to be an id",
         "Expected Vertex id, received Face id",
@@ -137,7 +137,7 @@ print(tostring(PathWaypoint.new(Vector3.new(1,2,3),Enum.PathWaypointAction.Jump,
 "#), |_| {}, 30);
     for want in [
         "pre NoPath Path Instance",
-        "around Success",
+        "around Success 16",
         "-20, 0, 0 20, 0, 0 Plastic",
         "detour true",
         "gap true",
@@ -223,7 +223,7 @@ local dec=AS:CreateEditableImage({Size=Vector2.new(2,2)})
 dec:DrawRectangle(Vector2.zero,Vector2.new(2,2),Color3.new(1,0,0),0,Enum.ImageCombineType.Overwrite)
 local em=AS:CreateEditableMesh()
 local a=em:AddVertex(Vector3.new(-1,-1,0)) local b=em:AddVertex(Vector3.new(1,-1,0)) local c=em:AddVertex(Vector3.new(1,1,0)) local d=em:AddVertex(Vector3.new(-1,1,0))
-local f=em:AddFace({a,b,c,d})
+local f=em:AddFace(a,b,c,d)
 local uvs=em:GetFaceUVs(f) em:SetUV(uvs[1],Vector2.new(0,1)) em:SetUV(uvs[2],Vector2.new(1,1)) em:SetUV(uvs[3],Vector2.new(1,0)) em:SetUV(uvs[4],Vector2.new(0,0))
 print(pcall(function() img:SampleImageProjected(em,dec,{},{}) end))
 img:DrawImageProjected(em,{Direction=Vector3.new(0,0,-1),Position=Vector3.new(0,0,1),Size=Vector3.new(1,1,4),Up=Vector3.new(0,1,0)},{Decal=dec,ColorBlendType=Enum.ImageCombineType.BlendSourceOver,AlphaBlendType=Enum.ImageAlphaType.Default,BlendIntensity=1,FadeAngle=90})
@@ -238,6 +238,25 @@ print(pcall(function() img:DrawImageProjected(em,{Direction=Vector3.new(0,0,-1),
         "false EditableImage::DrawImageProjected Param ProjectionParams, is missing Up",
         "false Projection size cannot be 0 in any dimension.",
     ] {
+        assert!(out.contains(want), "missing {want:?} in\n{out}");
+    }
+}
+
+/// DrawImageTransformed with an infinite or huge position or scale
+/// completes: its pixel bounds are clamped to the image before the cast,
+/// which overflowed (an integer-overflow panic in debug and test builds),
+/// so the loop never leaves the image (a huge scale still covers it).
+#[test]
+fn editable_image_transformed_far_off_image() {
+    let out = run(r#"
+local AS=game:GetService("AssetService")
+local dst=AS:CreateEditableImage({Size=Vector2.new(8,8)})
+local src=AS:CreateEditableImage({Size=Vector2.new(4,4)})
+print("inf", pcall(function() dst:DrawImageTransformed(Vector2.new(math.huge,0),Vector2.one,0,src,{}) end))
+print("far", pcall(function() dst:DrawImageTransformed(Vector2.new(1e30,1e30),Vector2.one,0,src,{}) end))
+print("big", pcall(function() dst:DrawImageTransformed(Vector2.zero,Vector2.new(1e38,1e38),0,src,{}) end))
+"#);
+    for want in ["inf true", "far true", "big true"] {
         assert!(out.contains(want), "missing {want:?} in\n{out}");
     }
 }
@@ -528,12 +547,13 @@ fn pathfinding_through_mesh_geometry() {
     let out = run_with(&format!("{PATH_SETUP}{}", r#"
 local wall=part(Vector3.new(100,12,2),Vector3.new(0,6,0))
 local hole=part(Vector3.new(8,8,6),Vector3.new(0,4,0))
-local u=wall:SubtractAsync({hole}) wall:Destroy() hole:Destroy()
+wall.Parent=nil hole.Parent=nil
 for _,fid in {Enum.CollisionFidelity.Default,Enum.CollisionFidelity.Hull,Enum.CollisionFidelity.Box,Enum.CollisionFidelity.PreciseConvexDecomposition} do
- local v=u:Clone() v.CollisionFidelity=fid v.Parent=workspace
+ local v=wall:SubtractAsync({hole},fid) v.Parent=workspace
  local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(0,3,20)) print(fid.Name,p.Status.Name,fmt(p))
  v:Destroy()
 end
+local u=wall:SubtractAsync({hole}) wall:Destroy() hole:Destroy()
 local v=u:Clone() v.CanCollide=false v.Parent=workspace
 local p=PS:CreatePath({WaypointSpacing=math.huge}) p:ComputeAsync(Vector3.new(0,3,-20),Vector3.new(20,3,20)) print("nocollide",p.Status.Name,fmt(p))
 v:Destroy()
@@ -848,4 +868,161 @@ fn editor_solid_modeling_union_negate_intersect_separate_and_undo() {
     let sharp = cube_mesh.normals[0];
     rustudio_core::mesh::apply_smoothing_angle(&mut cube_mesh, 100.0);
     assert!((cube_mesh.normals[0] - sharp).length() > 0.3, "expected smoothed cube corner normal, got {:?}", cube_mesh.normals[0]);
+}
+
+#[test]
+fn geometry_service_async_options_physical_config_and_substitute() {
+    let before = super::ops::CSG_SOLVED_OFF_MAIN.load(std::sync::atomic::Ordering::Relaxed);
+    let mut d = Document::new_place();
+    let ws = d.workspace().unwrap();
+    // Seed a UnionOperation with SmoothingAngle=45 in the place (SmoothingAngle is
+    // PluginOrOpenCloud-writable in Luau, so games inherit it from studio-authored unions).
+    let seed_a = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("SeedA")
+            .with_property("Anchored", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(4.0, 4.0, 4.0))
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 10.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+    );
+    let seed_b = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part")
+            .with_name("SeedB")
+            .with_property("Anchored", true)
+            .with_property("Size", rbx_dom_weak::types::Vector3::new(2.0, 2.0, 2.0))
+            .with_property("CFrame", rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(1.0, 10.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+    );
+    let seed_u = super::ops::doc_union(&mut d, &[seed_a, seed_b]).expect("seed union");
+    if let Some(inst) = d.dom.get_by_ref_mut(seed_u) {
+        inst.name = "SeedUnion".into();
+        inst.properties.insert(rbx_dom_weak::ustr("SmoothingAngle"), rbx_dom_weak::types::Variant::Float32(45.0));
+    }
+
+    let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+    let s = d.dom.insert(
+        sss,
+        InstanceBuilder::new("Script").with_name("CsgParity").with_property(
+            "Source",
+            r#"
+local GS = game:GetService("GeometryService")
+local a = Instance.new("Part", workspace)
+a.Name = "A"; a.Anchored = true; a.Size = Vector3.new(4, 4, 4); a.CFrame = CFrame.new(0, 10, 0)
+local b = Instance.new("Part", workspace)
+b.Name = "B"; b.Anchored = true; b.Size = Vector3.new(2, 6, 2); b.CFrame = CFrame.new(0, 10, 0)
+
+-- 1. SubtractAsync off-thread with FluidFidelity + PhysicalConfigData + exact through-hole volume (4^3 - 2*4*2 = 48)
+local sub = GS:SubtractAsync(a, {b}, {
+    CollisionFidelity = Enum.CollisionFidelity.PreciseConvexDecomposition,
+    RenderFidelity = Enum.RenderFidelity.Precise,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+assert(#sub == 1, "expected 1 subtracted union, got " .. tostring(#sub))
+local u = sub[1]
+u.Name = "Carved"
+u.Parent = workspace
+assert(u.CollisionFidelity == Enum.CollisionFidelity.PreciseConvexDecomposition)
+assert(u.RenderFidelity == Enum.RenderFidelity.Precise)
+assert(u.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+
+-- 2. Inherit SmoothingAngle on chained CSG and copy PhysicalConfigData + FluidFidelity + SmoothingAngle in SubstituteGeometry
+local seed = workspace:WaitForChild("SeedUnion")
+assert(math.abs(seed.SmoothingAngle - 45) < 1e-3, "seed SmoothingAngle should be 45")
+local c = Instance.new("Part", workspace)
+c.Anchored = true; c.Size = Vector3.new(2, 2, 2); c.CFrame = CFrame.new(3, 10, 0)
+local chained = GS:UnionAsync(seed, {c}, {
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})[1]
+chained.Name = "Chained"
+chained.Parent = workspace
+assert(math.abs(chained.SmoothingAngle - 45) < 1e-3, "expected inherited SmoothingAngle=45, got " .. tostring(chained.SmoothingAngle))
+
+local target = GS:UnionAsync(a, {c})[1]
+target.Name = "Target"
+target.Parent = workspace
+target:SubstituteGeometry(chained)
+assert(math.abs(target.SmoothingAngle - 45) < 1e-3, "SubstituteGeometry must copy SmoothingAngle")
+assert(target.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry, "SubstituteGeometry must copy FluidFidelity")
+
+-- 3. FragmentAsync honors CollisionFidelity / RenderFidelity / FluidFidelity and emits InitialSize/MeshSize
+local frags = GS:FragmentAsync(a, {Vector3.new(-1, 10, 0), Vector3.new(1, 10, 0)}, {
+    CollisionFidelity = Enum.CollisionFidelity.Hull,
+    RenderFidelity = Enum.RenderFidelity.Performance,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+assert(#frags == 2, "expected 2 fragments, got " .. tostring(#frags))
+local f1 = frags[1].Instance
+f1.Name = "Frag1"
+f1.Parent = workspace
+assert(f1.CollisionFidelity == Enum.CollisionFidelity.Hull)
+assert(f1.RenderFidelity == Enum.RenderFidelity.Performance)
+assert(f1.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+
+-- 4. SweepPartAsync honors options and emits PhysicalConfigData
+local sw = GS:SweepPartAsync(b, {CFrame.new(0, 10, 0), CFrame.new(4, 10, 0)}, {
+    CollisionFidelity = Enum.CollisionFidelity.Hull,
+    RenderFidelity = Enum.RenderFidelity.Precise,
+    FluidFidelity = Enum.FluidFidelity.UseCollisionGeometry,
+})
+sw.Name = "Swept"
+sw.Parent = workspace
+assert(sw.CollisionFidelity == Enum.CollisionFidelity.Hull)
+assert(sw.RenderFidelity == Enum.RenderFidelity.Precise)
+assert(sw.FluidFidelity == Enum.FluidFidelity.UseCollisionGeometry)
+print("csg-parity-pass")
+"#,
+        ),
+    );
+    let rt = Runtime::new().unwrap();
+    rt.enter(World::new(d, RunMode::Run));
+    rt.bind_globals().unwrap();
+    rt.run_script(s);
+    for _ in 0..40 {
+        rt.step(1.0 / 60.0);
+    }
+    let w = rt.leave();
+    let out: String = w.output.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(out.contains("csg-parity-pass"), "output:\n{out}");
+    let after = super::ops::CSG_SOLVED_OFF_MAIN.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(after > before, "expected CSG work to run off main thread");
+
+    let doc = w.d();
+    let ws = doc.workspace().unwrap();
+    let find = |n: &str| {
+        doc.dom
+            .get_by_ref(ws)
+            .unwrap()
+            .children()
+            .iter()
+            .copied()
+            .find(|&r| doc.dom.get_by_ref(r).is_some_and(|i| i.name == n))
+            .unwrap_or_else(|| panic!("missing {n}"))
+    };
+
+    for name in ["Carved", "Target", "Frag1", "Swept"] {
+        let r = find(name);
+        let phys = doc.prop(r, "PhysicalConfigData").expect("PhysicalConfigData present");
+        let bytes: Vec<u8> = match phys {
+            rbx_dom_weak::types::Variant::BinaryString(b) => AsRef::<[u8]>::as_ref(&b).to_vec(),
+            rbx_dom_weak::types::Variant::SharedString(s) => s.data().to_vec(),
+            other => panic!("{name}: unexpected PhysicalConfigData variant {other:?}"),
+        };
+        assert!(!bytes.is_empty(), "{name}: empty PhysicalConfigData");
+        assert!(rustudio_physics::physics_mesh::decode(&bytes).is_ok(), "{name}: invalid CSGPHS");
+        assert!(doc.prop(r, "UnscaledVolume").is_some(), "{name}: missing UnscaledVolume");
+        assert!(doc.prop(r, "UnscaledCofm").is_some(), "{name}: missing UnscaledCofm");
+        assert!(doc.prop(r, "InitialSize").is_some(), "{name}: missing InitialSize");
+    }
+
+    let carved = find("Carved");
+    let Some(rbx_dom_weak::types::Variant::Float32(vol)) = doc.prop(carved, "UnscaledVolume") else {
+        panic!("Carved UnscaledVolume missing");
+    };
+    assert!((vol - 48.0).abs() < 0.5, "Carved 4^3 - 2*4*2 exact volume should be ~48, got {vol}");
 }

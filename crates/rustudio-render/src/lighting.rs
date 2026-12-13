@@ -77,6 +77,16 @@ pub fn tone_curve_on(d: &Document) -> bool {
     saved_technology(d).is_some_and(|t| !mech::TECHNOLOGY_NO_TONE_CURVE.contains(&t))
 }
 
+/// A Realistic light's linearised colour before Brightness: `Color^2.2` on the
+/// float channels directly (no rounding to u8, and negative channels clamped to 0).
+fn light_unit_color(v: Option<Variant>) -> Vec3 {
+    let c = match v {
+        Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
+        v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
+    };
+    c.max(Vec3::ZERO).powf(2.2)
+}
+
 /// Studio's linearisation: a colour channel squared (gamma 2.0).
 pub fn sq(c: [u8; 3]) -> Vec3 {
     let f = |v: u8| (v as f32 / 255.0).powi(2);
@@ -180,7 +190,7 @@ pub fn effects(d: &Document, cam_obj: Option<Ref>) -> Effects {
             if !boolp(d, c, "Enabled", true) {
                 continue;
             }
-            let num = |n: &str, dflt: f32| f32_of(d.prop(c, n)).unwrap_or(dflt);
+            let num = |n: &str, dflt: f32| f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
             match class.as_str() {
                 // Studio: FocusDistance = max, InFocusRadius = last wins,
                 // NearIntensity = max, FarIntensity = max.
@@ -363,6 +373,24 @@ pub fn clock_hours(clock: Option<Variant>, time_of_day: Option<Variant>) -> f32 
         .unwrap_or(mech::CLOCK_TIME)
 }
 
+/// Studio 0.750 clamps these at render time, leaving the Lighting properties
+/// intact. Clamp the end first so even a very large start leaves a finite span.
+pub(crate) fn legacy_fog_range(d: &Document, lighting: Option<Ref>) -> (f32, f32) {
+    let get = |name: &str| f32_of(override_prop(name).or_else(|| lighting.and_then(|l| d.visual_prop(l, name))));
+    let end = get("FogEnd").unwrap_or(mech::FOG_END_MAX).min(mech::FOG_END_MAX);
+    let start = get("FogStart").unwrap_or(0.0).max(0.0).min(end - mech::FOG_MIN_SPAN);
+    (start, end)
+}
+
+/// AdvSky and its fog both require an explicit Sky alongside the Atmosphere.
+pub(crate) fn active_atmosphere(d: &Document, lighting: Option<Ref>) -> Option<Atmos> {
+    if override_flag("noatmos") {
+        return None;
+    }
+    sky_child(d, lighting?)?;
+    atmosphere(d)
+}
+
 pub fn globals(
     d: &Document,
     cam: &Camera,
@@ -373,7 +401,7 @@ pub fn globals(
     indoor_irr: &[Vec3; 6],
 ) -> FrameLighting {
     let lighting = d.find_child(d.dom.root_ref(), "Lighting");
-    let get = |name: &str| override_prop(name).or_else(|| lighting.and_then(|l| d.prop(l, name)));
+    let get = |name: &str| override_prop(name).or_else(|| lighting.and_then(|l| d.visual_prop(l, name)));
     let clock = clock_hours(get("ClockTime"), get("TimeOfDay"));
     let lat = f32_of(get("GeographicLatitude")).unwrap_or(mech::GEOGRAPHIC_LATITUDE);
     let brightness = f32_of(get("Brightness")).unwrap_or(mech::LIGHT_BRIGHTNESS);
@@ -452,25 +480,21 @@ pub fn globals(
     }
     let saved_tech = saved_technology(d);
     let no_tone = no_tone || fx.retro;
-    let fog_start = f32_of(get("FogStart")).unwrap_or(0.0);
-    let fog_end = f32_of(get("FogEnd")).unwrap_or(100_000.0);
     let fog_color = sq(color_of(get("FogColor")).unwrap_or([192, 192, 192]));
     // With an Atmosphere, Lighting's FogStart / FogEnd don't apply (Roblox
     // docs): objects fade into the sky behind them, e^(−k·d) (fog.z 3,
     // exp2 form as Studio's FogParams). Only with a Sky too: Studio's
     // Atmosphere sky/haze and fog only activate
     // when Lighting has both an Atmosphere and a Sky.
-    let has_sky = lighting.and_then(|l| sky_child(d, l)).is_some();
-    let atmos = if override_flag("noatmos") || !has_sky { None } else { atmosphere(d) };
+    let atmos = active_atmosphere(d, lighting);
     let fog = match atmos {
         Some(a) if a.fog_k > 0.0 => [0.0, a.fog_k / std::f32::consts::LN_2, 3.0, day],
         Some(_) => [0.0, 1e9, 0.0, day],
-        None => [
-            fog_start,
-            fog_end,
-            if fog_end < 99_999.0 { 1.0 } else { 0.0 },
-            day,
-        ],
+        None => {
+            let (start, end) = legacy_fog_range(d, lighting);
+            // The default 100,000-stud end still fogs distant surfaces.
+            [start, end, 1.0, day]
+        }
     };
     // AdvSky's 6-axis irradiance stays in the source sky frame and is never
     // dimmed by time-of-day sky levels (AdvSkyLinearFS multiplies raw
@@ -489,6 +513,7 @@ pub fn globals(
     });
     let haze_cube = atmos.map(|a| atmos_haze_cube(&a, &atmos_irr));
     let (celestial_shown, sun_angular_size, sun_tex_id) = sky_sun_props(d);
+    let (_, moon_angular_size, moon_tex_id) = sky_moon_props(d);
     let star_count = if celestial_shown {
         d.find_child(d.dom.root_ref(), "Lighting")
             .and_then(|l| sky_child(d, l))
@@ -546,8 +571,25 @@ pub fn globals(
     } else {
         0
     };
+    // Moon celestial body (Studio's GetMoonDirection = (-sun.x, -sun.y, sun.z),
+    // sprite brightness = clamp((moon.y + 0.1) * 10, 0, 1) * 0.8, default
+    // MoonAngularSize = 11 degrees, MoonTextureId = "rbxasset://sky/moon.jpg").
+    let moon_u = Vec3::new(-sun_u.x, -sun_u.y, sun_u.z).normalize_or_zero();
+    let show_moon = celestial_shown && moon_angular_size > 0.0 && !moon_tex_id.is_empty() && !raw_debug;
+    let moon_v = ((moon_u.y + 0.1) * 10.0).clamp(0.0, 1.0) * 0.8;
+    let moon_disc_lin = Vec3::splat(moon_v * moon_v);
+    let moon_tan_half = if show_moon && moon_v > 0.0 {
+        (moon_angular_size * 0.5).to_radians().tan()
+    } else {
+        0.0
+    };
+    let moon_texture_token = if show_moon && moon_tan_half > 0.0 {
+        register_sun_texture_uri(&moon_tex_id)
+    } else {
+        0
+    };
     let globals = Globals {
-        view_proj: mat_cols(cam.view_proj_reverse_z(rect)),
+        view_proj: mat_cols(cam.view_proj_reverse_z_rel(rect)),
         inv_view_proj: mat_cols(cam.inv_view_proj_rel(rect)),
         cam_pos: cam.pos.extend(1.0).to_array(),
         sun_dir: light_dir.extend(light_irr).to_array(),
@@ -561,6 +603,8 @@ pub fn globals(
         low_outdoor: (outdoor_extra + outdoor_diffuse - indoor_diffuse).extend(0.0).to_array(),
         sun_disc: sun_u.extend(sun_tan_half).to_array(),
         sun_disc_color: sun_disc_lin.extend(0.0).to_array(),
+        moon_disc: moon_u.extend(moon_tan_half).to_array(),
+        moon_disc_color: moon_disc_lin.extend(0.0).to_array(),
         sky_top: (sq(mech::SKY_GRADIENT_TOP)).extend(1.0).to_array(),
         sky_horizon: (sq(mech::SKY_GRADIENT_HORIZON)).extend(1.0).to_array(),
         params: [
@@ -740,6 +784,7 @@ pub fn globals(
         near_plane: mech::NEAR,
         is_ortho: cam.ortho.is_some(),
         sun_texture_token,
+        moon_texture_token,
     };
     FrameLighting {
         globals,
@@ -793,6 +838,45 @@ fn is_light(d: &Document, r: Ref) -> bool {
 }
 
 impl LightCache {
+    /// Remaps cached light entries across a document switch (`old_ref -> new_ref`)
+    /// using the live light list collected during `Scene::rekey_and_diff`, so
+    /// `gather` keeps shadow-atlas slots and picks up newly spawned lights
+    /// with zero extra Workspace scan.
+    pub fn rekey(&mut self, d: &mut Document, old_to_new: &rustc_hash::FxHashMap<Ref, Ref>, live_lights: Vec<Ref>) {
+        if self.doc_id == 0 || old_to_new.is_empty() {
+            return;
+        }
+        let _ = d.marks_for(doc::Reader::Lights);
+        self.doc_id = d.id;
+        self.lights = live_lights;
+        self.set = self.lights.iter().copied().collect();
+        // Refresh cached light poses/properties on the first frame after switch
+        // (O(lights), ~0.05 ms) while keeping GPU shadow_slots and dependents warm.
+        self.records.clear();
+        let old_deps = std::mem::take(&mut self.dependents);
+        for (old_k, list) in old_deps {
+            if let Some(&nk) = old_to_new.get(&old_k) {
+                let mapped: Vec<Ref> = list
+                    .into_iter()
+                    .filter_map(|r| old_to_new.get(&r).copied())
+                    .filter(|r| self.set.contains(r))
+                    .collect();
+                if !mapped.is_empty() {
+                    self.dependents.insert(nk, mapped);
+                }
+            }
+        }
+        let old_slots = std::mem::take(&mut self.shadow_slots);
+        for (old_r, slot) in old_slots {
+            if let Some(&nr) = old_to_new.get(&old_r) {
+                if self.set.contains(&nr) {
+                    self.shadow_slots.insert(nr, slot);
+                }
+            }
+        }
+        self.last_light_refs.clear();
+    }
+
     fn refresh(&mut self, d: &mut Document) {
         let marks = d.marks_for(doc::Reader::Lights);
         if let doc::Marks::Some(marks) = marks {
@@ -1024,7 +1108,7 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
     if !boolp(d, l, "Enabled", true) {
         return None;
     }
-    let brightness = f32_of(d.prop(l, "Brightness")).unwrap_or(1.0);
+    let brightness = f32_of(d.visual_prop(l, "Brightness")).unwrap_or(1.0);
     let range = f32_of(d.prop(l, "Range"))
         .unwrap_or(8.0)
         .clamp(0.0, mech::LIGHT_MAX_RANGE);
@@ -1054,20 +1138,18 @@ fn prepare_light(d: &Document, l: Ref, soft: bool) -> Option<CachedLight> {
         return None;
     };
     let source_color = d.prop(l, "Color");
-    let rgb = color_of(source_color.clone()).unwrap_or([255, 255, 255]);
-    // Realistic (Future): Studio's light record holds Color^2.2 ×
-    // Brightness (read from its light buffer to 4 digits).
+    // Realistic (Future): light record holds Color^2.2 × Brightness on float channels.
     let unit_color = if soft {
         // Studio: round(Color * 256), saturate to a byte,
         // then square byte/255 before accumulating voxel radiance.
         let c = match source_color {
             Some(Variant::Color3(c)) => Vec3::new(c.r, c.g, c.b),
-            _ => Vec3::from_array(rgb.map(|v| v as f32 / 255.0)),
+            v => Vec3::from_array(color_of(v).unwrap_or([255, 255, 255]).map(|x| x as f32 / 255.0)),
         };
         let c = (c * 256.0).round().clamp(Vec3::ZERO, Vec3::splat(255.0)) / 255.0;
         c * c
     } else {
-        (Vec3::new(rgb[0] as f32, rgb[1] as f32, rgb[2] as f32) / 255.0).powf(2.2)
+        light_unit_color(source_color)
     };
     // Face (NormalId): Right 0, Top 1, Back 2, Left 3, Bottom 4, Front 5.
     let face = |f: u32| match f {
@@ -1187,6 +1269,35 @@ pub fn sky_sun_props(d: &Document) -> (bool, f32, String) {
     (celestial, angular_size, texture_id)
 }
 
+/// Sky.CelestialBodiesShown, Sky.MoonAngularSize (degrees), and Sky.MoonTextureId
+/// for the active Sky child under Lighting. Defaults match Roblox Studio when
+/// Sky or individual properties are omitted (`true`, `11.0`, `"rbxasset://sky/moon.jpg"`).
+pub fn sky_moon_props(d: &Document) -> (bool, f32, String) {
+    let sky = d
+        .find_child(d.dom.root_ref(), "Lighting")
+        .and_then(|l| sky_child(d, l));
+    let celestial = sky
+        .and_then(|s| match d.prop(s, "CelestialBodiesShown") {
+            Some(Variant::Bool(b)) => Some(b),
+            _ => None,
+        })
+        .unwrap_or(true);
+    let angular_size = sky
+        .and_then(|s| f32_of(d.prop(s, "MoonAngularSize")))
+        .filter(|v| v.is_finite())
+        .unwrap_or(11.0)
+        .clamp(0.0, 60.0);
+    let texture_id = sky
+        .and_then(|s| match d.prop(s, "MoonTextureId") {
+            Some(Variant::ContentId(c)) => Some(c.as_str().trim().to_string()),
+            Some(Variant::String(s)) => Some(s.trim().to_string()),
+            Some(Variant::Content(c)) => Some(c.as_uri().unwrap_or("").trim().to_string()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "rbxasset://sky/moon.jpg".to_string());
+    (celestial, angular_size, texture_id)
+}
+
 static SUN_TEX_URIS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Interns a non-empty `Sky.SunTextureId` URI to a 1-based token (`0` = empty).
@@ -1260,21 +1371,23 @@ pub fn sky_faces(d: &Document) -> [String; 6] {
 pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
     let axes = [Vec3::X, -Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Z, -Vec3::Z];
     let mut sum = [Vec3::ZERO; 6];
-    let step = (size / 64).max(1);
-    let inv_size = 1.0 / size as f32;
-    let du = step as f32 * inv_size;
+    // Partition the whole face into equal-sized integration cells in
+    // cube coordinates. Stepping 14 texels on a 900px sky used to integrate
+    // 65 full cells, extending both positive edges past the face.
+    let cells = size.min(64);
+    let du = 1.0 / cells as f32;
     let area = |a: f32, b: f32| (a * b).atan2((a * a + b * b + 1.0).sqrt());
-    for (f, px) in faces.iter().enumerate() {
-        for y in (0..size).step_by(step as usize) {
-            let cy = (y + step / 2).min(size - 1);
-            let v = (y as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-            let v0 = v - du;
-            let v1 = v + du;
-            for x in (0..size).step_by(step as usize) {
-                let cx = (x + step / 2).min(size - 1);
-                let u = (x as f32 + 0.5 * step as f32) * inv_size * 2.0 - 1.0;
-                let u0 = u - du;
-                let u1 = u + du;
+    for y in 0..cells {
+        let cy = ((2 * y + 1) * size) / (2 * cells);
+        let v = (2 * y + 1) as f32 * du - 1.0;
+        for x in 0..cells {
+            let cx = ((2 * x + 1) * size) / (2 * cells);
+            let u = (2 * x + 1) as f32 * du - 1.0;
+            // The six faces share the same solid angle at this cell.
+            let dw = area(u + du, v + du) - area(u - du, v + du)
+                - area(u + du, v - du) + area(u - du, v - du);
+            let o = ((cy * size + cx) * 4) as usize;
+            for (f, px) in faces.iter().enumerate() {
                 // Face texel → direction (wgpu / D3D cube convention).
                 let d = match f {
                     0 => Vec3::new(1.0, -v, -u),
@@ -1284,8 +1397,6 @@ pub fn sky_irradiance(faces: &[Vec<u8>; 6], size: u32) -> [Vec3; 6] {
                     4 => Vec3::new(u, -v, 1.0),
                     _ => Vec3::new(-u, -v, -1.0),
                 };
-                let dw = area(u1, v1) - area(u0, v1) - area(u1, v0) + area(u0, v0);
-                let o = ((cy * size + cx) * 4) as usize;
                 let Some(t) = px.get(o..o + 3) else { continue };
                 let l = sq([t[0], t[1], t[2]]);
                 let d = d.normalize();
@@ -1690,6 +1801,26 @@ mod tests {
         let fl_night = eval(&d_night);
         assert!(fl_night.globals.sun_dir[1] > 0.0, "moon light direction points above horizon");
         assert_eq!(fl_night.globals.sun_disc[3], 0.0, "sun disc must not appear at moon position");
+
+        // Moon disc: hidden at noon (below horizon), visible at midnight at
+        // GetMoonDirection = (-sun.x, -sun.y, sun.z) with default 11 deg diameter
+        // and 0.8^2 = 0.64 linear color, and respects CelestialBodiesShown / MoonTextureId.
+        assert_eq!(fl_default.globals.moon_disc[3], 0.0, "moon must be hidden below horizon at noon");
+        assert_eq!(fl_default.postfx.moon_texture_token, 0);
+        let (m_shown, m_ang, m_tex) = sky_moon_props(&d_night);
+        assert!(m_shown);
+        assert_eq!(m_ang, 11.0);
+        assert_eq!(m_tex, "rbxasset://sky/moon.jpg");
+        assert!(
+            (fl_night.globals.moon_disc[3] - 5.5_f32.to_radians().tan()).abs() < 1e-5,
+            "expected default 11deg moon angular size, got {:?}",
+            fl_night.globals.moon_disc
+        );
+        assert!((fl_night.globals.moon_disc_color[0] - 0.64).abs() < 1e-4);
+        assert!(fl_night.globals.moon_disc[1] > 0.5, "moon must be above horizon at midnight");
+        assert!(fl_night.postfx.moon_texture_token > 0);
+        assert_eq!(fl_hidden.globals.moon_disc[3], 0.0);
+        assert_eq!(fl_hidden.postfx.moon_texture_token, 0);
     }
 
     #[test]
@@ -1852,20 +1983,11 @@ mod tests {
 
     #[test]
     fn sky_irradiance_uniform_white_is_unit() {
-        let face = vec![255u8; 64 * 64 * 4];
-        let faces = [
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face.clone(),
-            face,
-        ];
-        let irr = sky_irradiance(&faces, 64);
-        for (i, v) in irr.iter().enumerate() {
-            assert!((v.x - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.y - 1.0).abs() < 0.02, "axis {i} = {v:?}");
-            assert!((v.z - 1.0).abs() < 0.02, "axis {i} = {v:?}");
+        for size in [64, 127, 512, 900] {
+            let faces = std::array::from_fn(|_| vec![255u8; (size * size * 4) as usize]);
+            for (axis, v) in sky_irradiance(&faces, size).iter().enumerate() {
+                assert!((*v - Vec3::ONE).abs().max_element() < 0.001, "{size}px axis {axis} = {v:?}");
+            }
         }
     }
 }
@@ -1884,5 +2006,24 @@ mod clock_tests {
         // The sun is below the horizon at 02:48, above it at 14:00 (latitude 60).
         assert!(sun_direction(clock_hours(None, Some(Variant::String("02:48:00".into()))), 60.0).y < 0.0);
         assert!(sun_direction(clock_hours(None, None), 60.0).y > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod light_color_tests {
+    use super::*;
+
+    #[test]
+    fn light_color_stays_float() {
+        use rbx_dom_weak::types::{Color3, Color3uint8};
+        let c = light_unit_color(Some(Variant::Color3(Color3::new(0.5021, 2.0, -0.5))));
+        assert!((c.x - 0.5021f32.powf(2.2)).abs() < 1e-6, "no rounding to u8: {c}");
+        assert!((c.y - 2.0f32.powf(2.2)).abs() < 1e-4, "no clamp to 1: {c}");
+        assert_eq!(c.z, 0.0, "negative channels clamp to 0");
+        assert_eq!(
+            light_unit_color(Some(Variant::Color3uint8(Color3uint8::new(255, 0, 255)))),
+            Vec3::new(1.0, 0.0, 1.0)
+        );
+        assert_eq!(light_unit_color(None), Vec3::ONE);
     }
 }

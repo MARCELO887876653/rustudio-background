@@ -133,7 +133,11 @@ pub fn local_asset_path(id: u64) -> Option<PathBuf> {
 /// stand-ins of another size, and a smaller image drawn in place of a sprite
 /// sheet puts every ImageRect frame in the wrong cell.
 pub fn local_store_path(id: u64) -> Option<PathBuf> {
-    if let Some(dir) = local_assets_dir() {
+    store_entry(local_assets_dir().as_deref(), id)
+}
+
+fn store_entry(dir: Option<&Path>, id: u64) -> Option<PathBuf> {
+    if let Some(dir) = dir {
         for ext in [
             "",
             ".mesh",
@@ -164,17 +168,33 @@ pub fn upload_ledger_path(id: u64) -> Option<PathBuf> {
     let ledger = std::env::var("RUSTUDIO_ASSET_LEDGER")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::paths::data().join("rbxasset/ledger.json"));
-    static LEDGER: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    path_map(&LEDGER, &ledger, id)
+    static LEDGER: PathMap = Mutex::new(None);
+    path_map(&LEDGER, &ledger)?.get(&id).filter(|p| p.is_file()).cloned()
 }
 
 /// Entry from rustudio's local `asset-sources.json` (`~/.local/share/rustudio/asset-sources.json`).
 pub fn asset_source_path(id: u64) -> Option<PathBuf> {
+    source_map()?.get(&id).filter(|p| p.is_file()).cloned()
+}
+
+// Snapshot the settings and source index once per Asset Manager scan. A
+// cloud-only place can have thousands of distinct IDs.
+pub(crate) fn local_fallbacks() -> impl Fn(u64) -> Option<PathBuf> {
+    let store = local_assets_dir();
+    let map = source_map();
+    move |id| {
+        let path = map.as_ref().and_then(|m| m.get(&id));
+        store_entry(store.as_deref(), id).or_else(|| path.filter(|p| p.is_file()).cloned())
+    }
+}
+
+type PathMap = Mutex<Option<(PathBuf, std::time::SystemTime, Arc<HashMap<u64, PathBuf>>)>>;
+fn source_map() -> Option<Arc<HashMap<u64, PathBuf>>> {
     let sources = std::env::var("RUSTUDIO_ASSET_SOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::paths::data().join("rustudio/asset-sources.json"));
-    static SOURCES: Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>> = Mutex::new(None);
-    path_map(&SOURCES, &sources, id)
+    static SOURCES: PathMap = Mutex::new(None);
+    path_map(&SOURCES, &sources)
 }
 
 /// Local-only asset source (`RUSTUDIO_LOCAL_ASSETS` or `asset-sources.json`),
@@ -216,11 +236,7 @@ fn ledger_path(id: u64) -> Option<PathBuf> {
 /// One id → file map from a JSON file, reloaded when the file or path changes.
 /// Takes either the ledger's shape (objects with `assetId` + `path`) or plain
 /// `"id": "path"` pairs. Only files that exist count.
-fn path_map(
-    cache: &Mutex<Option<(PathBuf, std::time::SystemTime, HashMap<u64, PathBuf>)>>,
-    file: &std::path::Path,
-    id: u64,
-) -> Option<PathBuf> {
+fn path_map(cache: &PathMap, file: &Path) -> Option<Arc<HashMap<u64, PathBuf>>> {
     let mtime = std::fs::metadata(file).and_then(|m| m.modified()).ok()?;
     let mut guard = cache.lock().ok()?;
     if guard.as_ref().is_none_or(|(p, t, _)| p != file || *t != mtime) {
@@ -243,9 +259,9 @@ fn path_map(
                 }
             }
         }
-        *guard = Some((file.to_path_buf(), mtime, map));
+        *guard = Some((file.to_path_buf(), mtime, Arc::new(map)));
     }
-    guard.as_ref()?.2.get(&id).filter(|p| p.is_file()).cloned()
+    Some(guard.as_ref()?.2.clone())
 }
 
 /// Content made while the program runs (meshes and textures from imported
@@ -401,6 +417,54 @@ fn legacy_lookup(table: &HashMap<String, u64>, rest: &str) -> Option<u64> {
     table.get(&format!("sounds/{stem}.mp3")).copied()
 }
 
+/// Distinguish project files installed under content/ from the Studio files
+/// sharing that directory. Missing project references still need to be listed.
+/// Never resolve or fetch a URL just to validate a cloud save.
+pub(crate) fn project_content(id: &str) -> Option<String> {
+    let rest = normalize_rbxasset(strip_rbxasset_prefix(id)?);
+    let rest = rest.split('/').filter(|s| *s != ".").collect::<Vec<_>>().join("/");
+    let key = rest.to_ascii_lowercase();
+    static STOCK: LazyLock<HashSet<String>> = LazyLock::new(|| {
+        include_str!("../../../assets/studio-content-roots.txt")
+            .lines().filter(|s| !s.starts_with('#')).map(str::to_owned)
+            .chain(include_str!("../../../assets/legacy-content.tsv").lines()
+                .filter_map(|l| l.split_once('\t')).map(|(path, _)| path.to_ascii_lowercase()))
+            .collect()
+    });
+    let stock = &*STOCK;
+    if key.is_empty() || matches!(key.as_str(), "guac" | "sounds/uuhhh.mp3" | "sounds/uuhhh.wav")
+        || key.starts_with("guac/") || stock.contains(&key)
+        || key.match_indices('/').any(|(i, _)| stock.contains(&key[..i]))
+    {
+        return None;
+    }
+    if key.starts_with("sounds/") {
+        if let Some(stem) = key.strip_suffix(".wav").or_else(|| key.strip_suffix(".ogg")) {
+            if stock.contains(&format!("{stem}.mp3")) { return None; }
+        }
+    }
+    Some(rest)
+}
+
+/// Keep the matching root for callers that must reject symlink escapes.
+/// The caller has already rejected parent components.
+pub(crate) fn content_file(content: &Path, rest: &str) -> Option<(PathBuf, PathBuf)> {
+    let find = |root: PathBuf| {
+        let exact = root.join(rest);
+        let file = if exact.is_file() { exact } else { resolve_case_insensitive(&root, rest)? };
+        Some((root, file))
+    };
+    find(content.to_owned()).or_else(|| {
+        content.canonicalize().ok().and_then(|c| c.parent().map(Path::to_owned))
+            .into_iter()
+            .chain(crate::default_scripts::studio_dir())
+            .chain(crate::paths::installed_studio())
+            .chain(crate::paths::windows_studio_install())
+            .flat_map(|s| ["content", "StudioContent", "PlatformContent/pc", "ExtraContent"].map(|d| s.join(d)))
+            .find_map(find)
+    })
+}
+
 /// A local file for a non-cloud content id.
 pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
     let id = id.trim();
@@ -419,50 +483,8 @@ pub fn resolve(id: &str, doc_dir: Option<&Path>) -> Option<PathBuf> {
         // plugin & DeveloperFramework UI textures), PlatformContent/pc (default
         // skybox, terrain), or ExtraContent beside it.
         if !p.exists() {
-            if let Some(ci) = resolve_case_insensitive(&content_dir(), rest) {
-                return Some(ci);
-            }
-            if let Some(alt) = content_dir()
-                .canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(|s| s.to_path_buf()))
-                .into_iter()
-                .chain(crate::default_scripts::studio_dir())
-                .chain(crate::paths::installed_studio())
-                .chain(crate::paths::windows_studio_install())
-                .flat_map(|s| [
-                    s.join("content"),
-                    s.join("StudioContent"),
-                    s.join("PlatformContent/pc"),
-                    s.join("ExtraContent"),
-                ])
-                .find_map(|root| {
-                    let exact = root.join(rest);
-                    if exact.is_file() {
-                        Some(exact)
-                    } else {
-                        resolve_case_insensitive(&root, rest)
-                    }
-                })
-            {
-                return Some(alt);
-            }
-            // ... or in its ExtraContent, which the client serves under
-            // rbxasset:// too (the CoreScripts' icon font,
-            // rbxasset://LuaPackages/Packages/_Index/BuilderIcons/…, and
-            // rbxasset://models/ServerCoreScripts.rbxm live there).
-            if let Some(alt) = content_dir()
-                .canonicalize()
-                .ok()
-                .and_then(|c| c.parent().map(|s| s.join("ExtraContent").join(rest)))
-                .filter(|a| a.is_file())
-                .or_else(|| {
-                    crate::default_scripts::studio_dir()
-                        .map(|s| s.join("ExtraContent").join(rest))
-                        .filter(|a| a.is_file())
-                })
-            {
-                return Some(alt);
+            if let Some((_, path)) = content_file(&content_dir(), rest) {
+                return Some(path);
             }
             // The retired death sound: Studio plays sounds/oof.ogg (its 2022
             // replacement) for it; rustudio plays the classic Oof once fetched.
@@ -718,7 +740,7 @@ fn texture_asset_uri(a: AssetRef) -> String {
     }
 }
 
-fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
+pub(crate) fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
     use rbx_dom_weak::types::Variant;
     let invalid = |why: &str| TextureResolveError::InvalidWrapper(why.to_string());
     if bytes.len() > 1024 * 1024 { return Err(invalid("wrapper exceeds 1 MiB")); }
@@ -732,13 +754,24 @@ fn decal_xml_image(bytes: &[u8]) -> Result<AssetRef, TextureResolveError> {
         rbx_xml::from_reader_default(std::io::Cursor::new(texture_xml_head(bytes)))
             .map_err(|e| TextureResolveError::InvalidWrapper(e.to_string()))?
     };
-    let mut decals = dom.descendants().filter(|i| matches!(i.class.as_str(), "Decal" | "Texture"));
-    let decal = decals.next().ok_or_else(|| invalid("no Decal instance"))?;
-    if decals.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
+    let mut targets = dom.descendants().filter(|i| {
+        matches!(
+            i.class.as_str(),
+            "Decal" | "Texture" | "Shirt" | "Pants" | "ShirtGraphic"
+        )
+    });
+    let inst = targets.next().ok_or_else(|| invalid("no Decal instance"))?;
+    if targets.next().is_some() { return Err(invalid("ambiguous Decal instances")); }
     // Reflection migrations may expose the legacy property or its Content twin.
+    let prop_names: &[&str] = match inst.class.as_str() {
+        "Shirt" => &["ShirtTemplate", "ShirtTemplateContent"],
+        "Pants" => &["PantsTemplate", "PantsTemplateContent"],
+        "ShirtGraphic" => &["Graphic", "TextureContent"],
+        _ => &["Texture", "TextureContent", "ColorMap", "ColorMapContent"],
+    };
     let mut target = None;
-    for name in ["Texture", "TextureContent", "ColorMap", "ColorMapContent"] {
-        let Some(value) = decal.properties.get(&name.into()) else { continue; };
+    for &name in prop_names {
+        let Some(value) = inst.properties.get(&name.into()) else { continue; };
         let uri = match value {
             Variant::Content(c) => c.as_uri(),
             Variant::ContentId(c) => Some(c.as_str()),
@@ -1299,10 +1332,11 @@ pub async fn prefetch_content_async(id: &str) -> Result<(), String> {
     }
 }
 
-/// Shared bounded-concurrency, deduplicated async asset fetcher for `wasm32`.
-/// Drains `Priority::Needed` ahead of `Priority::Preload`, checks the optional
-/// bundled `rbx-assets` manifest before requesting `./rbx-assets/<id>.bin`, and
-/// falls back to authenticated `download_asset_async` -> `public_asset_async`.
+/// Shared 3-stage bounded-concurrency, deduplicated async asset fetcher for `wasm32`:
+/// 1. Fast local check (`studio_vfs`, browser Cache API, optional `./rbx-assets/<id>.bin`).
+/// 2. Coalesced 100-item `POST assetdelivery.roblox.com/v2/assets/batch` URL resolver
+///    (reusing in-memory location + terminal-refusal caches, avoiding single-item storms).
+/// 3. Bounded-concurrency CDN byte download (`6` mobile / `16` desktop).
 #[cfg(target_arch = "wasm32")]
 fn wasm_queue_fetch(
     a: AssetRef,
@@ -1310,42 +1344,410 @@ fn wasm_queue_fetch(
     client: Option<SharedClient>,
     on_done: Box<dyn FnOnce(Result<(), String>)>,
 ) {
-    use std::cell::{Cell, RefCell};
+    use rustudio_account::web::web_http::{
+        self, BatchItemResult,
+    };
+    use std::cell::RefCell;
     use std::collections::VecDeque;
 
     type Callback = Box<dyn FnOnce(Result<(), String>)>;
-    struct WebQueues {
-        needed: VecDeque<(AssetRef, Option<SharedClient>)>,
-        preload: VecDeque<(AssetRef, Option<SharedClient>)>,
+
+    struct CacheJob {
+        a: AssetRef,
+        priority: Priority,
+        client: Option<SharedClient>,
+    }
+
+    struct ResolveJob {
+        a: AssetRef,
+        priority: Priority,
+        cookie: Option<String>,
+        place_id: u64,
+        cache_key: String,
+    }
+
+    struct DownloadJob {
+        a: AssetRef,
+        location: Option<String>,
+        cookie: Option<String>,
+        place_id: u64,
+        cache_key: String,
+    }
+
+    struct WebPipeline {
         inflight: HashMap<AssetRef, Vec<Callback>>,
+        cache_needed: VecDeque<CacheJob>,
+        cache_preload: VecDeque<CacheJob>,
+        resolve_needed: VecDeque<ResolveJob>,
+        resolve_preload: VecDeque<ResolveJob>,
+        download_needed: VecDeque<DownloadJob>,
+        download_preload: VecDeque<DownloadJob>,
+        active_cache_workers: usize,
+        resolver_running: bool,
+        active_download_workers: usize,
     }
 
     thread_local! {
-        static QUEUES: RefCell<WebQueues> = RefCell::new(WebQueues {
-            needed: VecDeque::new(),
-            preload: VecDeque::new(),
+        static PIPELINE: RefCell<WebPipeline> = RefCell::new(WebPipeline {
             inflight: HashMap::new(),
+            cache_needed: VecDeque::new(),
+            cache_preload: VecDeque::new(),
+            resolve_needed: VecDeque::new(),
+            resolve_preload: VecDeque::new(),
+            download_needed: VecDeque::new(),
+            download_preload: VecDeque::new(),
+            active_cache_workers: 0,
+            resolver_running: false,
+            active_download_workers: 0,
         });
-        static ACTIVE: Cell<usize> = const { Cell::new(0) };
     }
 
-    let already_queued = QUEUES.with(|q| {
-        let mut q = q.borrow_mut();
-        if let Some(cbs) = q.inflight.get_mut(&a) {
+    fn finish_asset(a: AssetRef, result: Result<(), String>) {
+        content_track(
+            &format!(
+                "rbxassetid://{}{}",
+                a.id,
+                a.version.map(|v| format!("?version={v}")).unwrap_or_default()
+            ),
+            if result.is_ok() { 2 } else { 3 },
+        );
+        let callbacks = PIPELINE.with(|p| p.borrow_mut().inflight.remove(&a).unwrap_or_default());
+        for cb in callbacks {
+            cb(result.clone());
+        }
+    }
+
+    fn ensure_download_workers() {
+        let max_dl = if crate::rustudio_settings::mobile_ui() { 6 } else { 16 };
+        let to_spawn = PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            let pending = p.download_needed.len() + p.download_preload.len();
+            let target = pending.min(max_dl);
+            let need = target.saturating_sub(p.active_download_workers);
+            p.active_download_workers += need;
+            need
+        });
+        for _ in 0..to_spawn {
+            wasm_bindgen_futures::spawn_local(async move {
+                loop {
+                    let job = PIPELINE.with(|p| {
+                        let mut p = p.borrow_mut();
+                        let next = p
+                            .download_needed
+                            .pop_front()
+                            .or_else(|| p.download_preload.pop_front());
+                        if next.is_none() {
+                            p.active_download_workers = p.active_download_workers.saturating_sub(1);
+                        }
+                        next
+                    });
+                    let Some(job) = job else { return };
+
+                    let fetched = match job.location.as_deref() {
+                        Some(loc) => {
+                            web_http::download_resolved_location(
+                                job.a.id,
+                                job.a.version,
+                                loc,
+                                job.cookie.as_deref(),
+                                job.place_id,
+                            )
+                            .await
+                        }
+                        None => {
+                            match web_http::download_single_v2_or_v1(
+                                job.a.id,
+                                job.a.version,
+                                job.cookie.as_deref(),
+                                job.place_id,
+                            )
+                            .await
+                            {
+                                Ok(b) => Ok(b),
+                                Err(e)
+                                    if job.cookie.is_some()
+                                        && job.a.version.is_none()
+                                        && e.is_auth_required() =>
+                                {
+                                    web_http::download_single_v2_or_v1(job.a.id, None, None, 0).await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                    };
+
+                    let result = match fetched {
+                        Ok(bytes) if !bytes.is_empty() => {
+                            let arc = Arc::new(bytes);
+                            crate::studio_vfs::insert_rbx_asset(job.a.id, arc.clone());
+                            let put_key = job.cache_key;
+                            wasm_bindgen_futures::spawn_local(async move {
+                                web_http::asset_cache_put(&put_key, &arc).await;
+                            });
+                            Ok(())
+                        }
+                        Ok(_) => Err(format!("asset {}: empty response", job.a.id)),
+                        Err(e) => Err(format!("asset {}: {}", job.a.id, e.into_error())),
+                    };
+                    finish_asset(job.a, result);
+                }
+            });
+        }
+    }
+
+    fn enqueue_download(priority: Priority, job: DownloadJob) {
+        PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            match priority {
+                Priority::Needed => p.download_needed.push_back(job),
+                Priority::Preload => p.download_preload.push_back(job),
+            }
+        });
+        ensure_download_workers();
+    }
+
+    fn ensure_resolver() {
+        let should_start = PIPELINE.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.resolver_running || (p.resolve_needed.is_empty() && p.resolve_preload.is_empty()) {
+                false
+            } else {
+                p.resolver_running = true;
+                true
+            }
+        });
+        if !should_start {
+            return;
+        }
+
+        wasm_bindgen_futures::spawn_local(async move {
+            const MAX_BATCH: usize = 100;
+            const MAX_DOWNLOAD_BACKLOG: usize = 200;
+
+            loop {
+                // Keep resolved signed URLs fresh by pausing pre-resolution when
+                // the download queue already has plenty of ready CDN work.
+                loop {
+                    let backlog = PIPELINE.with(|p| {
+                        let p = p.borrow();
+                        p.download_needed.len() + p.download_preload.len()
+                    });
+                    if backlog < MAX_DOWNLOAD_BACKLOG {
+                        break;
+                    }
+                    web_http::sleep_ms(25).await;
+                }
+
+                // Coalesce concurrent cache-misses into a single up-to-100 batch.
+                // Skip waiting once 100 items are ready or no cache checks remain in flight.
+                for _ in 0..4 {
+                    let (ready_len, cache_busy) = PIPELINE.with(|p| {
+                        let p = p.borrow();
+                        (
+                            p.resolve_needed.len() + p.resolve_preload.len(),
+                            p.active_cache_workers > 0
+                                || !p.cache_needed.is_empty()
+                                || !p.cache_preload.is_empty(),
+                        )
+                    });
+                    if ready_len >= MAX_BATCH || (!cache_busy && ready_len > 0) {
+                        break;
+                    }
+                    web_http::sleep_ms(5).await;
+                }
+
+                // Drain up to 100 items sharing the same auth bucket (Needed first).
+                let batch: Vec<ResolveJob> = PIPELINE.with(|p| {
+                    let mut p = p.borrow_mut();
+                    let Some(first) = p
+                        .resolve_needed
+                        .pop_front()
+                        .or_else(|| p.resolve_preload.pop_front())
+                    else {
+                        p.resolver_running = false;
+                        return Vec::new();
+                    };
+                    let bucket_cookie = first.cookie.clone();
+                    let bucket_place = first.place_id;
+                    let mut out = Vec::with_capacity(MAX_BATCH);
+                    out.push(first);
+
+                    let mut drain_matching = |q: &mut VecDeque<ResolveJob>| {
+                        let mut deferred = VecDeque::new();
+                        while out.len() < MAX_BATCH {
+                            let Some(item) = q.pop_front() else { break };
+                            if item.cookie == bucket_cookie && item.place_id == bucket_place {
+                                out.push(item);
+                            } else {
+                                deferred.push_back(item);
+                            }
+                        }
+                        while let Some(item) = deferred.pop_back() {
+                            q.push_front(item);
+                        }
+                    };
+                    drain_matching(&mut p.resolve_needed);
+                    drain_matching(&mut p.resolve_preload);
+                    out
+                });
+
+                if batch.is_empty() {
+                    return;
+                }
+
+                let cookie = batch[0].cookie.clone();
+                let place_id = batch[0].place_id;
+                let keys: Vec<(u64, Option<u64>)> =
+                    batch.iter().map(|j| (j.a.id, j.a.version)).collect();
+                let outcomes = web_http::resolve_asset_locations_batch(
+                    &keys,
+                    cookie.as_deref(),
+                    place_id,
+                )
+                .await;
+
+                let mut public_retry: Vec<ResolveJob> = Vec::new();
+                for (job, outcome) in batch.into_iter().zip(outcomes.into_iter()) {
+                    match outcome {
+                        BatchItemResult::Location(url) => {
+                            enqueue_download(
+                                job.priority,
+                                DownloadJob {
+                                    a: job.a,
+                                    location: Some(url),
+                                    cookie: job.cookie,
+                                    place_id: job.place_id,
+                                    cache_key: job.cache_key,
+                                },
+                            );
+                        }
+                        BatchItemResult::Refused {
+                            auth_required: true,
+                            ..
+                        } if job.cookie.is_some() && job.a.version.is_none() => {
+                            public_retry.push(job);
+                        }
+                        BatchItemResult::Refused {
+                            status,
+                            message,
+                            ..
+                        } => {
+                            finish_asset(
+                                job.a,
+                                Err(format!("asset {}: HTTP {status}: {message}", job.a.id)),
+                            );
+                        }
+                        BatchItemResult::Unavailable {
+                            rate_limited: true,
+                            ..
+                        } => {
+                            finish_asset(job.a, Err(format!("asset {}: HTTP 429", job.a.id)));
+                        }
+                        BatchItemResult::Unavailable {
+                            rate_limited: false,
+                            ..
+                        } => {
+                            enqueue_download(
+                                job.priority,
+                                DownloadJob {
+                                    a: job.a,
+                                    location: None,
+                                    cookie: job.cookie,
+                                    place_id: job.place_id,
+                                    cache_key: job.cache_key,
+                                },
+                            );
+                        }
+                    }
+                }
+
+                // If the session cookie expired (HTTP 401 / auth_required), retry all
+                // affected unversioned assets together in one anonymous batch call.
+                if !public_retry.is_empty() {
+                    let pub_keys: Vec<(u64, Option<u64>)> =
+                        public_retry.iter().map(|j| (j.a.id, None)).collect();
+                    let pub_outcomes =
+                        web_http::resolve_asset_locations_batch(&pub_keys, None, 0).await;
+                    for (job, outcome) in public_retry.into_iter().zip(pub_outcomes.into_iter()) {
+                        match outcome {
+                            BatchItemResult::Location(url) => {
+                                enqueue_download(
+                                    job.priority,
+                                    DownloadJob {
+                                        a: job.a,
+                                        location: Some(url),
+                                        cookie: None,
+                                        place_id: 0,
+                                        cache_key: job.cache_key,
+                                    },
+                                );
+                            }
+                            BatchItemResult::Refused {
+                                status,
+                                message,
+                                ..
+                            } => {
+                                finish_asset(
+                                    job.a,
+                                    Err(format!("asset {}: HTTP {status}: {message}", job.a.id)),
+                                );
+                            }
+                            BatchItemResult::Unavailable {
+                                rate_limited: true,
+                                ..
+                            } => {
+                                finish_asset(job.a, Err(format!("asset {}: HTTP 429", job.a.id)));
+                            }
+                            BatchItemResult::Unavailable {
+                                rate_limited: false,
+                                ..
+                            } => {
+                                enqueue_download(
+                                    job.priority,
+                                    DownloadJob {
+                                        a: job.a,
+                                        location: None,
+                                        cookie: None,
+                                        place_id: 0,
+                                        cache_key: job.cache_key,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let already_queued = PIPELINE.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(cbs) = p.inflight.get_mut(&a) {
             cbs.push(on_done);
             if priority == Priority::Needed {
-                if let Some(pos) = q.preload.iter().position(|(x, _)| *x == a) {
-                    if let Some(item) = q.preload.remove(pos) {
-                        q.needed.push_back(item);
+                if let Some(pos) = p.cache_preload.iter().position(|j| j.a == a) {
+                    if let Some(mut item) = p.cache_preload.remove(pos) {
+                        item.priority = Priority::Needed;
+                        p.cache_needed.push_back(item);
+                    }
+                } else if let Some(pos) = p.resolve_preload.iter().position(|j| j.a == a) {
+                    if let Some(mut item) = p.resolve_preload.remove(pos) {
+                        item.priority = Priority::Needed;
+                        p.resolve_needed.push_back(item);
+                    }
+                } else if let Some(pos) = p.download_preload.iter().position(|j| j.a == a) {
+                    if let Some(item) = p.download_preload.remove(pos) {
+                        p.download_needed.push_back(item);
                     }
                 }
             }
             return true;
         }
-        q.inflight.insert(a, vec![on_done]);
+        p.inflight.insert(a, vec![on_done]);
+        let job = CacheJob { a, priority, client };
         match priority {
-            Priority::Needed => q.needed.push_back((a, client)),
-            Priority::Preload => q.preload.push_back((a, client)),
+            Priority::Needed => p.cache_needed.push_back(job),
+            Priority::Preload => p.cache_preload.push_back(job),
         }
         false
     });
@@ -1353,11 +1755,11 @@ fn wasm_queue_fetch(
         return;
     }
 
-    let max_concurrent = if crate::rustudio_settings::mobile_ui() { 6 } else { 16 };
-    let can_spawn = ACTIVE.with(|active| {
-        let n = active.get();
-        if n < max_concurrent {
-            active.set(n + 1);
+    let max_cache_workers = if crate::rustudio_settings::mobile_ui() { 24 } else { 64 };
+    let can_spawn = PIPELINE.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.active_cache_workers < max_cache_workers {
+            p.active_cache_workers += 1;
             true
         } else {
             false
@@ -1369,84 +1771,118 @@ fn wasm_queue_fetch(
 
     wasm_bindgen_futures::spawn_local(async move {
         loop {
-            let job = QUEUES.with(|q| {
-                let mut q = q.borrow_mut();
-                q.needed.pop_front().or_else(|| q.preload.pop_front())
+            let job = PIPELINE.with(|p| {
+                let mut p = p.borrow_mut();
+                let next = p
+                    .cache_needed
+                    .pop_front()
+                    .or_else(|| p.cache_preload.pop_front());
+                if next.is_none() {
+                    p.active_cache_workers = p.active_cache_workers.saturating_sub(1);
+                }
+                next
             });
-            let Some((a, client)) = job else {
-                ACTIVE.with(|active| active.set(active.get().saturating_sub(1)));
-                return;
-            };
+            let Some(job) = job else { return };
+            let a = job.a;
 
-            let result = if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
-                Ok(())
-            } else {
-                let cache_key = match a.version {
-                    Some(v) => format!("asset/{}_v{v}", a.id),
-                    None => format!("asset/{}", a.id),
-                };
-                let cached_bytes = rustudio_account::web::web_http::asset_cache_get(&cache_key).await;
-                if let Some(bytes) = cached_bytes {
+            if a.version.is_none() && crate::studio_vfs::read_rbx_asset(a.id).is_some() {
+                finish_asset(a, Ok(()));
+                continue;
+            }
+
+            let cache_key = match a.version {
+                Some(v) => format!("asset/{}_v{v}", a.id),
+                None => format!("asset/{}", a.id),
+            };
+            if let Some(bytes) = web_http::asset_cache_get(&cache_key).await {
+                crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
+                finish_asset(a, Ok(()));
+                continue;
+            }
+
+            if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
+                let url = format!("./rbx-assets/{}.bin", a.id);
+                if let Some(bytes) = crate::studio_vfs::fetch_url_bytes(&url)
+                    .await
+                    .ok()
+                    .filter(|b| !b.is_empty())
+                {
                     crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
-                    Ok(())
-                } else {
-                    let local_bytes = if a.version.is_none() && crate::studio_vfs::has_local_rbx_asset(a.id).await {
-                        let url = format!("./rbx-assets/{}.bin", a.id);
-                        crate::studio_vfs::fetch_url_bytes(&url).await.ok().filter(|b| !b.is_empty())
+                    finish_asset(a, Ok(()));
+                    continue;
+                }
+            }
+
+            let downloader = job
+                .client
+                .as_ref()
+                .and_then(|c| c.lock().ok())
+                .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
+            let (cookie, place_id) = match downloader {
+                Some(d) => {
+                    let ck = d.cookie_value();
+                    if ck.is_empty() {
+                        (None, 0)
                     } else {
-                        None
-                    };
-                    if let Some(bytes) = local_bytes {
-                        crate::studio_vfs::insert_rbx_asset(a.id, Arc::new(bytes));
-                        Ok(())
-                    } else {
-                        let downloader = client
-                            .as_ref()
-                            .and_then(|c| c.lock().ok())
-                            .and_then(|g| g.as_ref().map(|c| c.session.downloader()));
-                        let fetched = if let Some(d) = downloader {
-                            match d.download_asset_async(a.id, a.version).await {
-                                Ok(b) => Ok(b),
-                                Err(_) if a.version.is_none() => {
-                                    rustudio_account::api::public_asset_async(a.id).await
-                                }
-                                Err(e) => Err(e),
-                            }
-                        } else if a.version.is_none() {
-                            rustudio_account::api::public_asset_async(a.id).await
-                        } else {
-                            Err(rustudio_account::Error::new("sign in to download versioned asset"))
-                        };
-                        match fetched {
-                            Ok(bytes) if !bytes.is_empty() => {
-                                let arc = Arc::new(bytes);
-                                crate::studio_vfs::insert_rbx_asset(a.id, arc.clone());
-                                let put_key = cache_key;
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    rustudio_account::web::web_http::asset_cache_put(&put_key, &arc).await;
-                                });
-                                Ok(())
-                            }
-                            Ok(_) => Err(format!("asset {}: empty response", a.id)),
-                            Err(e) => Err(format!("asset {}: {e}", a.id)),
-                        }
+                        (Some(ck), rustudio_account::session::place_context())
                     }
                 }
+                None => (None, 0),
             };
 
-            content_track(
-                &format!(
-                    "rbxassetid://{}{}",
-                    a.id,
-                    a.version.map(|v| format!("?version={v}")).unwrap_or_default()
-                ),
-                if result.is_ok() { 2 } else { 3 },
-            );
-
-            let callbacks = QUEUES.with(|q| q.borrow_mut().inflight.remove(&a).unwrap_or_default());
-            for cb in callbacks {
-                cb(result.clone());
+            if cookie.is_none() && a.version.is_some() {
+                finish_asset(
+                    a,
+                    Err(format!("asset {}: sign in to download versioned asset", a.id)),
+                );
+                continue;
             }
+
+            // Fast-path synchronous location/refusal cache hit skips batching entirely.
+            if let Some(cached) =
+                web_http::cached_asset_outcome(a.id, a.version, cookie.as_deref(), place_id)
+            {
+                match cached {
+                    BatchItemResult::Location(url) => {
+                        enqueue_download(
+                            job.priority,
+                            DownloadJob {
+                                a,
+                                location: Some(url),
+                                cookie,
+                                place_id,
+                                cache_key,
+                            },
+                        );
+                        continue;
+                    }
+                    BatchItemResult::Refused {
+                        auth_required: false,
+                        status,
+                        message,
+                    } => {
+                        finish_asset(a, Err(format!("asset {}: HTTP {status}: {message}", a.id)));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            PIPELINE.with(|p| {
+                let mut p = p.borrow_mut();
+                let rj = ResolveJob {
+                    a,
+                    priority: job.priority,
+                    cookie,
+                    place_id,
+                    cache_key,
+                };
+                match job.priority {
+                    Priority::Needed => p.resolve_needed.push_back(rj),
+                    Priority::Preload => p.resolve_preload.push_back(rj),
+                }
+            });
+            ensure_resolver();
         }
     });
 }
@@ -1550,7 +1986,7 @@ fn read_cache_file(path: &Path) -> Option<Vec<u8>> {
 /// Atomically writes a non-empty asset file into the disk cache via a sibling
 /// temporary file and rename so concurrent readers on Windows/Unix never read
 /// a partially written or truncated 0-byte file.
-fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_cache_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if bytes.is_empty() {
         return Ok(());
     }
@@ -3991,10 +4427,12 @@ impl MeshCache {
             None => match store.content(id, doc_dir) {
                 Fetch::Pending => return None,
                 Fetch::Unavailable(why) => {
-                    if asset_ref(id).is_none() {
+                    if id.starts_with(crate::asset_import::IMPORT_PREFIX) {
                         self.messages.push(format!(
-                            "Mesh {id} not loaded ({why}); showing a placeholder"
+                            "Missing imported mesh {id}. Reimport the original model and save a new local copy."
                         ));
+                    } else if asset_ref(id).is_none() {
+                        self.messages.push(format!("Mesh {id} not loaded ({why})"));
                     }
                     self.reasons.insert(id.to_string(), format!("not fetched: {why}"));
                     self.entries.insert(key.to_string(), None);
@@ -4033,7 +4471,7 @@ impl MeshCache {
             }
             Err(e) => {
                 self.messages
-                    .push(format!("Mesh {id} not loaded: {e}; showing a placeholder"));
+                    .push(format!("Mesh {id} not loaded: {e}"));
                 self.reasons.insert(id.to_string(), format!("not decoded: {e}"));
                 None
             }
@@ -5266,22 +5704,44 @@ struct CompositMeshes {
 }
 
 fn composit_meshes() -> Option<&'static CompositMeshes> {
+    use std::sync::atomic::{AtomicU8, Ordering};
     static M: std::sync::OnceLock<CompositMeshes> = std::sync::OnceLock::new();
-    if let Some(m) = M.get() {
-        return Some(m);
+    // 0 = unchecked, 1 = missing (vfs not loaded), 2 = missing (vfs loaded), 3 = ready
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    let state = STATE.load(Ordering::Acquire);
+    if state == 3 {
+        return M.get();
+    }
+    let vfs_loaded = crate::studio_vfs::is_loaded();
+    if (state == 1 && !vfs_loaded) || state == 2 {
+        return None;
     }
     let load = |n: &str| {
         let bytes = read_studio_file(&format!("content/avatar/compositing/{n}"))?;
         let m = crate::mesh::parse(&bytes).ok()?;
         Some((m.positions, m.uvs))
     };
-    let built = CompositMeshes {
-        torso: load("R15CompositTorsoBase.mesh")?,
-        left: load("R15CompositLeftArmBase.mesh")?,
-        right: load("R15CompositRightArmBase.mesh")?,
+    let Some(torso) = load("R15CompositTorsoBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
     };
-    let _ = M.set(built);
+    let Some(left) = load("R15CompositLeftArmBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
+    };
+    let Some(right) = load("R15CompositRightArmBase.mesh") else {
+        STATE.store(if vfs_loaded { 2 } else { 1 }, Ordering::Release);
+        return None;
+    };
+    let _ = M.set(CompositMeshes { torso, left, right });
+    STATE.store(3, Ordering::Release);
     M.get()
+}
+
+/// Whether Studio's R15 compositing meshes are installed and readable.
+/// When false, R15 classic clothing falls back to direct template UV projection.
+pub fn has_r15_composit_meshes() -> bool {
+    composit_meshes().is_some()
 }
 
 /// The 916 × 568 atlas being composited: RGBA8 rows from the top, as the
@@ -5699,6 +6159,55 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(Arc::ptr_eq(&got, &png));
+    }
+
+    #[test]
+    fn texture_resolver_handles_classic_clothing_wrappers() {
+        let cases = [
+            (
+                "Shirt",
+                "ShirtTemplate",
+                90000001201u64,
+                90000001202u64,
+            ),
+            (
+                "Pants",
+                "PantsTemplate",
+                90000001203u64,
+                90000001204u64,
+            ),
+            (
+                "ShirtGraphic",
+                "Graphic",
+                90000001205u64,
+                90000001206u64,
+            ),
+        ];
+        let png = texture_test_png();
+        for (class, prop, catalog_id, image_id) in cases {
+            let xml = format!(
+                r#"<roblox version="4"><Item class="{class}"><Properties><Content name="{prop}"><url>http://www.roblox.com/asset/?id={image_id}</url></Content></Properties></Item></roblox>"#
+            )
+            .into_bytes();
+            assert_eq!(
+                decal_xml_image(&xml).unwrap(),
+                AssetRef { id: image_id, version: None },
+                "failed for {class}.{prop}"
+            );
+            let mut resolver = TextureResolver::default();
+            let got = resolver
+                .resolve(&format!("rbxassetid://{catalog_id}"), |id| {
+                    if id == format!("rbxassetid://{catalog_id}") {
+                        Fetch::Ready(Arc::new(xml.clone()))
+                    } else {
+                        assert_eq!(id, format!("rbxassetid://{image_id}"));
+                        Fetch::Ready(png.clone())
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &png), "wrong image bytes for {class}.{prop}");
+        }
     }
 
     #[test]
@@ -6636,27 +7145,12 @@ mod tests {
     }
 }
 
-/// A mesh's triangles in its unit box (-0.5..0.5, stretched to a part's
-/// Size), read straight from local files (generated, local store / ledger,
-/// disk cache, content folder) for ray tests; None when it isn't here.
-/// A mesh's bounds size (its unit-box triangles × this = mesh space).
+/// Keep the normalization scale with the triangles. A second parse can
+/// miss in-memory assets and would block the viewport on a second file read.
+type MeshGeometry = (Arc<Vec<[Vec3; 3]>>, Vec3);
+
 pub fn mesh_extent(id: &str) -> Option<Vec3> {
-    static CACHE: Mutex<Option<HashMap<String, Vec3>>> = Mutex::new(None);
-    if let Some(hit) = CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
-        return Some(*hit);
-    }
-    mesh_triangles(id)?;
-    let bytes: Option<Vec<u8>> = generated(id)
-        .map(|b| b.to_vec())
-        .or_else(|| match asset_ref(id) {
-            Some(a) => local_asset(a.id).or_else(|| std::fs::read(cache_path(a)).ok()),
-            None => resolve(id, None).and_then(|p| std::fs::read(p).ok()),
-        });
-    let ext = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| (m.max - m.min).max(Vec3::splat(1e-4)))?;
-    if let Ok(mut g) = CACHE.lock() {
-        g.get_or_insert_with(HashMap::new).insert(id.to_string(), ext);
-    }
-    Some(ext)
+    mesh_geometry(id).map(|(_, extent)| extent)
 }
 
 static MESH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -6672,7 +7166,7 @@ pub fn bump_mesh_generation() {
     MESH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 }
 
-static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, Option<Arc<Vec<[Vec3; 3]>>>>>> = Mutex::new(None);
+static MESH_TRIANGLES_CACHE: Mutex<Option<HashMap<String, MeshGeometry>>> = Mutex::new(None);
 
 /// Total bytes held in the global parsed mesh triangle cache.
 pub fn mesh_triangles_bytes() -> usize {
@@ -6682,8 +7176,7 @@ pub fn mesh_triangles_bytes() -> usize {
         .and_then(|g| {
             g.as_ref().map(|m| {
                 m.values()
-                    .flatten()
-                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum()
             })
         })
@@ -6700,11 +7193,15 @@ pub fn clear_mesh_triangles_cache() {
 }
 
 pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
+    mesh_geometry(id).map(|(triangles, _)| triangles)
+}
+
+pub(crate) fn mesh_geometry(id: &str) -> Option<MeshGeometry> {
     if !place_content_ok(id) {
         return None;
     }
     if let Some(hit) = MESH_TRIANGLES_CACHE.lock().ok()?.get_or_insert_with(HashMap::new).get(id) {
-        return hit.clone();
+        return Some(hit.clone());
     }
     let bytes: Option<Vec<u8>> =
         generated(id)
@@ -6720,17 +7217,18 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
     let tris = bytes.and_then(|b| mesh::parse(&b).ok()).map(|m| {
         let ext = (m.max - m.min).max(Vec3::splat(1e-4));
         let c = (m.max + m.min) * 0.5;
-        Arc::new(
+        let triangles = Arc::new(
             m.positions
                 .chunks_exact(3)
                 .map(|t| [(t[0] - c) / ext, (t[1] - c) / ext, (t[2] - c) / ext])
                 .collect::<Vec<_>>(),
-        )
+        );
+        (triangles, ext)
     });
     // A mesh can still be downloading when decals first ask for geometry.
     // Retain successful parses only, so the overlay can follow the mesh once
     // its bytes arrive instead of permanently keeping the box fallback.
-    if tris.is_some() {
+    if let Some(geometry) = &tris {
         if let Ok(mut g) = MESH_TRIANGLES_CACHE.lock() {
             let map = g.get_or_insert_with(HashMap::new);
             #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -6738,14 +7236,13 @@ pub fn mesh_triangles(id: &str) -> Option<Arc<Vec<[Vec3; 3]>>> {
                 const IOS_TRIS_CAP: usize = 16 << 20;
                 let cur: usize = map
                     .values()
-                    .flatten()
-                    .map(|v| v.len() * std::mem::size_of::<[Vec3; 3]>())
+                    .map(|(v, _)| v.len() * std::mem::size_of::<[Vec3; 3]>())
                     .sum();
                 if cur > IOS_TRIS_CAP {
                     map.clear();
                 }
             }
-            map.insert(id.to_string(), tris.clone());
+            map.insert(id.to_string(), geometry.clone());
         }
         bump_mesh_generation();
     }

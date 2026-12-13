@@ -105,12 +105,58 @@ pub struct MeshLods {
 /// Parse the concatenated triangle lists, with the same bounds as LOD0.
 /// Meshes without a valid LOD table return the normal geometry and empty offsets.
 pub fn parse_with_lods(bytes: &[u8]) -> Result<(MeshData, MeshLods), String> {
-    let mut lods = MeshLods::default();
-    let mesh = parse_impl(bytes, Some(&mut lods))?;
-    Ok((mesh, lods))
+    let mut request = LodRequest::default();
+    let mesh = parse_impl(bytes, Some(&mut request))?;
+    Ok((mesh, request.lods))
 }
 
-fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+#[derive(Default)]
+struct LodRequest {
+    lods: MeshLods,
+    // Rendering can fall back to LOD0 or static geometry. Publishing that
+    // fallback would permanently lose the rest of the source.
+    upload: bool,
+}
+
+pub(crate) fn parse_for_upload(bytes: &[u8]) -> Result<(MeshData, MeshLods), String> {
+    let mut request = LodRequest { upload: true, ..Default::default() };
+    let mesh = parse_impl(bytes, Some(&mut request))?;
+    if let Some(skin) = &mesh.skin {
+        // Check chains iteratively, including skeletons stored child first.
+        let mut state = vec![0; skin.bones.len()];
+        for i in 0..skin.bones.len() {
+            let mut next = Some(i);
+            while let Some(j) = next {
+                match state[j] {
+                    1 => return Err("Mesh contains a cyclic bone hierarchy.".into()),
+                    2 => break,
+                    _ => {}
+                }
+                let b = &skin.bones[j];
+                let det = b.rot.determinant();
+                if b.name.is_empty() || !b.pos.is_finite() || !det.is_finite() || det == 0.0 {
+                    return Err("Mesh contains an invalid bone or bind frame.".into());
+                }
+                state[j] = 1;
+                next = b.parent;
+            }
+            let mut next = Some(i);
+            while let Some(j) = next {
+                if state[j] != 1 { break; }
+                state[j] = 2;
+                next = skin.bones[j].parent;
+            }
+        }
+        for (ids, weights) in skin.vertex_bones.iter().zip(&skin.vertex_weights) {
+            if ids.iter().zip(weights).any(|(&id, &w)| w != 0 && id as usize >= skin.bones.len()) {
+                return Err("Mesh has a weight referencing a missing bone.".into());
+            }
+        }
+    }
+    Ok((mesh, request.lods))
+}
+
+fn parse_impl(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     if bytes.starts_with(&[0x1f, 0x8b]) {
         use std::io::Read;
         let mut decoded = Vec::new();
@@ -134,6 +180,19 @@ fn parse_impl(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, Str
                     _ => None,
                 };
                 if let Some(blob) = raw {
+                    // A PartOperationAsset wrapper is not itself FileMeshData.
+                    // Do not lose a nested native mesh's rig or LODs by
+                    // converting a preview of the wrapper to static GLB.
+                    if lods.as_ref().is_some_and(|r| r.upload) && blob.starts_with(b"version ") {
+                        let (nested, levels) = parse_for_upload(blob)?;
+                        if nested.skin.is_some() || !levels.face_offsets.is_empty() {
+                            return Err("Import the original .mesh file for this geometry.".into());
+                        }
+                        if !nested.positions.is_empty() {
+                            return Ok(nested);
+                        }
+                        continue;
+                    }
                     match parse_impl(blob, None) {
                         Ok(m) if !m.positions.is_empty() => return Ok(m),
                         Ok(_) => last_err = Some("PartOperationAsset: empty mesh".into()),
@@ -295,7 +354,7 @@ pub fn stored(bytes: &[u8]) -> Option<Stored> {
 }
 
 /// Splits off the `version X.YY` line and dispatches on the version string.
-fn parse_roblox(bytes: &[u8], lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_roblox(bytes: &[u8], lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let nl = bytes
         .iter()
         .position(|&b| b == b'\n')
@@ -393,7 +452,7 @@ fn parse_v2(body: &[u8]) -> Result<MeshData, String> {
 /// Version 3.00/3.01: u16 header size, u8 vertex size, u8 face size, u16 LOD
 /// entry size, u16 LOD count, u32 vertex count, u32 face count; then vertices,
 /// faces, LOD offsets.
-fn parse_v3(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_v3(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let header_size = r.u16()? as usize;
     let vertex_size = r.u8()? as usize;
@@ -416,7 +475,7 @@ fn parse_v3(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData,
 /// subset count, u8 HQ LOD count, u8 padding, [u32 FACS format, u32 FACS size].
 /// Body: 40-byte vertices, skinning (8 bytes/vertex, only if bones > 0), faces,
 /// LOD offsets, then bones/names/subsets/FACS (ignored).
-fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let header_size = r.u16()? as usize;
     let lod_type = r.u16()?;
@@ -434,6 +493,10 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) 
     }
     let (faces, off) = read_faces(body, off, num_faces, 12)?;
     let lods = read_lods(body, off, num_lods, 4)?;
+    let upload = render_lods.as_ref().is_some_and(|r| r.upload);
+    if upload && header_size >= 32 && u32_at(body, 28) != 0 {
+        return Err("Facial animation requires a separate import.".into());
+    }
     let (mut m, render_faces) = build_lods(&verts, &faces, lods, render_lods, lod_type, body[22])?;
     if num_bones > 0 && header_size >= 24 {
         // Header (v4+): …, u16 bones at 14, u32 bone-name bytes at 16, u16
@@ -441,7 +504,10 @@ fn parse_v4(body: &[u8], min_header: usize, render_lods: Option<&mut MeshLods>) 
         let names_len = u32_at(body, 16) as usize;
         let subsets = u16::from_le_bytes([body[20], body[21]]) as usize;
         let bones_at = off + num_lods * 4;
-        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces);
+        m.skin = read_skin(body, envelopes, num_verts, bones_at, num_bones, names_len, subsets, render_faces, upload);
+        if upload && m.skin.is_none() {
+            return Err("Mesh contains invalid skinning data.".into());
+        }
     }
     Ok(m)
 }
@@ -462,6 +528,7 @@ fn read_skin(
     names_len: usize,
     num_subsets: usize,
     faces: &[[u32; 3]],
+    upload: bool,
 ) -> Option<Skin> {
     let names_at = bones_at.checked_add(num_bones.checked_mul(60)?)?;
     let subsets_at = names_at.checked_add(names_len)?;
@@ -479,6 +546,9 @@ fn read_skin(
             .map(|s| String::from_utf8_lossy(s.split(|c| *c == 0).next().unwrap_or(&[])).into_owned())
             .unwrap_or_default();
         let parent = u16::from_le_bytes([rec[4], rec[5]]);
+        if upload && parent != 0xFFFF && parent as usize >= num_bones {
+            return None;
+        }
         let r = |i: usize| f32_at(rec, 12 + i * 4);
         // Row-major R00 R01 R02 R10 … → columns.
         let rot = glam::Mat3::from_cols(
@@ -568,13 +638,15 @@ fn read_skin(
 /// (v1: u32 vertex count, 40-byte vertices, u32 face count, u32x3 faces; v2 is
 /// Draco-compressed and unsupported). `LODS` v1 holds u16 LOD type, u8 HQ LOD
 /// count, u32 LOD count, u32 face offsets. Other chunk types are skipped.
-fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<MeshData, String> {
+fn parse_chunked(body: &[u8], render_lods: Option<&mut LodRequest>) -> Result<MeshData, String> {
     let mut r = Reader::new(body);
     let mut core: Option<(Vec<Vertex>, Vec<[u32; 3]>)> = None;
     let mut lods: Vec<u32> = Vec::new();
     let mut lod_type = 0;
     let mut high_quality_count = 0;
     let mut skinning: Option<&[u8]> = None;
+    let upload = render_lods.as_ref().is_some_and(|r| r.upload);
+    let mut saw_lods = false;
     while r.pos < body.len() {
         let header = r.take(16).map_err(|_| "mesh: truncated chunk header")?;
         let kind = &header[..8];
@@ -586,6 +658,15 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
             .take(size)
             .map_err(|_| format!("mesh: truncated {name} chunk ({size} bytes declared)"))?;
         match kind {
+            b"SKINNING" if upload && (version != 1 || skinning.is_some()) => {
+                return Err("Mesh has unsupported or duplicate skinning data.".into());
+            }
+            b"LODS\0\0\0\0" if upload && (version != 1 || saw_lods) => {
+                return Err("Mesh has unsupported or duplicate LOD data.".into());
+            }
+            _ if upload && kind.starts_with(b"FACS") => {
+                return Err("Facial animation requires a separate import.".into());
+            }
             b"COREMESH" => match version {
                 1 => {
                     if core.is_some() {
@@ -610,6 +691,7 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
             },
             b"LODS\0\0\0\0" if version == 1 => {
                 let mut c = Reader::new(data);
+                saw_lods = true;
                 lod_type = c.u16()?;
                 high_quality_count = c.u8()?;
                 let num_lods = c.u32()? as usize;
@@ -625,16 +707,16 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
     // SKINNING v1: u32 envelope count, envelopes, u32 bone count, bones,
     // u32 name bytes, names, u32 subset count, subsets.
     if let Some(d) = skinning {
-        let n_env = u32_at(d, 0) as usize;
-        let bones_count_at = 4 + n_env.saturating_mul(8);
-        if n_env == verts.len() && bones_count_at + 4 <= d.len() {
+        let n_env = Reader::new(d).u32()? as usize;
+        let bones_count_at = 4usize.saturating_add(n_env.saturating_mul(8));
+        if n_env == verts.len() && bones_count_at.saturating_add(4) <= d.len() {
             let num_bones = u32_at(d, bones_count_at) as usize;
             let bones_at = bones_count_at + 4;
             let names_count_at = bones_at.saturating_add(num_bones.saturating_mul(60));
-            if names_count_at + 4 <= d.len() {
+            if names_count_at.saturating_add(4) <= d.len() {
                 let names_len = u32_at(d, names_count_at) as usize;
                 let subsets_count_at = (names_count_at + 4).saturating_add(names_len);
-                if subsets_count_at + 4 <= d.len() && num_bones > 0 {
+                if subsets_count_at.saturating_add(4) <= d.len() && num_bones > 0 {
                     let subsets = u32_at(d, subsets_count_at) as usize;
                     // read_skin wants names then subsets contiguous after the
                     // bones; here each is preceded by its count, so copy.
@@ -645,9 +727,12 @@ fn parse_chunked(body: &[u8], render_lods: Option<&mut MeshLods>) -> Result<Mesh
                     flat.extend_from_slice(d.get(bones_at..names_count_at).unwrap_or(&[]));
                     flat.extend_from_slice(d.get(names_count_at + 4..subsets_count_at).unwrap_or(&[]));
                     flat.extend_from_slice(d.get(subsets_count_at + 4..(subsets_count_at + 4).saturating_add(subsets.saturating_mul(72)).min(d.len())).unwrap_or(&[]));
-                    m.skin = read_skin(&flat, env, n_env, b_at, num_bones, names_len, subsets, render_faces);
+                    m.skin = read_skin(&flat, env, n_env, b_at, num_bones, names_len, subsets, render_faces, upload);
                 }
             }
+        }
+        if upload && m.skin.is_none() {
+            return Err("Mesh contains invalid skinning data.".into());
         }
     }
     Ok(m)
@@ -850,7 +935,7 @@ fn build_lods<'a>(
     verts: &[Vertex],
     faces: &'a [[u32; 3]],
     offsets: Vec<u32>,
-    render_lods: Option<&mut MeshLods>,
+    render_lods: Option<&mut LodRequest>,
     lod_type: u16,
     high_quality_count: u8,
 ) -> Result<(MeshData, &'a [[u32; 3]]), String> {
@@ -862,12 +947,18 @@ fn build_lods<'a>(
         {
             let mut mesh = build_indexed(verts, faces)?;
             (mesh.min, mesh.max) = bounds(&mesh.positions[..offsets[1] as usize * 3]);
-            *render_lods = MeshLods {
+            render_lods.lods = MeshLods {
                 face_offsets: offsets,
                 lod_type,
                 high_quality_count,
             };
             return Ok((mesh, faces));
+        }
+        // Native single-level files also use [0, 0] for an unused table.
+        if render_lods.upload && !matches!(offsets.as_slice(), [] | [0] | [0, 0])
+            && offsets.as_slice() != [0, faces.len() as u32]
+        {
+            return Err("Mesh has incomplete or invalid LOD ranges.".into());
         }
     }
     let lod0 = lod0_faces(faces, &offsets);
@@ -1890,6 +1981,31 @@ mod tests {
     }
 
     #[test]
+    fn upload_requires_complete_lod_and_skin_records_even_when_lod0_renders() {
+        // v3 omits the final offset, v4 is short one name byte, v6
+        // declares a skin but omits its envelopes.
+        let mut truncated = v4_bytes();
+        truncated.pop();
+        for raw in [v3_bytes(), truncated, v6_bytes()] {
+            assert!(parse(&raw).is_ok());
+            assert!(parse_for_upload(&raw).is_err());
+        }
+
+        let mut source = Buf::new("version 6.00\n");
+        chunk(&mut source, b"COREMESH", 1, &coremesh_v1());
+        let mut lods = Buf::default();
+        lods.u16(2).u8(1).u32(3).u32(0).u32(2).u32(3);
+        chunk(&mut source, b"LODS\0\0\0\0", 1, &lods.0);
+        let (m, levels) = parse_for_upload(&source.0).unwrap();
+        assert_eq!((m.positions.len(), levels.face_offsets), (9, vec![0, 2, 3]));
+        for (kind, version) in [(b"LODS\0\0\0\0", 1), (b"SKINNING", 2), (b"SKINNING", 1), (b"FACS\0\0\0\0", 1)] {
+            let mut invalid = Buf(source.0.clone());
+            chunk(&mut invalid, kind, version, &[]);
+            assert!(parse_for_upload(&invalid.0).is_err());
+        }
+    }
+
+    #[test]
     fn v6_coremesh_with_lods() {
         let bytes = v6_bytes();
         let m = parse(&bytes).unwrap();
@@ -2324,6 +2440,60 @@ pub fn parse_facs_block(b: &[u8]) -> Option<Facs> {
     Some(Facs { bones, controls, mats, cols, two, three })
 }
 
+/// Encodes a `Facs` rig into the binary FACS block format shared by v5.00
+/// trailing FACS blocks and v6/v7 `FACS` chunks (uncompressed f32 matrices,
+/// version 1).
+pub fn encode_facs_block(f: &Facs) -> Vec<u8> {
+    let mut bone_names = Vec::new();
+    for b in &f.bones {
+        bone_names.extend_from_slice(b.as_bytes());
+        bone_names.push(0);
+    }
+    let mut control_names = Vec::new();
+    for c in &f.controls {
+        control_names.extend_from_slice(c.as_bytes());
+        control_names.push(0);
+    }
+    let rows = f.bones.len();
+    let cols = f.cols;
+    let n = rows * cols;
+    let mut quant = Vec::with_capacity(6 * (10 + n * 4));
+    for m in &f.mats {
+        quant.extend_from_slice(&1u16.to_le_bytes());
+        quant.extend_from_slice(&(rows as u32).to_le_bytes());
+        quant.extend_from_slice(&(cols as u32).to_le_bytes());
+        for i in 0..n {
+            let v = m.get(i).copied().unwrap_or(0.0);
+            quant.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut two_bytes = Vec::with_capacity(f.two.len() * 4);
+    for pair in &f.two {
+        two_bytes.extend_from_slice(&pair[0].to_le_bytes());
+        two_bytes.extend_from_slice(&pair[1].to_le_bytes());
+    }
+    let mut three_bytes = Vec::with_capacity(f.three.len() * 6);
+    for triple in &f.three {
+        three_bytes.extend_from_slice(&triple[0].to_le_bytes());
+        three_bytes.extend_from_slice(&triple[1].to_le_bytes());
+        three_bytes.extend_from_slice(&triple[2].to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(
+        24 + bone_names.len() + control_names.len() + quant.len() + two_bytes.len() + three_bytes.len(),
+    );
+    out.extend_from_slice(&(bone_names.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(control_names.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(quant.len() as u64).to_le_bytes());
+    out.extend_from_slice(&(two_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(three_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&bone_names);
+    out.extend_from_slice(&control_names);
+    out.extend_from_slice(&quant);
+    out.extend_from_slice(&two_bytes);
+    out.extend_from_slice(&three_bytes);
+    out
+}
+
 /// The FACS rig of a mesh file, if it has one.
 pub fn parse_mesh_facs(bytes: &[u8]) -> Option<Facs> {
     let owned;
@@ -2470,6 +2640,14 @@ mod facs_tests {
     }
 
     #[test]
+    fn encode_facs_block_round_trips() {
+        let orig = parse_facs_block(&block()).unwrap();
+        let encoded = encode_facs_block(&orig);
+        let decoded = parse_facs_block(&encoded).unwrap();
+        assert_eq!(decoded, orig);
+    }
+
+    #[test]
     fn union_mesh_ignores_orphan_csgk_key_and_resolves_csg_dictionary() {
         use rbx_dom_weak::{InstanceBuilder, WeakDom};
         let key = b"CSGK62b5db54ca4f52fce1ca958f91edfb5c".to_vec();
@@ -2528,23 +2706,118 @@ mod facs_tests {
         let fallback = union_mesh(&doc3, u3r).expect("AssetId fallback");
         assert_eq!(fallback.id, "rbxassetid://123456");
     }
+    #[test]
+    fn apply_smoothing_angle_dihedral_creases_and_angle_weighting() {
+        // 1. Unit cube (12 tris, 90-degree edges): crisp at 45 deg, smoothed at 95 deg.
+        let cube_tris = [
+            // +Y face
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 1.0)),
+            (Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 1.0, 0.0)),
+            // +X face
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 1.0)),
+            (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 0.0, 1.0)),
+        ];
+        let mut positions = Vec::new();
+        for (a, b, c) in cube_tris {
+            positions.extend_from_slice(&[a, b, c]);
+        }
+        let make_mesh = |pos: &[Vec3]| MeshData {
+            positions: pos.to_vec(),
+            normals: vec![Vec3::Y; pos.len()],
+            uvs: vec![Vec2::ZERO; pos.len()],
+            colors: Vec::new(),
+            colors_tint: false,
+            projection_tags: Vec::new(),
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            skin: None,
+        };
+        let mut crisp = make_mesh(&positions);
+        apply_smoothing_angle(&mut crisp, 45.0);
+        // +Y face keeps pure +Y normal; +X face keeps pure +X normal.
+        assert!((crisp.normals[0] - Vec3::Y).length() < 1e-4, "{:?}", crisp.normals[0]);
+        assert!((crisp.normals[6] - Vec3::X).length() < 1e-4, "{:?}", crisp.normals[6]);
+
+        let mut smooth = make_mesh(&positions);
+        apply_smoothing_angle(&mut smooth, 95.0);
+        // Shared corner (1, 1, 0) blends +Y and +X equally (90 deg corner angle on each face).
+        let n_shared = smooth.normals[5];
+        let expected = (Vec3::Y + Vec3::X).normalize();
+        assert!((n_shared - expected).length() < 1e-4, "got {n_shared:?}, want {expected:?}");
+
+        // 2. Angle-weighting invariance: splitting the +Y face into a fan of 4 thin slivers
+        // at corner (1,1,0) must still yield the exact same 45-deg bisector with +X!
+        let mut fan_pos = Vec::new();
+        let p0 = Vec3::new(1.0, 1.0, 0.0);
+        let ring = [
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.3),
+            Vec3::new(0.0, 1.0, 0.7),
+            Vec3::new(0.0, 1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+        ];
+        for w in ring.windows(2) {
+            fan_pos.extend_from_slice(&[p0, w[0], w[1]]);
+        }
+        // Single +X triangle meeting at edge (p0, (1,1,1)) with 90-deg corner angle at p0.
+        fan_pos.extend_from_slice(&[p0, Vec3::new(1.0, 1.0, 1.0), Vec3::new(1.0, 0.0, 0.0)]);
+        let mut fan_mesh = make_mesh(&fan_pos);
+        apply_smoothing_angle(&mut fan_mesh, 95.0);
+        assert!(
+            (fan_mesh.normals[0] - expected).length() < 1e-3,
+            "sliver fan skewed normal: {:?} vs {:?}",
+            fan_mesh.normals[0],
+            expected
+        );
+
+        // 3. Pinch vertex: two faces touching ONLY at a single vertex (no shared edge)
+        // must NOT smooth across the pinch even when their face normals are within angle.
+        let mut pinch_pos = Vec::new();
+        // Face A in XY plane with normal +Z, corner at origin
+        pinch_pos.extend_from_slice(&[Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)]);
+        // Face B tilted 20 deg from +Z, touching ONLY at origin (negative quadrant)
+        let tilt = Vec3::new(-1.0, 0.0, 0.36).normalize();
+        pinch_pos.extend_from_slice(&[Vec3::ZERO, tilt, Vec3::new(0.0, -1.0, 0.0)]);
+        let mut pinch = make_mesh(&pinch_pos);
+        apply_smoothing_angle(&mut pinch, 45.0);
+        assert!(
+            (pinch.normals[0] - Vec3::Z).length() < 1e-4,
+            "pinch vertex bled normal: {:?}",
+            pinch.normals[0]
+        );
+    }
 }
 
 // ------------------------------------------------------------------ unions
 
-/// Recomputes per-corner normals on `mesh` by averaging geometric face normals
-/// of adjacent triangles sharing a vertex position whenever the angle between
-/// their face normals is at most `deg` degrees (Studio `PartOperation.SmoothingAngle`).
+/// Recomputes per-corner normals on `mesh` using dihedral-edge connected
+/// smoothing groups with interior corner-angle weighting (invariant to BSP
+/// sliver/T-junction fan density and immune to pinch-vertex normal bleeding).
 pub fn apply_smoothing_angle(mesh: &mut MeshData, deg: f32) {
     let deg = deg.clamp(0.0, 180.0);
-    if deg <= 0.0 || mesh.positions.len() < 3 {
+    if mesh.positions.len() < 3 {
         return;
     }
     let tri_count = mesh.positions.len() / 3;
-    let cos_thresh = deg.to_radians().cos();
-    let mut face_nrm = Vec::with_capacity(tri_count);
-    let mut buckets: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
-        std::collections::HashMap::with_capacity(mesh.positions.len());
+    if mesh.normals.len() != mesh.positions.len() {
+        mesh.normals.resize(mesh.positions.len(), Vec3::Y);
+    }
+    if deg <= 1e-3 {
+        for t in 0..tri_count {
+            let a = mesh.positions[t * 3];
+            let b = mesh.positions[t * 3 + 1];
+            let c = mesh.positions[t * 3 + 2];
+            let n = (b - a).cross(c - a).normalize_or_zero();
+            if n.length_squared() >= 1e-12 {
+                mesh.normals[t * 3] = n;
+                mesh.normals[t * 3 + 1] = n;
+                mesh.normals[t * 3 + 2] = n;
+            }
+        }
+        return;
+    }
+
+    let cos_thresh = deg.to_radians().cos() - 1e-5;
     let key = |p: Vec3| -> (i64, i64, i64) {
         (
             (p.x as f64 * 1e4).round() as i64,
@@ -2552,39 +2825,145 @@ pub fn apply_smoothing_angle(mesh: &mut MeshData, deg: f32) {
             (p.z as f64 * 1e4).round() as i64,
         )
     };
+
+    // Assign quantized position IDs for connectivity only (preserving exact float coords).
+    let mut pos_map: std::collections::HashMap<(i64, i64, i64), u32> =
+        std::collections::HashMap::with_capacity(mesh.positions.len());
+    let mut corner_pid = Vec::with_capacity(tri_count * 3);
+    let mut pos_tris: Vec<Vec<(usize, u8)>> = Vec::new();
+    let mut face_nrm = Vec::with_capacity(tri_count);
+    let mut corner_ang = Vec::with_capacity(tri_count);
+    let mut edges: std::collections::HashMap<(u32, u32), Vec<usize>> =
+        std::collections::HashMap::with_capacity(tri_count * 3);
+
     for t in 0..tri_count {
-        let a = mesh.positions[t * 3];
-        let b = mesh.positions[t * 3 + 1];
-        let c = mesh.positions[t * 3 + 2];
-        let n = (b - a).cross(c - a).normalize_or_zero();
+        let p = [mesh.positions[t * 3], mesh.positions[t * 3 + 1], mesh.positions[t * 3 + 2]];
+        let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
         face_nrm.push(n);
+
+        // Interior corner angles via atan2(|u x v|, u . v) in f64.
+        let mut ang = [0.0f32; 3];
         for k in 0..3 {
-            buckets.entry(key(mesh.positions[t * 3 + k])).or_default().push(t);
+            let u = (p[(k + 1) % 3] - p[k]).as_dvec3();
+            let v = (p[(k + 2) % 3] - p[k]).as_dvec3();
+            let a = u.cross(v).length().atan2(u.dot(v));
+            ang[k] = if a.is_finite() && a > 0.0 { a as f32 } else { 0.0 };
+        }
+        corner_ang.push(ang);
+
+        let mut pids = [0u32; 3];
+        for k in 0..3 {
+            let id = *pos_map.entry(key(p[k])).or_insert_with(|| {
+                let next = pos_tris.len() as u32;
+                pos_tris.push(Vec::new());
+                next
+            });
+            pids[k] = id;
+            corner_pid.push(id);
+            pos_tris[id as usize].push((t, k as u8));
+        }
+        if n.length_squared() >= 1e-12 {
+            for k in 0..3 {
+                let u = pids[k];
+                let v = pids[(k + 1) % 3];
+                if u != v {
+                    let e = if u < v { (u, v) } else { (v, u) };
+                    edges.entry(e).or_default().push(t);
+                }
+            }
         }
     }
-    if mesh.normals.len() != mesh.positions.len() {
-        mesh.normals.resize(mesh.positions.len(), Vec3::Y);
-    }
-    for t in 0..tri_count {
-        let nt = face_nrm[t];
-        if nt.length_squared() < 1e-12 {
+
+    // For each unique position, partition incident triangles into dihedral-smooth
+    // connected components traversing only shared incident edges within `deg`.
+    let mut visited: Vec<bool> = Vec::new();
+    let mut queue: Vec<usize> = Vec::new();
+    let mut comp: Vec<usize> = Vec::new();
+
+    for (pid_u, incident) in pos_tris.iter().enumerate() {
+        let pid = pid_u as u32;
+        if incident.is_empty() {
             continue;
         }
-        for k in 0..3 {
-            let idx = t * 3 + k;
-            let mut sum = nt;
-            if let Some(tris) = buckets.get(&key(mesh.positions[idx])) {
-                for &u in tris {
-                    if u == t {
+        if incident.len() == 1 {
+            let (t, k) = incident[0];
+            let nt = face_nrm[t];
+            if nt.length_squared() >= 1e-12 {
+                mesh.normals[t * 3 + k as usize] = nt;
+            }
+            continue;
+        }
+        visited.clear();
+        visited.resize(incident.len(), false);
+
+        for start in 0..incident.len() {
+            if visited[start] {
+                continue;
+            }
+            visited[start] = true;
+            let (t0, _) = incident[start];
+            let n0 = face_nrm[t0];
+            if n0.length_squared() < 1e-12 {
+                continue;
+            }
+            queue.clear();
+            comp.clear();
+            queue.push(start);
+            comp.push(start);
+
+            let mut qi = 0;
+            while qi < queue.len() {
+                let cur_idx = queue[qi];
+                qi += 1;
+                let (ct, ck) = incident[cur_idx];
+                let nc = face_nrm[ct];
+                let base = ct * 3;
+                let other_a = corner_pid[base + ((ck as usize + 1) % 3)];
+                let other_b = corner_pid[base + ((ck as usize + 2) % 3)];
+
+                for other in [other_a, other_b] {
+                    if other == pid {
                         continue;
                     }
-                    let nu = face_nrm[u];
-                    if nu.length_squared() >= 1e-12 && nt.dot(nu) >= cos_thresh {
-                        sum += nu;
+                    let e = if pid < other { (pid, other) } else { (other, pid) };
+                    let Some(adj) = edges.get(&e) else { continue };
+                    for &nt_idx in adj {
+                        if nt_idx == ct {
+                            continue;
+                        }
+                        let nn = face_nrm[nt_idx];
+                        if nn.length_squared() < 1e-12 || nc.dot(nn) < cos_thresh {
+                            continue;
+                        }
+                        for (j, &(it, _)) in incident.iter().enumerate() {
+                            if it == nt_idx && !visited[j] {
+                                visited[j] = true;
+                                queue.push(j);
+                                comp.push(j);
+                            }
+                        }
                     }
                 }
             }
-            mesh.normals[idx] = sum.normalize_or(nt);
+
+            let mut weighted = Vec3::ZERO;
+            let mut fallback = Vec3::ZERO;
+            for &idx in &comp {
+                let (t, k) = incident[idx];
+                let nt = face_nrm[t];
+                let w = corner_ang[t][k as usize];
+                weighted += nt * w;
+                fallback += nt;
+            }
+            let avg = if weighted.length_squared() >= 1e-12 {
+                weighted.normalize()
+            } else {
+                fallback.normalize_or(n0)
+            };
+            for &idx in &comp {
+                let (t, k) = incident[idx];
+                mesh.normals[t * 3 + k as usize] = avg;
+            }
         }
     }
 }

@@ -633,10 +633,10 @@ impl Editor {
                 let _ = handle.join();
             }
         }
-        let Some((dom, roots, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
+        let Some((snapshot, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
             return;
         };
-        if let Ok(updated_meta) = write_autosave_snapshot(&dom, &roots, meta, &data_path, &m_path) {
+        if let Ok(updated_meta) = write_autosave_save_snapshot(snapshot, meta, &data_path, &m_path) {
             self.autosave.tracked_doc_id = Some(doc_id);
             self.autosave.last_autosaved_rev = Some(doc_rev);
             self.autosave.last_autosave_at = Some(Instant::now());
@@ -649,9 +649,9 @@ impl Editor {
     #[cfg(not(target_arch = "wasm32"))]
     fn prepare_autosave_snapshot(
         &mut self,
-    ) -> Option<(rbx_dom_weak::WeakDom, Vec<rbx_dom_weak::types::Ref>, RecoveryMeta, PathBuf, PathBuf)> {
+    ) -> Option<(rustudio_core::doc::SaveSnapshot, RecoveryMeta, PathBuf, PathBuf)> {
         self.game.sync_camera_to_doc();
-        let (dom, roots) = self.with_restored_anim_pose(|ed| ed.game.doc.save_snapshot());
+        let snapshot = self.with_restored_anim_pose(|ed| ed.game.doc.save_snapshot_async());
         let doc = &self.game.doc;
         let now_unix = now_unix_secs();
         let pid = std::process::id();
@@ -679,7 +679,8 @@ impl Editor {
             }
         };
 
-        let instance_count = dom.descendants().count();
+        // `instance_count` is computed on the autosave worker from `snapshot`
+        // so the UI thread never walks the DOM.
         let meta = RecoveryMeta {
             version: META_VERSION,
             id: id.clone(),
@@ -692,20 +693,20 @@ impl Editor {
             project_file: self.project.as_ref().map(|p| p.file.clone()),
             saved_at_unix: now_unix,
             revision: doc.revision,
-            instance_count,
+            instance_count: 0,
             byte_size: 0,
             dismissed: false,
         };
         let data_path = self.autosave.root.join(&file_name);
         let m_path = meta_path(&self.autosave.root, &id);
-        Some((dom, roots, meta, data_path, m_path))
+        Some((snapshot, meta, data_path, m_path))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn start_autosave_job(&mut self) {
         let doc_id = self.game.doc.id;
         let revision = self.game.doc.revision;
-        let Some((dom, roots, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
+        let Some((snapshot, meta, data_path, m_path)) = self.prepare_autosave_snapshot() else {
             return;
         };
         let entry_id = meta.id.clone();
@@ -715,7 +716,7 @@ impl Editor {
         let spawned = std::thread::Builder::new()
             .name("rustudio-autosave".into())
             .spawn(move || {
-                let res = write_autosave_snapshot(&dom, &roots, meta.clone(), &dp_clone, &mp_clone);
+                let res = write_autosave_save_snapshot(snapshot, meta.clone(), &dp_clone, &mp_clone);
                 let outcome = match res {
                     Ok(updated_meta) => JobOutcome {
                         doc_id,
@@ -1705,22 +1706,54 @@ fn now_unix_secs() -> u64 {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn write_autosave_snapshot(
-    dom: &rbx_dom_weak::WeakDom,
-    roots: &[rbx_dom_weak::types::Ref],
+pub fn write_autosave_save_snapshot(
+    snapshot: rustudio_core::doc::SaveSnapshot,
     mut meta: RecoveryMeta,
     data_path: &Path,
     m_path: &Path,
 ) -> Result<RecoveryMeta, String> {
+    meta.instance_count = snapshot.instance_count();
+    let bytes = {
+        let (dom, roots) = snapshot.into_materialized();
+        // Release the snapshot before blocking on disk I/O.
+        encode_recovery(&dom, &roots)?
+    };
+    write_autosave_bytes(&bytes, meta, data_path, m_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_autosave_snapshot(
+    dom: &rbx_dom_weak::WeakDom,
+    roots: &[rbx_dom_weak::types::Ref],
+    meta: RecoveryMeta,
+    data_path: &Path,
+    m_path: &Path,
+) -> Result<RecoveryMeta, String> {
+    let bytes = encode_recovery(dom, roots)?;
+    write_autosave_bytes(&bytes, meta, data_path, m_path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_recovery(dom: &rbx_dom_weak::WeakDom, roots: &[rbx_dom_weak::types::Ref]) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
-    rustudio_core::doc::binary_to_writer(&mut bytes, dom, roots)
+    rustudio_core::doc::local_to_writer(dom, roots, false, &mut bytes)
         .map_err(|e| format!("encode error: {e}"))?;
+    Ok(bytes)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_autosave_bytes(
+    bytes: &[u8],
+    mut meta: RecoveryMeta,
+    data_path: &Path,
+    m_path: &Path,
+) -> Result<RecoveryMeta, String> {
     meta.byte_size = bytes.len() as u64;
     meta.saved_at_unix = now_unix_secs();
 
     // Commit the data file FIRST, then the metadata sidecar, so a power failure
     // never leaves metadata referencing a missing/unwritten recovery file.
-    atomic_write_file(data_path, &bytes)?;
+    atomic_write_file(data_path, bytes)?;
     let meta_bytes = serde_json::to_vec_pretty(&meta)
         .map_err(|e| format!("serialize metadata: {e}"))?;
     atomic_write_file(m_path, &meta_bytes)?;
@@ -1728,7 +1761,7 @@ pub fn write_autosave_snapshot(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
 
     let parent = path

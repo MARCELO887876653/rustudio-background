@@ -251,7 +251,15 @@ pub fn show_dopesheet(
                 });
                 if let Some(tip) = hovered_tip {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                    sheet_resp.clone().on_hover_text(tip);
+                    egui::Tooltip::always_open(
+                        ui.ctx().clone(),
+                        ui.layer_id(),
+                        egui::Id::new("dope_kf_tooltip"),
+                        egui::PopupAnchor::Pointer,
+                    )
+                    .show(|ui| {
+                        ui.label(tip);
+                    });
                 }
             }
         }
@@ -1132,16 +1140,7 @@ fn show_timeline_context_menu(
                 state.right_click_context.instance_name.clone(),
                 state.right_click_context.path.clone(),
             ) {
-                let track_type = state
-                    .animation_data
-                    .as_ref()
-                    .and_then(|d| d.get_track(&inst, &path))
-                    .map(|t| t.track_type)
-                    .unwrap_or(crate::anim_editor::model::TrackType::CFrame);
-                let val = KeyframeValue::default_for(track_type);
-                crate::anim_editor::ops::value_changed(
-                    state, &inst, &path, track_type, ctx_tick, val, true,
-                );
+                crate::anim_editor::ops::split_track_at_tick(state, &inst, &path, ctx_tick);
                 action = DopeSheetAction::KeyframesModified;
             }
             ui.close();
