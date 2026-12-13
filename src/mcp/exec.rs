@@ -362,6 +362,8 @@ impl Editor {
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
             "loading": self.place_loading(),
+            "play_state": super::play_lifecycle::phase(self.game.play.is_some(), self.game.is_play_starting()),
+            "play_starting": self.game.is_play_starting(),
             "unsaved_changes": doc.dirty(),
             "can_undo": doc.can_undo(),
             "instances": doc.dom.descendants().count(),
@@ -1483,10 +1485,12 @@ impl Editor {
 
     fn mcp_play(&mut self, a: &J) -> R<Step> {
         use crate::studio_ui::RunType;
-        if self.game.play.is_some() {
-            return Err(format!("Already running ({}); call stop first", self.mcp_mode()));
-        }
-        let t = match s(a, "mode").unwrap_or("play") {
+        // Do not queue an MCP request for a different, still-loading document.
+        // The caller can retry after session_info reports loading=false.
+        super::play_lifecycle::may_start(self.game.play.is_some(),
+            self.game.is_play_starting(), self.place_loading())?;
+        let requested_mode = s(a, "mode").unwrap_or("play");
+        let t = match requested_mode {
             "play" => RunType::Test,
             "run" => RunType::Run,
             "server_clients" => {
@@ -1501,24 +1505,48 @@ impl Editor {
         if self.app_suspended && !matches!(t, RunType::Test) {
             return Err("Background Playtest start is limited to mode \"play\" with one local client; server-only Run requires the foreground.".into());
         }
+        if !t.available() {
+            return Err("Requested Play mode is unavailable.".into());
+        }
         self.start_run(t);
-        Ok(Step::Wait(Op::Play { want: true }, Duration::from_secs(120)))
+        let phase = super::play_lifecycle::phase(
+            self.game.play.is_some(), self.game.is_play_starting());
+        if phase == "edit" {
+            return Err("Play did not start; inspect read_output for startup errors.".into());
+        }
+        // The worker may still be loading scripts/assets. Acknowledge now;
+        // play_status is the authoritative readiness check.
+        let mut st = self.mcp_play_state();
+        st["accepted"] = json!(true);
+        st["requested_mode"] = json!(requested_mode);
+        Ok(Step::Done(ToolResult::json(&st)))
     }
 
     fn mcp_stop(&mut self) -> R<Step> {
+        if self.game.is_play_starting() {
+            self.game.cancel_play_start();
+            let mut st = self.mcp_play_state();
+            st["cancelled_startup"] = json!(true);
+            return Ok(Step::Done(ToolResult::json(&st)));
+        }
         if self.game.play.is_none() {
             return Ok(Step::Done(ToolResult::text("Not playing")));
         }
         // As the Stop button: BindToClose callbacks get up to the shutdown
         // deadline (30 s) before the session ends.
         self.request_stop();
-        Ok(Step::Wait(Op::Play { want: false }, Duration::from_secs(90)))
+        Ok(Step::Wait(Op::StopPlay, Duration::from_secs(90)))
     }
 
     fn mcp_play_state(&self) -> J {
+        let playing = self.game.play.is_some();
+        let starting = self.game.is_play_starting();
         json!({
             "mode": self.mcp_mode(),
             "datamodel": self.mcp_datamodel(),
+            "state": super::play_lifecycle::phase(playing, starting),
+            "starting": starting,
+            "started": playing,
             "sides": self.game.play_sides().iter().map(|s| format!("{s:?}").to_lowercase()).collect::<Vec<_>>(),
         })
     }
@@ -2662,9 +2690,8 @@ impl Editor {
             Op::Shot { save, requested, settled, asked, readback, .. } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
             }
-            Op::Play { want } => {
-                let playing = self.game.play.is_some();
-                if playing == *want && (!*want || !self.place_loading()) {
+            Op::StopPlay => {
+                if self.game.play.is_none() && !self.game.is_play_starting() {
                     let mut st = self.mcp_play_state();
                     st["output_errors"] = json!(self.mcp.output.lines.iter().rev().take(200).filter(|l| l.kind == "error").map(|l| l.text.clone()).take(10).collect::<Vec<_>>());
                     return Some(ToolResult::json(&st));
@@ -2931,8 +2958,7 @@ impl Editor {
             } else {
                 "The screenshot didn't come back"
             }),
-            Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
-            Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
+            Op::StopPlay => ToolResult::error("Play didn't stop within 90 seconds"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
             Op::TcWait { out_from, .. } => {

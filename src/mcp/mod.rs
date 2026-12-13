@@ -27,6 +27,7 @@
 pub mod bridge;
 mod bee;
 mod exec;
+mod play_lifecycle;
 #[cfg(any(target_os = "android", test))]
 mod background_session;
 #[cfg(any(target_os = "android", test))]
@@ -274,7 +275,7 @@ pub(crate) enum Op {
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
-    Play { want: bool },
+    StopPlay,
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },

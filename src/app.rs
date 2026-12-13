@@ -5832,7 +5832,7 @@ impl RustudioApp {
         {
             return None;
         }
-        if ed.game.play.is_some() {
+        if ed.game.play.is_some() || ed.game.is_play_starting() {
             Some(HIDDEN_PLAY_INTERVAL)
         } else {
             ed.live_session_open().then_some(HIDDEN_LIVE_INTERVAL)
@@ -5853,6 +5853,8 @@ impl RustudioApp {
             ed.last_frame = now;
             ed.game.poll_assets();
             ed.flush_output_changes();
+            // The async Play worker needs polling even when no UI frame is drawn.
+            ed.poll_play_start();
             if ed.game.play.is_some() {
                 #[cfg(target_os = "android")]
                 if ed.app_suspended && rustudio_core::platform::low_memory() {
