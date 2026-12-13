@@ -24,6 +24,111 @@ pub mod web_dom;
 use rustudio_engine::runtime;
 use rustudio_engine::theme;
 
+/// Frame-keyed temp flag in `egui::Context::data` set whenever Rustudio renders
+/// its own script-editor bottom toolbar above the soft keyboard (so iOS/iPadOS
+/// hides its native `inputAccessoryView` / `inputAssistantItem`).
+pub(crate) const SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY: &str = "script_custom_accessory_frame";
+
+/// Frame-keyed temp flag in `egui::Context::data` set whenever the Script Editor
+/// intentionally suppresses the soft keyboard while keeping focus & selection
+/// (e.g. Text Select mode or immediately after turning Text Select mode off).
+pub(crate) const SCRIPT_IME_SUPPRESSED_FRAME_KEY: &str = "script_ime_suppressed_frame";
+
+/// Splits a script editor's available rect into `(editor_rect, toolbar_rect)`
+/// so the unified script quick-action bar (`Undo/Redo + Tab/()/{}/""/=/:/local/end
+/// + All/Copy/Cut/Paste + Keyboard toggle`) docks flush at the bottom right
+/// above the soft keyboard on phones and tablets in both portrait and landscape.
+pub(crate) fn script_bottom_toolbar_split(avail: egui::Rect) -> (egui::Rect, egui::Rect) {
+    let target_h = 44.0_f32;
+    let toolbar_h = if avail.height() < 130.0 {
+        (avail.height() * 0.34).clamp(32.0, target_h)
+    } else {
+        target_h
+    };
+    // In landscape a tall IME can leave less than 44 + 32 points. Keep
+    // the clipboard actions accessible, even during keyboard animation.
+    let sep_y = (avail.max.y - toolbar_h).max(avail.min.y);
+    let editor_rect = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x, sep_y));
+    let toolbar_rect = egui::Rect::from_min_max(egui::pos2(avail.min.x, sep_y), avail.max);
+    (editor_rect, toolbar_rect)
+}
+
+fn clipboard_bar_fits(rect: egui::Rect) -> bool {
+    rect.min.y + 38.0 <= rect.max.y - 38.0
+}
+
+/// Tracks concurrent two-finger select + scroll in touch Text Select mode:
+/// Finger 1 anchors/drags the text selection inside `code_rect`, while Finger 2
+/// scrolls the code viewport (including repeated lift/re-touch ratchet scrolls).
+#[derive(Default, Clone, Debug)]
+struct TouchSelectScrollState {
+    select_touch: Option<(egui::TouchId, egui::Pos2)>,
+    scroll_touch: Option<(egui::TouchId, egui::Pos2)>,
+}
+
+impl TouchSelectScrollState {
+    fn reset(&mut self) {
+        self.select_touch = None;
+        self.scroll_touch = None;
+    }
+
+    fn update(
+        &mut self,
+        touch_events: &[(egui::TouchId, egui::TouchPhase, egui::Pos2)],
+        any_touches: bool,
+        code_rect: egui::Rect,
+        scroll_start_rect: egui::Rect,
+        on_overlay: impl Fn(egui::Pos2) -> bool,
+    ) -> (egui::Vec2, Option<egui::Pos2>) {
+        if touch_events.is_empty() {
+            if !any_touches {
+                self.reset();
+            }
+            return (egui::Vec2::ZERO, self.select_touch.map(|(_, p)| p));
+        }
+
+        let mut scroll_delta = egui::Vec2::ZERO;
+        for &(id, phase, pos) in touch_events {
+            match phase {
+                egui::TouchPhase::Start => {
+                    if self.select_touch.is_none()
+                        && self.scroll_touch.is_none_or(|(scid, _)| scid != id)
+                    {
+                        if code_rect.contains(pos) && !on_overlay(pos) {
+                            self.select_touch = Some((id, pos));
+                        }
+                    } else if self.select_touch.is_some_and(|(sid, _)| sid != id)
+                        && self.scroll_touch.is_none()
+                    {
+                        if scroll_start_rect.contains(pos) && !on_overlay(pos) {
+                            self.scroll_touch = Some((id, pos));
+                        }
+                    }
+                }
+                egui::TouchPhase::Move => {
+                    if self.select_touch.is_some_and(|(sid, _)| sid == id) {
+                        self.select_touch = Some((id, pos));
+                    } else if let Some((scid, last)) = self.scroll_touch {
+                        if scid == id {
+                            scroll_delta += pos - last;
+                            self.scroll_touch = Some((id, pos));
+                        }
+                    }
+                }
+                egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                    if self.select_touch.is_some_and(|(sid, _)| sid == id) {
+                        self.select_touch = None;
+                    }
+                    if self.scroll_touch.is_some_and(|(scid, _)| scid == id) {
+                        self.scroll_touch = None;
+                    }
+                }
+            }
+        }
+        (scroll_delta, self.select_touch.map(|(_, p)| p))
+    }
+}
+
 const KEYWORDS: &[&str] = &[
     "and", "break", "continue", "do", "else", "elseif", "end", "for",
     "function", "if", "in", "local", "not", "or", "repeat", "return", "then",
@@ -1660,8 +1765,10 @@ pub struct ScriptBuf {
     diff_sig: Option<(usize, usize)>,
     pub(crate) last_cursor: (usize, usize),
     last_scroll_y: f32,
+    last_content_size: egui::Vec2,
     last_code_height: f32,
     pending_scroll_y: Option<f32>,
+    touch_select_scroll: TouchSelectScrollState,
     cached_galley: Option<(u64, Arc<egui::Galley>)>,
     cached_gutter: Option<(u64, Arc<egui::Galley>)>,
     /// Cached line-start offsets & 64-line chunk multiline lexical states for large scripts.
@@ -1781,6 +1888,10 @@ pub enum ScriptMobileAction<'a> {
 }
 
 impl Editor {
+    pub(crate) fn uses_script_dom(&self) -> bool {
+        web_dom::is_enabled() && self.ui.addon_host.allows_dom_editor()
+    }
+
     /// Returns the script that should handle top-level `Edit` menu commands
     /// (`Cut` / `Copy` / `Paste` / `Select All` / `Undo` / `Redo`) when a script
     /// editor is visible on screen and was the last focused surface.
@@ -1791,7 +1902,7 @@ impl Editor {
             return None;
         }
         self.game.doc.dom.get_by_ref(drawn_r)?;
-        if web_dom::is_enabled() && web_dom::active_script() == Some(drawn_r) {
+        if self.uses_script_dom() && web_dom::active_script() == Some(drawn_r) {
             return Some(drawn_r);
         }
         if let Some(focused_id) = ctx.memory(|m| m.focused()) {
@@ -1802,7 +1913,7 @@ impl Editor {
 
     /// Lightweight check for `action_state` (no `egui::Context` needed).
     pub fn has_active_edit_script(&self) -> bool {
-        if web_dom::is_enabled() {
+        if self.uses_script_dom() {
             if let Some(r) = web_dom::active_script() {
                 if self.scripts.last_drawn.is_some_and(|(dr, _)| dr == r)
                     && self.game.doc.dom.get_by_ref(r).is_some()
@@ -1885,7 +1996,7 @@ impl Editor {
     /// Returns `(can_undo, can_redo)` for the given script's local text undo stack
     /// (completely isolated from the global scene/document undo stack).
     pub fn script_undo_redo_state(&self, ctx: &egui::Context, r: Ref) -> (bool, bool) {
-        if web_dom::is_enabled() && web_dom::active_script() == Some(r) {
+        if self.uses_script_dom() && web_dom::active_script() == Some(r) {
             return (true, true);
         }
         let Some(buf) = self.scripts.bufs.get(&r) else {
@@ -1905,6 +2016,14 @@ impl Editor {
         (undoer.has_undo(&current), undoer.has_redo(&current))
     }
 
+    /// Returns `true` if `r`'s script `TextEdit` currently holds a non-empty selection range.
+    pub fn script_has_selection(&self, ctx: &egui::Context, r: Ref) -> bool {
+        let editor_id = egui::Id::new(("script_text", r));
+        egui::TextEdit::load_state(ctx, editor_id)
+            .and_then(|st| st.cursor.char_range())
+            .is_some_and(|cr| cr.primary.index.0 != cr.secondary.index.0)
+    }
+
     /// Touch-friendly Undo / Redo / Select All / Copy / Cut / Paste / snippet insert
     /// that operates strictly on the active script's `TextEditState` without touching
     /// the global scene undo stack or dropping cursor focus.
@@ -1919,6 +2038,7 @@ impl Editor {
             _ => String::new(),
         };
         let editor_id = egui::Id::new(("script_text", r));
+        let web_dom_active = self.uses_script_dom() && web_dom::active_script() == Some(r);
         let buf = self.scripts.bufs.entry(r).or_insert_with(|| ScriptBuf {
             text: source.clone(),
             analysis: analysis::AnalysisResult::default(),
@@ -1946,8 +2066,10 @@ impl Editor {
             diff_sig: None,
             last_cursor: (1, 1),
             last_scroll_y: 0.0,
+            last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
             multiline_index: None,
@@ -1971,7 +2093,6 @@ impl Editor {
             (a.min(b), a.max(b))
         };
 
-        let web_dom_active = web_dom::is_enabled() && web_dom::active_script() == Some(r);
         let dom_script_id = format!("{r:?}");
         if web_dom_active {
             match action {
@@ -2420,8 +2541,10 @@ impl Editor {
             diff_sig: None,
             last_cursor: (1, 1),
             last_scroll_y: 0.0,
+            last_content_size: egui::Vec2::ZERO,
             last_code_height: 0.0,
             pending_scroll_y: None,
+            touch_select_scroll: TouchSelectScrollState::default(),
             cached_galley: None,
             cached_gutter: None,
             multiline_index: None,
@@ -2433,9 +2556,10 @@ impl Editor {
             top_right_pill_rect: None,
         });
         let editor_id = egui::Id::new(("script_text", r));
-        let web_dom_mode = web_dom::is_enabled();
+        let web_dom_mode = self.uses_script_dom();
         let web_dom_active = web_dom_mode && !web_dom::is_occluded();
-        let web_dom_edited = if web_dom_mode {
+        // Drain edits queued just before an addon took over keyboard input.
+        let web_dom_edited = if web_dom_mode || web_dom::active_script() == Some(r) {
             web_dom::ensure_wakeup(ui.ctx());
             self.apply_web_dom_events(ui.ctx(), r, editor_id)
         } else {
@@ -2454,6 +2578,13 @@ impl Editor {
         let mut jump_range: Option<std::ops::Range<usize>> = None;
         let mut jump_target: Option<analysis::GotoTarget> = None;
         let focused = ui.ctx().memory(|m| m.has_focus(editor_id));
+        // The indent/pairs handler consumes Home, End and arrows and stores
+        // the new selection before TextEdit runs. Snapshot it before dispatch.
+        let before_cursor = egui::TextEdit::load_state(ui.ctx(), editor_id)
+            .and_then(|state| state.cursor.char_range()).map(|c| c.primary.index);
+        let keyboard_navigation = focused && ui.input(|i| i.events.iter().any(|ev| {
+            matches!(ev, egui::Event::Key { pressed: true, .. })
+        }));
         let dom_focused = web_dom_mode && web_dom::is_focused();
         // Undo/redo or a script change elsewhere: follow the document.
         if ((!focused && !dom_focused) || follow_live_source) && buf.text != source {
@@ -3093,7 +3224,7 @@ impl Editor {
         let desktop_touch_chrome = touch_editor && !rustudio_core::rustudio_settings::mobile_ui();
         let zoom = ui.ctx().zoom_factor().max(0.5);
         let ime_h_raw = crate::android_bridge::ime_height_dp(ui.ctx().pixels_per_point());
-        let ime_h = ime_h_raw / zoom;
+        let ime_h = crate::android_bridge::scale_ime_height_for_zoom(ime_h_raw, zoom);
         let screen_rect = ui.ctx().content_rect();
         let ime_visible_bottom = if ime_h > 0.0 {
             (screen_rect.bottom() - ime_h - 4.0).max(screen_rect.top() + 56.0)
@@ -3102,9 +3233,17 @@ impl Editor {
         };
         let mut full_avail = ui.available_rect_before_wrap();
         if ime_h > 0.0 {
-            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y + 40.0);
+            full_avail.max.y = full_avail.max.y.min(ime_visible_bottom).max(full_avail.min.y);
         }
-        let compact_mobile = mobile && full_avail.height() < 180.0;
+        let show_desktop_touch_bar = desktop_touch_chrome && !web_dom_mode && ime_h > 0.0;
+        let desktop_touch_bar_rect = if show_desktop_touch_bar {
+            let (ed_rect, bar_rect) = script_bottom_toolbar_split(full_avail);
+            full_avail = ed_rect;
+            Some(bar_rect)
+        } else {
+            None
+        };
+        let compact_mobile = (mobile || show_desktop_touch_bar) && full_avail.height() < 180.0;
         let footer_h = if compact_mobile { 0.0 } else { 22.0 };
         let problems_h = if !compact_mobile && buf.show_diags && !all_diags.is_empty() {
             140.0_f32.min((full_avail.height() - footer_h - 60.0).max(0.0))
@@ -3173,13 +3312,15 @@ impl Editor {
 
         // Ctrl+Scroll (over the script editor) and Ctrl+= / Ctrl+- / Ctrl+0 (when focused)
         // adjust the Script Editor font size instead of zooming the entire Studio window.
+        // Skip pinch-zoom while touch Text Select mode is active so selecting with one
+        // finger and scrolling with a second finger never rescales the editor font.
         let pointer_in_code = ui.input(|i| {
             i.pointer
                 .hover_pos()
                 .or_else(|| i.pointer.latest_pos())
                 .is_some_and(|p| code_rect.contains(p))
         });
-        if pointer_in_code {
+        if pointer_in_code && !(touch_editor && self.mobile_ui.script_touch_select) {
             let z = ui.input(|i| i.zoom_delta());
             if (z - 1.0).abs() > 1e-3 {
                 let steps = if z > 1.0 { 1.0 } else { -1.0 };
@@ -3214,6 +3355,7 @@ impl Editor {
         }
 
         let (content_h, viewport_h) = if web_dom_active {
+            buf.touch_select_scroll.reset();
             let _ = ui.allocate_rect(code_rect, egui::Sense::hover());
             buf.last_code_height = code_rect.height();
             (
@@ -3224,18 +3366,69 @@ impl Editor {
         let mut code_ui = ui.new_child(egui::UiBuilder::new().max_rect(code_rect));
         // Hide ScrollArea's duplicate native vertical bar; the unified right-edge
         // overview scrollbar (`paint_overview_ruler`) handles thumb dragging + ticks.
+        let scroll_salt = ("script_scroll", r);
+        let scroll_id = code_ui.make_persistent_id(scroll_salt);
         let mut scroll_area = egui::ScrollArea::both()
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .id_salt(("script_scroll", r));
+            .id_salt(scroll_salt);
         if touch_scroll_mode {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::ALL);
         } else if touch_editor {
             scroll_area = scroll_area.scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
         }
-        let active_scroll_y = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
+        // In touch Text Select mode, allow scrolling with a second finger while
+        // the first finger stays held down dragging/extending the selection.
+        let (two_finger_scroll, two_finger_select_pos) = if touch_editor
+            && self.mobile_ui.script_touch_select
+            && buf.color_picker.is_none()
+            && !buf.autocomplete.open
+        {
+            let (touch_events, any_touches) = code_ui.input(|i| {
+                let evs: Vec<(egui::TouchId, egui::TouchPhase, egui::Pos2)> = i
+                    .events
+                    .iter()
+                    .filter_map(|e| match *e {
+                        egui::Event::Touch { id, phase, pos, .. } => Some((id, phase, pos)),
+                        _ => None,
+                    })
+                    .collect();
+                (evs, i.any_touches())
+            });
+            let clip_ov = buf.touch_clipboard_rect;
+            let pill_ov = buf.top_right_pill_rect;
+            buf.touch_select_scroll.update(
+                &touch_events,
+                any_touches,
+                code_rect,
+                canvas_rect,
+                |p| clip_ov.is_some_and(|r| r.contains(p)) || pill_ov.is_some_and(|r| r.contains(p)),
+            )
+        } else {
+            buf.touch_select_scroll.reset();
+            (egui::Vec2::ZERO, None)
+        };
+        let mut active_scroll_y = buf.pending_scroll_y.unwrap_or(buf.last_scroll_y);
         if let Some(sy) = buf.pending_scroll_y.take() {
             scroll_area = scroll_area.vertical_scroll_offset(sy);
+        } else if two_finger_scroll != egui::Vec2::ZERO {
+            let cur_off = egui::scroll_area::State::load(code_ui.ctx(), scroll_id)
+                .map(|s| s.offset)
+                .unwrap_or(egui::vec2(0.0, buf.last_scroll_y));
+            let est_content_h = buf.last_content_size.y.max(total_lines as f32 * row_h);
+            let max_y = (est_content_h - code_rect.height()).max(0.0);
+            let next_y = (cur_off.y - two_finger_scroll.y).clamp(0.0, max_y);
+            let next_x = if wrap {
+                0.0
+            } else {
+                let max_x = (buf.last_content_size.x - code_rect.width()).max(0.0);
+                (cur_off.x - two_finger_scroll.x).clamp(0.0, max_x)
+            };
+            scroll_area = scroll_area
+                .vertical_scroll_offset(next_y)
+                .horizontal_scroll_offset(next_x);
+            active_scroll_y = next_y;
+            code_ui.ctx().request_repaint();
         }
         let scroll_out = scroll_area
             .show(&mut code_ui, |ui| {
@@ -3481,7 +3674,13 @@ impl Editor {
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
                         .desired_rows(lines.max(24))
-                        .lock_focus(true)
+                        // Keep focus until modal addons can handle Escape.
+                        .event_filter(egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: has_addon_key_handlers,
+                        })
                         .drag_to_select(if touch_editor { Some(self.mobile_ui.script_touch_select) } else { None })
                         .layouter(&mut layouter)
                         .show(ui);
@@ -3491,6 +3690,32 @@ impl Editor {
                     let mut effective_cursor_range = out.cursor_range;
                     if resp.has_focus() || resp.clicked() || resp.secondary_clicked() {
                         script_had_focus = true;
+                    }
+                    // Tapping inside the code in scroll mode or typing clears any
+                    // temporary IME suppression from disabling Text Select mode.
+                    if (touch_scroll_mode && resp.clicked()) || resp.changed() || indented || shortcut.text_changed {
+                        self.mobile_ui.script_ime_suppressed = false;
+                    }
+                    // When scrolling with a second finger while Finger 1 is held down
+                    // selecting, keep extending the selection primary cursor to Finger 1's
+                    // position over the scrolled code (even if Finger 1 stayed stationary).
+                    if two_finger_scroll != egui::Vec2::ZERO {
+                        if let Some(sel_pos) = two_finger_select_pos {
+                            let cursor_at_sel = out.galley.cursor_from_pos(sel_pos - out.galley_pos);
+                            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                                let next_cr = if let Some(mut cr) = st.cursor.char_range() {
+                                    cr.primary = cursor_at_sel;
+                                    cr
+                                } else {
+                                    egui::text::CCursorRange::one(cursor_at_sel)
+                                };
+                                st.cursor.set_char_range(Some(next_cr));
+                                st.store(ui.ctx(), editor_id);
+                                effective_cursor_range = Some(next_cr);
+                            }
+                            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                            script_had_focus = true;
+                        }
                     }
 
                     // Touch long-press word select in scroll mode: holding stationary for
@@ -3577,10 +3802,17 @@ impl Editor {
                         buf.touch_long_press_range = None;
                     }
 
-                    // While touch Text Select mode or a touch long-press selection is active,
-                    // suppress IME output so highlighting code never pops up the soft keyboard.
-                    if (touch_editor && self.mobile_ui.script_touch_select) || long_press_suppress_ime {
+                    // While touch Text Select mode, post-select IME suppression, or a
+                    // touch long-press selection is active, suppress IME output so
+                    // highlighting or keeping a selection never pops up the soft keyboard.
+                    if (touch_editor && self.mobile_ui.script_touch_select)
+                        || self.mobile_ui.script_ime_suppressed
+                        || long_press_suppress_ime
+                    {
                         ui.ctx().output_mut(|o| o.ime = None);
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                        });
                     }
 
                     if let Some(cr) = effective_cursor_range {
@@ -3902,6 +4134,13 @@ impl Editor {
                         }
                     }
 
+                    if !wrap {
+                        // Multiline TextEdit can shrink to the viewport. Include
+                        // the unwrapped galley in the scrollable content bounds.
+                        ui.expand_to_include_rect(egui::Rect::from_min_size(
+                            out.galley_pos, out.galley.size() + egui::vec2(28.0, 0.0),
+                        ));
+                    }
                     let viewport_resized = (focused || resp.has_focus())
                         && buf.last_code_height > 0.0
                         && (code_rect.height() - buf.last_code_height).abs() > 20.0;
@@ -3910,7 +4149,10 @@ impl Editor {
                         caret_rect = Some(at);
                         galley_pos = Some(out.galley_pos);
                         let keep_caret_visible = resp.changed()
-                            || resp.gained_focus()
+                            || (keyboard_navigation && before_cursor != Some(c.primary.index))
+                            || (resp.gained_focus()
+                                && !self.mobile_ui.script_touch_select
+                                && !self.mobile_ui.script_ime_suppressed)
                             || indented
                             || shortcut.text_changed
                             || addon_key_changed
@@ -3943,6 +4185,7 @@ impl Editor {
                 });
             });
         buf.last_scroll_y = scroll_out.state.offset.y;
+        buf.last_content_size = scroll_out.content_size;
         (
             scroll_out.content_size.y.max(total_lines as f32 * row_h),
             scroll_out.inner_rect.height().max(code_rect.height()).max(1.0),
@@ -4125,19 +4368,31 @@ impl Editor {
 
                             if desktop_touch_chrome {
                                 let sel_tip = if self.mobile_ui.script_touch_select {
-                                    "Text Select Mode (On — drag to highlight)"
+                                    "Text Select Mode (On — drag to highlight, 2nd finger scrolls)"
                                 } else {
                                     "Text Select Mode (Off — tap to drag-select text)"
                                 };
                                 if decor::crisp_icon_btn(ui, "cursor-text", self.mobile_ui.script_touch_select, sel_tip) {
                                     crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
+                                    let was_select = self.mobile_ui.script_touch_select;
                                     self.mobile_ui.script_touch_select = !self.mobile_ui.script_touch_select;
                                     if self.mobile_ui.script_touch_select {
+                                        self.mobile_ui.script_ime_suppressed = false;
                                         crate::android_bridge::hide_keyboard_now();
                                         ui.ctx().output_mut(|o| o.ime = None);
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                                        });
+                                    } else if was_select && !crate::android_bridge::is_ime_visible() {
+                                        self.mobile_ui.script_ime_suppressed = true;
+                                        ui.ctx().output_mut(|o| o.ime = None);
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                                        });
                                     }
                                     ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                                     script_had_focus = true;
+                                    ui.ctx().request_repaint();
                                 }
                             }
 
@@ -4163,10 +4418,13 @@ impl Editor {
         buf.touch_clipboard_rect = None;
         let show_touch_clipboard = !web_dom_mode
             && desktop_touch_chrome
+            && !show_desktop_touch_bar
             && (has_selection || self.mobile_ui.script_touch_select)
             && buf.color_picker.is_none()
             && !buf.autocomplete.open
-            && code_rect.height() >= 72.0;
+            // Both positions below reserve 38 points. During a keyboard
+            // transition a shorter area would invert the clamp bounds.
+            && clipboard_bar_fits(code_rect);
         if show_touch_clipboard {
             let (bar_pos, bar_pivot) = if let Some(sb) = sel_bounds {
                 let cx = sb.center().x.clamp(code_rect.min.x + 110.0, (code_rect.max.x - 110.0).max(code_rect.min.x + 110.0));
@@ -4239,6 +4497,16 @@ impl Editor {
                                     if pill_btn(ui, "Done", false) {
                                         crate::android_bridge::haptic(crate::android_bridge::HapticKind::Tick);
                                         self.mobile_ui.script_touch_select = false;
+                                        if !crate::android_bridge::is_ime_visible() {
+                                            self.mobile_ui.script_ime_suppressed = true;
+                                            ui.ctx().output_mut(|o| o.ime = None);
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                                            });
+                                        }
+                                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                        script_had_focus = true;
+                                        ui.ctx().request_repaint();
                                     }
                                 }
                             });
@@ -4667,6 +4935,38 @@ impl Editor {
         if script_had_focus {
             self.scripts.last_focused = Some(r);
         }
+        if desktop_touch_chrome && !web_dom_mode && (script_had_focus || self.scripts.last_focused == Some(r)) {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(SCRIPT_CUSTOM_ACCESSORY_FRAME_KEY), frame_nr);
+            });
+        }
+        if let Some(bar_rect) = desktop_touch_bar_rect {
+            let outcome = self.render_script_bottom_toolbar(ui, bar_rect, Some(r), true);
+            if outcome.touched && !outcome.dismissed_keyboard {
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                self.scripts.last_focused = Some(r);
+                if !self.mobile_ui.script_touch_select && !self.mobile_ui.script_ime_suppressed {
+                    crate::android_bridge::keep_keyboard_alive();
+                    let ime_r = caret_rect.unwrap_or(code_rect);
+                    ui.ctx().output_mut(|o| {
+                        if o.ime.is_none() {
+                            o.ime = Some(egui::output::IMEOutput {
+                                rect: ime_r,
+                                cursor_rect: ime_r,
+                                should_interrupt_composition: false,
+                                purpose: egui::IMEPurpose::Normal,
+                            });
+                        }
+                    });
+                } else {
+                    ui.ctx().output_mut(|o| o.ime = None);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                    });
+                }
+                ui.ctx().request_repaint();
+            }
+        }
         if !ui.ctx().memory(|m| m.has_focus(editor_id)) {
             let ptr_in_script_overlay = ui.ctx().input(|i| {
                 i.pointer.interact_pos().is_some_and(|p| {
@@ -4678,8 +4978,14 @@ impl Editor {
             if ptr_in_script_overlay {
                 ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                 self.scripts.last_focused = Some(r);
-                if self.mobile_ui.script_touch_select || has_selection {
+                if self.mobile_ui.script_touch_select
+                    || self.mobile_ui.script_ime_suppressed
+                    || has_selection
+                {
                     ui.ctx().output_mut(|o| o.ime = None);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new(SCRIPT_IME_SUPPRESSED_FRAME_KEY), frame_nr);
+                    });
                 }
             }
         }
@@ -5256,6 +5562,7 @@ impl Editor {
                 let dom_diags: Vec<web_dom::DomDiag> = all_diags
                     .iter()
                     .map(|d| web_dom::DomDiag {
+                        message: d.message.clone(),
                         line: d.line.max(1),
                         severity: if d.severity == runtime::DiagSeverity::Error {
                             "error"
@@ -5291,7 +5598,7 @@ impl Editor {
                     theme: script_theme,
                     diags: dom_diags,
                     ac_open: b.autocomplete.open && !dom_ac_items.is_empty(),
-                    ac_selected: b.autocomplete.selected,
+                    ac_selected: b.autocomplete.selected.min(dom_ac_items.len().saturating_sub(1)),
                     ac_items: dom_ac_items,
                     goto_line: goto,
                     scroll_top_line: dom_scroll_top_line,
@@ -6133,6 +6440,99 @@ mod tests {
     }
 
     #[test]
+    fn vim_mode_consumes_insert_command_before_text_edit() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx, None, None, None, crate::app::Harness::test_empty(), false,
+        );
+        let registry = rustudio_addons::AddonRegistry::discover(
+            &rustudio_addons::DiscoveryConfig::builtins_only(),
+        );
+        let vim = registry.find_addon(rustudio_addons::VIM_MODE_ADDON_ID).unwrap();
+        let (caps, _) = vim.manifest.permissions.parse_capabilities();
+        app.ed.ui.addon_host.activate_addon_direct(vim, caps).unwrap();
+        let doc = &mut app.ed.game.doc;
+        let ws = doc.find_child(doc.dom.root_ref(), "Workspace").unwrap();
+        let script = doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""),
+        );
+        let frame = |app: &mut crate::app::RustudioApp, events| {
+            let input = egui::RawInput { events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+        };
+        frame(&mut app, vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut app, vec![press(egui::Key::I), egui::Event::Text("i".into())]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "");
+        frame(&mut app, vec![egui::Event::Text("1".into())]);
+        assert_eq!(app.ed.scripts.bufs[&script].text, "1");
+        frame(&mut app, vec![press(egui::Key::Escape)]);
+        assert_eq!(app.ed.ui.addon_host.editor_status_badge().unwrap().text, "NORMAL");
+    }
+
+    #[test]
+    fn script_clipboard_limits_during_keyboard_resize() {
+        let rect = |h| egui::Rect::from_min_size(egui::pos2(8.0, 16.0), egui::vec2(300.0, h));
+        assert!(!clipboard_bar_fits(rect(74.0)));
+        assert!(clipboard_bar_fits(rect(76.0)));
+        for h in [1.0, 30.0, 48.0, 72.0, 84.0] {
+            let (editor, bar) = script_bottom_toolbar_split(rect(h));
+            assert!(editor.height() >= 0.0 && bar.height() >= h.min(32.0));
+            assert_eq!(bar.max.y, rect(h).max.y);
+        }
+    }
+
+    #[test]
+    fn script_horizontal_scroll_tracks_typing_and_home() {
+        let ctx = egui::Context::default();
+        let mut harness = crate::app::Harness::test_empty();
+        harness.no_plugins = true;
+        harness.no_addons = true;
+        let mut app = crate::app::RustudioApp::new_in(&ctx, None, None, None, harness, false);
+        let doc = &mut app.ed.game.doc;
+        let script = doc.insert(doc.workspace().unwrap(),
+            rbx_dom_weak::InstanceBuilder::new("Script").with_property("Source", ""));
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 0.1;
+            let input = egui::RawInput {
+                time: Some(time), events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(540.0, 360.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.ed.script_tab_ui(ui, script));
+            });
+            output.textures_delta.clear();
+            output.platform_output.ime.map(|ime| ime.cursor_rect.center().x)
+        };
+        frame(vec![]);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("script_text", script))));
+        frame(vec![egui::Event::Text(format!("-- {}", "xyz".repeat(80)))]);
+        for _ in 0..5 { frame(vec![]); }
+        let end = frame(vec![]).unwrap();
+        assert!((300.0..530.0).contains(&end), "end cursor at {end}");
+        frame(vec![egui::Event::Key {
+            key: egui::Key::Home, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        for _ in 0..5 { frame(vec![]); }
+        let start = frame(vec![]).unwrap();
+        assert!((0.0..160.0).contains(&start), "start cursor at {start}");
+    }
+
+    #[test]
     fn font_atlas_rebuild_invalidates_cached_script_galleys() {
         let ctx = egui::Context::default();
         let mut app = crate::app::RustudioApp::new_in(
@@ -6165,6 +6565,8 @@ mod tests {
             full.textures_delta.clear();
         };
 
+        // Let first-frame font discovery settle before measuring cache reuse.
+        draw_frame(&mut app);
         draw_frame(&mut app);
         let (galley_k1, galley_1) = app
             .ed
@@ -6284,6 +6686,180 @@ mod tests {
         assert!(
             anchored.bottom() < caret.top(),
             "expected autocomplete to flip above caret so it never covers the bottom toolbar; got {anchored:?}"
+        );
+    }
+
+    #[test]
+    fn touch_select_scroll_supports_second_finger_and_ratchet_scrolling() {
+        let code_rect = egui::Rect::from_min_max(egui::pos2(20.0, 40.0), egui::pos2(400.0, 340.0));
+        let canvas_rect = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(416.0, 340.0));
+        let mut st = TouchSelectScrollState::default();
+
+        // Finger 1 starts selecting inside code_rect.
+        let (d0, sel0) = st.update(
+            &[(egui::TouchId(1), egui::TouchPhase::Start, egui::pos2(80.0, 120.0))],
+            true,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d0, egui::Vec2::ZERO);
+        assert_eq!(sel0, Some(egui::pos2(80.0, 120.0)));
+
+        // Finger 2 touches down and drags upward by 45dp while Finger 1 stays held.
+        let (d1, sel1) = st.update(
+            &[
+                (egui::TouchId(2), egui::TouchPhase::Start, egui::pos2(300.0, 260.0)),
+                (egui::TouchId(2), egui::TouchPhase::Move, egui::pos2(300.0, 215.0)),
+            ],
+            true,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d1, egui::vec2(0.0, -45.0));
+        assert_eq!(sel1, Some(egui::pos2(80.0, 120.0)));
+
+        // Finger 2 lifts while Finger 1 stays selecting and moves slightly.
+        let (d2, sel2) = st.update(
+            &[
+                (egui::TouchId(2), egui::TouchPhase::End, egui::pos2(300.0, 215.0)),
+                (egui::TouchId(1), egui::TouchPhase::Move, egui::pos2(95.0, 150.0)),
+            ],
+            true,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d2, egui::Vec2::ZERO);
+        assert_eq!(sel2, Some(egui::pos2(95.0, 150.0)));
+
+        // Ratchet scroll: new Finger 3 touches down and scrolls again while Finger 1 stays held.
+        let (d3, sel3) = st.update(
+            &[
+                (egui::TouchId(3), egui::TouchPhase::Start, egui::pos2(320.0, 280.0)),
+                (egui::TouchId(3), egui::TouchPhase::Move, egui::pos2(310.0, 220.0)),
+            ],
+            true,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d3, egui::vec2(-10.0, -60.0));
+        assert_eq!(sel3, Some(egui::pos2(95.0, 150.0)));
+
+        // Finger 1 lifts first; Finger 3 continues scrolling without an active select finger.
+        let (d4, sel4) = st.update(
+            &[
+                (egui::TouchId(1), egui::TouchPhase::End, egui::pos2(95.0, 150.0)),
+                (egui::TouchId(3), egui::TouchPhase::Move, egui::pos2(310.0, 200.0)),
+            ],
+            true,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d4, egui::vec2(0.0, -20.0));
+        assert_eq!(sel4, None);
+
+        // Finger 3 lifts -> both fingers cleared.
+        let (d5, sel5) = st.update(
+            &[(egui::TouchId(3), egui::TouchPhase::End, egui::pos2(310.0, 200.0))],
+            false,
+            code_rect,
+            canvas_rect,
+            |_| false,
+        );
+        assert_eq!(d5, egui::Vec2::ZERO);
+        assert_eq!(sel5, None);
+    }
+
+    #[test]
+    fn disabling_script_touch_select_preserves_selection_and_focus() {
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ws = app
+            .ed
+            .game
+            .doc
+            .find_child(app.ed.game.doc.dom.root_ref(), "Workspace")
+            .expect("Workspace");
+        let script = app.ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("Script")
+                .with_name("SelectTest")
+                .with_property("Source", "local a = 1\nlocal b = 2\nlocal c = 3\n"),
+        );
+        app.ed.mobile_ui.open_scripts = vec![script];
+        app.ed.mobile_ui.active_script = Some(script);
+        app.ed.mobile_ui.script_touch_select = true;
+
+        let editor_id = egui::Id::new(("script_text", script));
+
+        // Seed an active selection in TextEditState and focus the script editor.
+        let mut st = egui::TextEdit::load_state(&ctx, editor_id).unwrap_or_default();
+        let expected_range = egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(11),
+        );
+        st.cursor.set_char_range(Some(expected_range));
+        st.store(&ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+
+        // Frame 1: draw in Select Mode, simulating a click on the top-right toggle
+        // that turns `script_touch_select` off while preserving focus.
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(840.0, 390.0)));
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(760.0, 14.0)));
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(760.0, 14.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut out1 = ctx.run_ui(raw, |ui| {
+            app.ed.mobile_ui.script_touch_select = false;
+            app.ed.mobile_ui.script_ime_suppressed = true;
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.ed.script_tab_ui(ui, script);
+            });
+            ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+        });
+        out1.textures_delta.clear();
+
+        // Frame 2: verify selection range AND focus are still intact and IME stays suppressed.
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(840.0, 390.0)));
+        let mut out2 = ctx.run_ui(raw2, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.ed.script_tab_ui(ui, script);
+            });
+        });
+        out2.textures_delta.clear();
+        assert!(
+            ctx.memory(|m| m.has_focus(editor_id)),
+            "disabling Text Select mode must keep editor focus so selection stays visible"
+        );
+        assert!(
+            app.ed.script_has_selection(&ctx, script),
+            "disabling Text Select mode must preserve the selected range"
+        );
+        let kept = egui::TextEdit::load_state(&ctx, editor_id)
+            .and_then(|s| s.cursor.char_range())
+            .expect("cursor range present");
+        let lo = kept.primary.index.0.min(kept.secondary.index.0);
+        let hi = kept.primary.index.0.max(kept.secondary.index.0);
+        assert_eq!((lo, hi), (0, 11));
+        assert!(
+            out2.platform_output.ime.is_none(),
+            "disabling Text Select mode when keyboard was hidden must not pop up IME"
         );
     }
 }

@@ -18,11 +18,14 @@ pub enum HapticKind {
 
 static HAPTICS_ENABLED: AtomicBool = AtomicBool::new(true);
 static ORIENTATION_MODE: AtomicU8 = AtomicU8::new(0);
+static NATIVE_KEYBOARD_ACCESSORY_HIDDEN: AtomicBool = AtomicBool::new(false);
 static LAST_CLIPBOARD: Mutex<String> = Mutex::new(String::new());
 
-/// Returns `[left, top, right, bottom]` safe-area insets in logical egui points
-/// for the Mobile Editor HUD (with the non-notch landscape edge trimmed so
-/// docked drawers sit flush).
+/// Returns raw `[left, top, right, bottom]` safe-area insets in unzoomed
+/// platform logical units (Android `dp`, iOS `pt`, Web CSS `px`).
+///
+/// Prefer [`safe_insets_for`] when positioning egui widgets so UI zoom
+/// (`ctx.zoom_factor()`) is accounted for consistently.
 pub fn safe_insets_dp(_ppp: f32) -> [f32; 4] {
     #[cfg(target_os = "ios")]
     {
@@ -42,9 +45,45 @@ pub fn safe_insets_dp(_ppp: f32) -> [f32; 4] {
     [0.0; 4]
 }
 
-/// Returns `[left, top, right, bottom]` safe-area insets for Roblox Play mode
-/// (symmetrical horizontal notch insets and `bottom = 0` on iOS landscape,
-/// matching Roblox's native iOS client and Studio's Device Simulator).
+/// Scales raw platform safe-area insets (Android `dp`, iOS `pt`, Web CSS `px`)
+/// into egui logical points for the active `zoom_factor`.
+pub fn scale_insets_for_zoom(insets: [f32; 4], zoom: f32) -> [f32; 4] {
+    let z = if zoom.is_finite() { zoom.max(0.5) } else { 1.0 };
+    insets.map(|v| if v.is_finite() { v.max(0.0) / z } else { 0.0 })
+}
+
+/// Returns `[left, top, right, bottom]` safe-area insets in egui logical points
+/// (adjusted for `ctx.zoom_factor()`).
+pub fn safe_insets_for(ctx: &egui::Context) -> [f32; 4] {
+    scale_insets_for_zoom(safe_insets_dp(ctx.pixels_per_point()), ctx.zoom_factor())
+}
+
+/// Shrinks `rect` by `[left, top, right, bottom]` insets, clamping so the
+/// resulting rectangle stays inside `rect` with positive width and height.
+pub fn inset_rect(rect: egui::Rect, insets: [f32; 4]) -> egui::Rect {
+    if !rect.is_positive() {
+        return rect;
+    }
+    let [l, t, r, b] = insets.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 });
+    let max_x = (rect.max.x - r).max(rect.min.x + 1.0);
+    let max_y = (rect.max.y - b).max(rect.min.y + 1.0);
+    let min_x = (rect.min.x + l).min(max_x - 1.0).max(rect.min.x);
+    let min_y = (rect.min.y + t).min(max_y - 1.0).max(rect.min.y);
+    egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
+}
+
+/// Returns `ctx.content_rect()` shrunk by [`safe_insets_for`], keeping UI
+/// clear of camera cutouts and system safe areas.
+pub fn safe_rect_for(ctx: &egui::Context) -> egui::Rect {
+    inset_rect(ctx.content_rect(), safe_insets_for(ctx))
+}
+
+/// Returns raw `[left, top, right, bottom]` safe-area insets for Roblox Play
+/// mode in unzoomed platform logical units (symmetrical horizontal notch insets
+/// and `bottom = 0` on landscape, matching Roblox's native client and Studio's
+/// Device Simulator).
+///
+/// Prefer [`play_safe_insets_for`] when feeding egui-space viewports.
 pub fn play_safe_insets_dp(_ppp: f32) -> [f32; 4] {
     #[cfg(target_os = "ios")]
     {
@@ -66,6 +105,12 @@ pub fn play_safe_insets_dp(_ppp: f32) -> [f32; 4] {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     safe_insets_dp(_ppp)
+}
+
+/// Returns `[left, top, right, bottom]` safe-area insets for Roblox Play mode
+/// in egui logical points (adjusted for `ctx.zoom_factor()`).
+pub fn play_safe_insets_for(ctx: &egui::Context) -> [f32; 4] {
+    scale_insets_for_zoom(play_safe_insets_dp(ctx.pixels_per_point()), ctx.zoom_factor())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -108,6 +153,20 @@ pub fn ime_height_dp(_ppp: f32) -> f32 {
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     0.0
+}
+
+/// Scales a raw platform soft-keyboard / IME height (Android `dp`, iOS `pt`,
+/// Web CSS `px`) into egui logical points for the active `zoom_factor`.
+pub fn scale_ime_height_for_zoom(ime_h: f32, zoom: f32) -> f32 {
+    let z = if zoom.is_finite() { zoom.max(0.5) } else { 1.0 };
+    if ime_h.is_finite() { ime_h.max(0.0) / z } else { 0.0 }
+}
+
+/// Returns the soft-keyboard / IME height in egui logical points (adjusted for
+/// `ctx.zoom_factor()`). Prefer this over [`ime_height_dp`] whenever comparing
+/// against `ctx.content_rect()` or positioning egui widgets.
+pub fn ime_height_for(ctx: &egui::Context) -> f32 {
+    scale_ime_height_for_zoom(ime_height_dp(ctx.pixels_per_point()), ctx.zoom_factor())
 }
 
 pub fn is_ime_visible() -> bool {
@@ -305,9 +364,14 @@ pub fn sync_android_keyboard(ctx: &eframe::egui::Context) {
     let focused = ctx.memory(|m| m.focused());
     let focused_is_readonly_select =
         focused == Some(eframe::egui::Id::new(crate::assistant::ui::ASSISTANT_SELECT_EDIT_ID));
+    let script_ime_suppressed = ctx.data(|d| {
+        d.get_temp::<u64>(eframe::egui::Id::new(
+            crate::script_editor::SCRIPT_IME_SUPPRESSED_FRAME_KEY,
+        ))
+    }) == Some(ctx.cumulative_frame_nr());
     let o_ime = ctx.output(|o| o.ime.is_some());
     let te_foc = ctx.text_edit_focused();
-    let wants_ime = !focused_is_readonly_select && (o_ime || te_foc);
+    let wants_ime = !focused_is_readonly_select && !script_ime_suppressed && (o_ime || te_foc);
     // Poll IME inset height so external dismissals (e.g. Android back/chevron
     // on Start Page or floating windows) always latch `inputBlurred`.
     let ime_h = rustudio_core::android_ffi::ime_height_dp();
@@ -485,6 +549,17 @@ pub fn hide_keyboard_now() {
 }
 pub fn push_ime_text(_text: String) {}
 
+/// Hides or restores the platform's native keyboard accessory bar (iOS
+/// `inputAccessoryView` / iPadOS `inputAssistantItem`) when Rustudio renders
+/// its own script-editor toolbar directly above the keyboard.
+pub fn set_native_keyboard_accessory_hidden(hidden: bool) {
+    let prev = NATIVE_KEYBOARD_ACCESSORY_HIDDEN.swap(hidden, Ordering::Relaxed);
+    if prev != hidden {
+        #[cfg(target_os = "ios")]
+        rustudio_core::ios_ffi::set_keyboard_accessory_hidden(hidden);
+    }
+}
+
 /// Publishes canvas-CSS-pixel rectangles `[x0, y0, x1, y1]` for text-editable
 /// Roblox GUI objects (`single_tap`: `TextBox` / active inline edit;
 /// `double_tap`: Edit-mode `TextLabel` / `TextButton`) so mobile web browsers
@@ -540,7 +615,7 @@ pub fn sync_web_text_rects(single_tap: &[[f32; 4]], double_tap: &[[f32; 4]]) {
 }
 
 pub fn set_orientation(mode: u8) {
-    let clamped = mode.min(2);
+    let clamped = mode.min(3);
     ORIENTATION_MODE.store(clamped, Ordering::Relaxed);
     #[cfg(target_os = "ios")]
     rustudio_core::ios_ffi::set_orientation(clamped);
@@ -556,6 +631,7 @@ pub fn orientation_label(mode: u8) -> &'static str {
     match mode {
         1 => "Landscape",
         2 => "Portrait",
+        3 => "Locked",
         _ => "Auto",
     }
 }
@@ -615,7 +691,9 @@ pub fn clipboard_set(text: &str) {
 }
 
 /// Non-blocking check for whether Paste actions should appear enabled.
-/// Never invokes interactive browser prompts (`window.prompt`) on `wasm32`.
+/// Never invokes interactive browser prompts (`window.prompt`) on `wasm32`,
+/// and never blocks `android_main` on a UI-thread `CountDownLatch` or triggers
+/// Android 12+ clipboard-access toasts on Android.
 pub fn has_clipboard_text() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -624,7 +702,12 @@ pub fn has_clipboard_text() -> bool {
         // so only an explicit user Paste click triggers `__rswPromptPaste`.
         return true;
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    {
+        return rustudio_core::android_ffi::has_clipboard_text()
+            || LAST_CLIPBOARD.lock().ok().is_some_and(|s| !s.is_empty());
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         clipboard_get().is_some()
     }
@@ -773,6 +856,16 @@ pub fn is_touch_browser() -> bool {
     false
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn web_layout_override() -> Option<bool> {
+    let search = web_sys::window()?.location().search().ok()?;
+    search.trim_start_matches('?').split('&').find_map(|p| match p {
+        "mobile=1" | "mobile=true" => Some(true),
+        "mobile=0" | "mobile=false" => Some(false),
+        _ => None,
+    })
+}
+
 /// Detects whether the current browser should default to Mobile UI (a touch
 /// phone, or explicitly requested via `?mobile=1` / suppressed via `?mobile=0`).
 /// iPads and >=600dp Android tablets default to Desktop Studio layout while
@@ -780,17 +873,10 @@ pub fn is_touch_browser() -> bool {
 pub fn detect_mobile_browser() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
+        if let Some(forced) = web_layout_override() {
+            return forced;
+        }
         if let Some(win) = web_sys::window() {
-            if let Ok(search) = win.location().search() {
-                for p in search.trim_start_matches('?').split('&') {
-                    if p == "mobile=1" || p == "mobile=true" {
-                        return true;
-                    }
-                    if p == "mobile=0" || p == "mobile=false" {
-                        return false;
-                    }
-                }
-            }
             if !is_touch_browser() {
                 return false;
             }
@@ -822,4 +908,59 @@ pub fn detect_mobile_browser() -> bool {
         }
     }
     is_touch_browser()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_insets_for_zoom_compensates_for_ui_scale() {
+        // A 40dp left camera cutout at 0.8x UI zoom spans 50 egui logical pts.
+        let scaled = scale_insets_for_zoom([40.0, 0.0, 0.0, 16.0], 0.8);
+        assert!((scaled[0] - 50.0).abs() < 1e-4);
+        assert_eq!(scaled[1], 0.0);
+        assert_eq!(scaled[2], 0.0);
+        assert!((scaled[3] - 20.0).abs() < 1e-4);
+
+        // Zoom clamped below 0.5 and invalid/negative values handled safely.
+        let clamped = scale_insets_for_zoom([30.0, -5.0, f32::NAN, 10.0], 0.1);
+        assert!((clamped[0] - 60.0).abs() < 1e-4);
+        assert_eq!(clamped[1], 0.0);
+        assert_eq!(clamped[2], 0.0);
+        assert!((clamped[3] - 20.0).abs() < 1e-4);
+
+        let nan_zoom = scale_insets_for_zoom([24.0, 12.0, 0.0, 0.0], f32::NAN);
+        assert_eq!(nan_zoom, [24.0, 12.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn scale_ime_height_for_zoom_compensates_for_mobile_ui_scale() {
+        // iPhone default zoom is 0.85: a 370pt keyboard + toolbar occupies
+        // ~435.3 egui logical points.
+        let scaled = scale_ime_height_for_zoom(370.0, 0.85);
+        assert!((scaled - (370.0 / 0.85)).abs() < 1e-3);
+
+        // Zoom below 0.5 clamps to 0.5; invalid inputs return 0.
+        assert!((scale_ime_height_for_zoom(300.0, 0.1) - 600.0).abs() < 1e-4);
+        assert_eq!(scale_ime_height_for_zoom(-10.0, 0.85), 0.0);
+        assert_eq!(scale_ime_height_for_zoom(f32::NAN, 0.85), 0.0);
+        assert_eq!(scale_ime_height_for_zoom(240.0, f32::NAN), 240.0);
+    }
+
+    #[test]
+    fn inset_rect_shrinks_and_clamps_non_empty() {
+        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(800.0, 400.0));
+        let safe = inset_rect(full, [48.0, 24.0, 12.0, 16.0]);
+        assert_eq!(safe.min, egui::pos2(48.0, 24.0));
+        assert_eq!(safe.max, egui::pos2(788.0, 384.0));
+
+        // Zero insets preserve the exact rect.
+        assert_eq!(inset_rect(full, [0.0; 4]), full);
+
+        // Extreme insets still keep a valid positive rect inside `full`.
+        let tiny = inset_rect(full, [999.0, 999.0, 999.0, 999.0]);
+        assert!(tiny.is_positive());
+        assert!(full.contains_rect(tiny));
+    }
 }

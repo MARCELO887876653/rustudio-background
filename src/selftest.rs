@@ -86,6 +86,11 @@ pub struct SelfTest {
     log_mark: usize,
     luau_ok: bool,
     luau_notes: Vec<String>,
+    spawn_wait: u32,
+    char_start: Option<Vec3>,
+    walked: f32,
+    ground_y: f32,
+    max_y: f32,
     play_ok: bool,
     play_notes: Vec<String>,
     cam: CamTest,
@@ -191,6 +196,11 @@ impl SelfTest {
             log_mark: 0,
             luau_ok: false,
             luau_notes: Vec::new(),
+            spawn_wait: 0,
+            char_start: None,
+            walked: 0.0,
+            ground_y: 0.0,
+            max_y: 0.0,
             play_ok: false,
             play_notes: Vec::new(),
             cam: CamTest::default(),
@@ -262,6 +272,12 @@ impl SelfTest {
         self.queue.push(Event::ModifiersChanged(m));
         self.queue.push(key(k, true, m));
         self.queue.push(key(k, false, m));
+    }
+
+    // CoreGui and plugin widgets belong to the editor session.
+    fn place_count(doc: &Document, class: &str) -> usize {
+        doc.dom.descendants().filter(|i| rustudio_core::doc::is_a(&i.class, class)
+            && !rustudio_core::doc::in_unsaved_service(doc, i.referent())).count()
     }
 
     fn part_pos(ed: &Editor, r: Ref) -> Option<Vec3> {
@@ -350,6 +366,18 @@ impl SelfTest {
             self.fid_started = true;
             self.fid_spawn();
         }
+        // Start the movement clock on the ground. Deferred joins and loading
+        // the player scripts can take longer than the original ten frames.
+        if matches!(self.frame, 310 | 690) {
+            let ready = ed.game.play.as_ref().and_then(|p| p.character.as_ref())
+                .is_some_and(|c| c.body.grounded);
+            if !ready && self.spawn_wait < 600 {
+                self.spawn_wait += 1;
+                self.frame -= 1;
+                return false;
+            }
+            self.spawn_wait = 0;
+        }
         let f = self.frame;
         let vp = ed.game.viewport_rect;
         if f > 2 && self.modifiers != Modifiers::NONE && self.queue.is_empty() {
@@ -384,7 +412,7 @@ impl SelfTest {
             }
             // 2. Click the Part button in the toolbar.
             50 => {
-                self.parts_before = ed.game.doc.count_class("BasePart");
+                self.parts_before = Self::place_count(&ed.game.doc, "BasePart");
                 match ed.ui_rects.get("insert.part") {
                     Some(r) => {
                         let c = r.center();
@@ -414,7 +442,7 @@ impl SelfTest {
             }
             55 => {
                 let sel = ed.game.doc.selection.first().copied();
-                if ed.game.doc.count_class("BasePart") == self.parts_before + 1 {
+                if Self::place_count(&ed.game.doc, "BasePart") == self.parts_before + 1 {
                     self.part = sel;
                     self.part_start = sel.and_then(|r| Self::part_pos(ed, r)).unwrap_or_default();
                 } else {
@@ -512,11 +540,11 @@ impl SelfTest {
                 // Keep Act's result independent from earlier Move assertions.
                 self.notes.clear();
                 // 4. Duplicate with Ctrl+D.
-                self.parts_before = ed.game.doc.count_class("BasePart");
+                self.parts_before = Self::place_count(&ed.game.doc, "BasePart");
                 self.press_combo(CTRL, Key::D);
             }
             86 => {
-                let n = ed.game.doc.count_class("BasePart");
+                let n = Self::place_count(&ed.game.doc, "BasePart");
                 if n != self.parts_before + 1 {
                     self.notes.push(format!(
                         "Ctrl+D: expected {} parts, found {n}",
@@ -526,7 +554,7 @@ impl SelfTest {
                 self.press_combo(CTRL, Key::Z); // undo duplicate
             }
             92 => {
-                if ed.game.doc.count_class("BasePart") != self.parts_before {
+                if Self::place_count(&ed.game.doc, "BasePart") != self.parts_before {
                     self.notes.push("Ctrl+Z did not undo the duplicate".into());
                 }
                 self.press_combo(CTRL, Key::Z); // undo move
@@ -551,13 +579,13 @@ impl SelfTest {
                 }
                 // Save and reload through the real file format.
                 let path = std::env::temp_dir().join("rustudio-selftest.rbxl");
-                let before = ed.game.doc.count_class("BasePart");
+                let before = Self::place_count(&ed.game.doc, "BasePart");
                 let roundtrip = ed.game
                     .doc
                     .encode_all(false)
                     .and_then(|bytes| std::fs::write(&path, bytes).map_err(|e| e.to_string()))
                     .and_then(|_| Document::open(&path))
-                    .map(|d| d.count_class("BasePart"));
+                    .map(|d| Self::place_count(&d, "BasePart"));
                 match roundtrip {
                     Ok(n) if n == before => {}
                     Ok(n) => self
@@ -1158,7 +1186,7 @@ impl SelfTest {
                             .with_property("Source", LOCAL_SRC.to_string()),
                     );
                 }
-                self.edit_parts = ed.game.doc.count_class("BasePart");
+                self.edit_parts = Self::place_count(&ed.game.doc, "BasePart");
                 self.log_mark = ed.game.log.len();
                 tap(&mut self.queue, Key::F8, Modifiers::NONE);
             }
@@ -1218,7 +1246,7 @@ impl SelfTest {
                         .workspace()
                         .and_then(|ws| ed.game.doc.find_named(ws, "ScriptPart"))
                         .is_none()
-                    && ed.game.doc.count_class("BasePart") == self.edit_parts;
+                    && Self::place_count(&ed.game.doc, "BasePart") == self.edit_parts;
                 self.luau_notes
                     .push(format!("Shift+F5 restored the edit DataModel: {restored}"));
                 self.steps.push(Step {
@@ -1227,6 +1255,7 @@ impl SelfTest {
                     detail: self.luau_notes.join("; "),
                 });
                 self.log_mark = ed.game.log.len();
+                ed.game.play_shows_client = true;
                 tap(&mut self.queue, Key::F5, Modifiers::NONE);
             }
             // Movement, jump and CameraModule are checked by the dedicated
@@ -1243,7 +1272,7 @@ impl SelfTest {
                 let s = ed.game.play.as_ref();
                 let character = s.and_then(|p| p.character.as_ref());
                 let player_ok = s.is_some_and(|p| {
-                    p.player.is_some() && matches!(ed.game.doc.prop(p.player, "Character"), Some(rbx_dom_weak::types::Variant::Ref(c)) if Some(c) == character.map(|c| c.model))
+                    ed.game.play_other_doc().is_some_and(|server| p.player.is_some() && matches!(server.prop(p.player, "Character"), Some(rbx_dom_weak::types::Variant::Ref(c)) if Some(c) == character.map(|c| c.model)))
                 });
                 let checks = [
                     (
@@ -1265,9 +1294,10 @@ impl SelfTest {
                 tap(&mut self.queue, Key::F5, Modifiers::SHIFT);
             }
             406 => {
+                ed.game.play_shows_client = false;
                 let restored = !ed.game.is_playing()
-                    && ed.game.doc.count_class("BasePart") == self.edit_parts
-                    && ed.game.doc.count_class("Humanoid") == 0;
+                    && Self::place_count(&ed.game.doc, "BasePart") == self.edit_parts
+                    && Self::place_count(&ed.game.doc, "Humanoid") == 0;
                 self.play_notes
                     .push(format!("Shift+F5 restored the edit DataModel: {restored}"));
                 self.steps.push(Step {
@@ -1527,32 +1557,34 @@ impl SelfTest {
                     );
                 }
                 ed.game.play_rig = Some(rustudio_engine::rig::RigType::R15);
+                ed.game.play_shows_client = true;
                 self.m3.mark = ed.game.log.len();
-                self.m3.edit_parts = ed.game.doc.count_class("BasePart");
+                self.m3.edit_parts = Self::place_count(&ed.game.doc, "BasePart");
                 tap(&mut self.queue, Key::F5, Modifiers::NONE);
             }
-            // Allow the character scripts and custom KeyframeSequence to initialize.
-            721..=760 => {
-                if let Some(play) = ed.game.play.as_ref() {
-                    if let (Some(ch), Some(client_doc)) = (play.character.as_ref(), ed.game.play_other_doc()) {
-                        let client_model = play.map.s2c.get(&ch.model).copied();
-                        let joint = client_model.and_then(|model| client_doc.find_named(model, "LeftHip"));
-                        let angle = joint
-                            .and_then(|r| client_doc.prop(r, "Transform"))
-                            .and_then(|value| match value {
-                                rbx_dom_weak::types::Variant::CFrame(cf) => {
-                                    let xf = rustudio_core::math::Xform::from_cframe(&cf);
-                                    Some(xf.rot.y_axis.z.atan2(xf.rot.y_axis.y))
-                                }
-                                _ => None,
-                            });
-                        if let Some(angle) = angle {
-                            self.m3.leg_min = self.m3.leg_min.min(angle);
-                            self.m3.leg_max = self.m3.leg_max.max(angle);
-                        }
+            // Walk, then jump, while the remotes do their work.
+            690 => self.queue.push(key(Key::W, true, Modifiers::NONE)),
+            691..=730 => {
+                if let (Some(ch), Some(server)) = (ed.game.play.as_ref().and_then(|p| p.character.as_ref()), ed.game.play_other_doc()) {
+                    let leg = server.find_named(ch.model, "LeftUpperLeg");
+                    let root = rustudio_render::scene::xform_of(server, ch.rig.root);
+                    if let (Some(leg), Some(root)) =
+                        (leg.and_then(|l| rustudio_render::scene::xform_of(server, l)), root)
+                    {
+                        let rel = root.rot.transpose() * leg.rot;
+                        // The sequence swings around X from +0.6 to -0.6 radians.
+                        let angle = rel.y_axis.z.atan2(rel.y_axis.y);
+                        self.m3.leg_min = self.m3.leg_min.min(angle);
+                        self.m3.leg_max = self.m3.leg_max.max(angle);
                     }
                 }
             }
+            731 => {
+                self.queue.push(key(Key::W, false, Modifiers::NONE));
+                self.queue.push(key(Key::Space, true, Modifiers::NONE));
+            }
+            734 => self.queue.push(key(Key::Space, false, Modifiers::NONE)),
+            785 => ed.show_play_side(Side::Server),
             790 => {
                 let mark = self.m3.mark;
                 let s = ed.game.play.as_ref();
@@ -1657,9 +1689,10 @@ impl SelfTest {
                 tap(&mut self.queue, Key::F5, Modifiers::SHIFT);
             }
             800 => {
+                ed.game.play_shows_client = false;
                 let restored = !ed.game.is_playing()
-                    && ed.game.doc.count_class("BasePart") == self.m3.edit_parts
-                    && ed.game.doc.count_class("Humanoid") == 0;
+                    && Self::place_count(&ed.game.doc, "BasePart") == self.m3.edit_parts
+                    && Self::place_count(&ed.game.doc, "Humanoid") == 0;
                 self.m3
                     .cs_notes
                     .push(format!("Stop restored the edit DataModel: {restored}"));
@@ -2463,7 +2496,7 @@ impl SelfTest {
                             InstanceBuilder::new("Frame")
                                 .with_name("Panel")
                                 .with_property("Size", u2(0.0, 300, 0.0, 220))
-                                .with_property("Position", u2(0.0, 520, 0.0, 300))
+                                .with_property("Position", u2(0.0, 400, 0.0, 80))
                                 .with_property("BackgroundColor3", Color3::new(0.15, 0.15, 0.2))
                                 .with_child(
                                     InstanceBuilder::new("UIListLayout")
@@ -2557,11 +2590,11 @@ impl SelfTest {
                     );
                     let lay = |r: Option<Ref>| r.and_then(|r| ed.game.gui.layout.get(&r).copied());
                     let inset = rustudio_core::mech::GUI_TOP_INSET;
-                    let want_go = [530.0, 300.0 - inset + 10.0 + 30.0 + 8.0];
+                    let want_go = [410.0, 80.0 - inset + 10.0 + 30.0 + 8.0];
                     match (lay(panel), lay(title), lay(go)) {
                         (Some(p), Some(ti), Some(g)) => {
-                            let ok = (p.pos[0] - 520.0).abs() < 0.5
-                                && (p.pos[1] - (300.0 - inset)).abs() < 0.5
+                            let ok = (p.pos[0] - 400.0).abs() < 0.5
+                                && (p.pos[1] - (80.0 - inset)).abs() < 0.5
                                 && (g.pos[0] - want_go[0]).abs() < 0.5
                                 && (g.pos[1] - want_go[1]).abs() < 0.5
                                 && (g.size[0] - 120.0).abs() < 0.5

@@ -25,6 +25,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+mod bee;
 mod exec;
 #[cfg(any(target_os = "android", test))]
 mod background_session;

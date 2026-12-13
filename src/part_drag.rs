@@ -31,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Pos2, Rect};
 use glam::{Mat3, Vec3};
+use rustudio_core::mech;
 use rbx_dom_weak::types::{Ref, Variant};
 use rbx_dom_weak::ustr;
 
@@ -114,6 +115,9 @@ pub struct PreparedDragJoints {
     /// Pairs already rigidly connected (e.g. `WeldConstraint`, `Motor6D`, or Physical-mode joints)
     /// so Join Surfaces does not create duplicate welds.
     pub already_connected: HashSet<(Ref, Ref)>,
+    /// Cached rigid assembly (`PartMover._rootPartSet`) for Join Surfaces previews during
+    /// this drag so we don't scan the entire DOM on every drag frame.
+    pub same_assembly: Option<std::rc::Rc<HashSet<Ref>>>,
 }
 
 /// One available soft-snap stop along a Move or Scale handle axis (`getSoftSnaps`).
@@ -380,8 +384,8 @@ impl Solid {
             MeshKind::Wedge | MeshKind::CornerWedge => {}
             _ => {
                 let t = ray.enter_obb(&self.xf, self.size)?;
-                let p = ray.at(t);
-                let local = self.xf.rot.transpose() * (p - self.xf.pos);
+                let inv = self.xf.rot.transpose();
+                let local = inv * (ray.origin - self.xf.pos) + (inv * ray.dir) * t;
                 let half = self.size * 0.5;
                 let i = (0..3)
                     .max_by(|a, b| (local[*a].abs() / half[*a].max(1e-6)).total_cmp(&(local[*b].abs() / half[*b].max(1e-6))))
@@ -780,6 +784,15 @@ impl FreeDrag {
     /// Same as [`Self::target`], also returning any active Freeform soft-snap
     /// alignment segments in world space (`TargetSoftSnapView`).
     pub fn target_with_snaps(&mut self, surface: Surf, opts: DragOpts) -> (Xform, Vec<(Vec3, Vec3)>) {
+        let (pivot_old, pivot_new, trot, snap_lines) = self.target_with_snaps_rel(surface, opts);
+        (Xform { pos: pivot_new - trot * pivot_old, rot: trot }, snap_lines)
+    }
+
+    /// Pivot-relative form of [`Self::target_with_snaps`]: returns
+    /// `(pivot_old, pivot_new, rot, snap_lines)` so callers can transform parts
+    /// via `xf.apply_about(pivot_old, pivot_new, rot)` without world-origin
+    /// cancellation at large coordinates.
+    pub fn target_with_snaps_rel(&mut self, surface: Surf, opts: DragOpts) -> (Vec3, Vec3, Mat3, Vec<(Vec3, Vec3)>) {
         let Surf { hit, m, tsize } = surface;
         self.last_target = Some(m);
         let b = self.bbox.basis;
@@ -834,8 +847,8 @@ impl FreeDrag {
         let lift = 0.5 * size.y - (rt * (self.bbox.offset - self.dragged)).y;
         let rot = round_rotation_if_exact(m.rot * rt);
         let pos = base + m.rot.col(1) * lift - rot * self.dragged;
-        let trot = rot * b.rot.transpose();
-        (Xform { pos: pos - trot * b.pos, rot: trot }, snap_lines)
+        let trot = round_rotation_if_exact(rot * b.rot.transpose());
+        (b.pos, pos, trot, snap_lines)
     }
 
     /// DragHelper.updateTiltRotateNew: a quarter turn about the axis of the
@@ -1428,10 +1441,10 @@ impl Editor {
             return;
         };
         let surf_n = surface.m.rot.col(1);
-        let (mut t, soft_snap_lines) = free.target_with_snaps(surface, opts);
+        let (pivot_old, mut pivot_new, trot, soft_snap_lines) = free.target_with_snaps_rel(surface, opts);
         if matches!(hit, Some(DragHit::Surface(_, _))) {
             if let Some((_, _, vox)) = self.game.terrain_drawn.as_ref() {
-                let moved_basis = t.mul(&free.bbox.basis);
+                let moved_basis = free.bbox.basis.apply_about(pivot_old, pivot_new, trot);
                 let lift = terrain_surface_lift(
                     vox,
                     &mut terrain_cache,
@@ -1441,7 +1454,7 @@ impl Editor {
                     surf_n,
                 );
                 if lift > 1e-4 {
-                    t.pos += surf_n * lift;
+                    pivot_new += surf_n * lift;
                 }
             }
         }
@@ -1451,7 +1464,7 @@ impl Editor {
         let moves: Vec<(Ref, Xform)> = d
             .parts
             .iter()
-            .map(|(r, xf)| (*r, t.mul(xf)))
+            .map(|(r, xf)| (*r, xf.apply_about(pivot_old, pivot_new, trot)))
             .collect();
         let moved = moves
             .iter()
@@ -1459,22 +1472,30 @@ impl Editor {
             .any(|((_, a), (_, b))| (a.pos - b.pos).length() > 1e-4 || !a.rot.abs_diff_eq(b.rot, 1e-6));
         let pivots = d.pivots.clone();
         let already = d.prepared_joints.already_connected.clone();
+        let cached_asm = d.prepared_joints.same_assembly.clone();
         let part_refs: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
-        apply_model_pivots(&mut self.game.doc, &pivots, t);
+        apply_model_pivots_about(&mut self.game.doc, &pivots, pivot_old, pivot_new, trot);
         for (r, xf) in moves {
             self.game.doc
                 .set_prop_live(r, ustr("CFrame"), Variant::CFrame(xf.to_cframe()));
         }
-        let joint_highlights = if self.join_surfaces {
-            self.compute_joint_preview(&part_refs, &already).highlights
+        let (joint_highlights, computed_asm) = if self.join_surfaces {
+            let asm = cached_asm.unwrap_or_else(|| {
+                std::rc::Rc::new(rigid_assembly(&self.game.doc, &part_refs).into_iter().collect())
+            });
+            let hl = self.compute_joint_preview(&part_refs, &already, Some(&asm)).highlights;
+            (hl, Some(asm))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         if let Some(d) = self.part_drag.as_mut() {
             d.free = free;
             d.terrain_tris = terrain_cache;
             d.soft_snap_lines = soft_snap_lines;
             d.joint_highlights = joint_highlights;
+            if let Some(asm) = computed_asm {
+                d.prepared_joints.same_assembly = Some(asm);
+            }
             d.last = Some((rect, p));
             d.moved |= moved;
         }
@@ -1545,7 +1566,19 @@ impl Editor {
         d.soft_snap_lines.clear();
         d.moved = false;
         let phys_rebuild = d.physical.as_ref().map(|ph| {
-            (d.parts.clone(), ph.grab, d.free.bbox.basis.apply(d.free.bbox.offset))
+            // Rebase grab/center onto the copies' current live positions so the
+            // newly created IkDragger starts at zero displacement instead of
+            // double-applying the offset already dragged before Ctrl+D.
+            let moved_offset = d
+                .undo_parts
+                .as_ref()
+                .and_then(|u| u.first())
+                .zip(d.parts.first())
+                .map(|((_, live), (_, orig))| live.pos - orig.pos)
+                .unwrap_or(Vec3::ZERO);
+            let new_grab = ph.grab + moved_offset;
+            let new_center = d.free.bbox.basis.apply(d.free.bbox.offset) + moved_offset;
+            (d.parts.clone(), new_grab, new_center)
         });
         if let Some((parts, grab, custom_center)) = phys_rebuild {
             let new_phys = self.phys_drag_begin(&parts, grab, custom_center);
@@ -1602,7 +1635,11 @@ impl Editor {
         changes.extend(self.apply_motor6d_fixups(&d.prepared_joints));
         let carried: Vec<Ref> = d.parts.iter().map(|(r, _)| *r).collect();
         let joints = if self.join_surfaces && d.physical.is_none() {
-            let preview = self.compute_joint_preview(&carried, &d.prepared_joints.already_connected);
+            let preview = self.compute_joint_preview(
+                &carried,
+                &d.prepared_joints.already_connected,
+                d.prepared_joints.same_assembly.as_deref(),
+            );
             self.create_preview_joints(&preview)
         } else {
             Vec::new()
@@ -1701,7 +1738,7 @@ impl Editor {
             if (new_cf.pos - m.orig_part_cf.pos).length() < 1e-5 && new_cf.rot.abs_diff_eq(m.orig_part_cf.rot, 1e-6) {
                 continue;
             }
-            let new_c = new_cf.inverse().mul(&m.orig_part_cf).mul(&m.orig_joint_c);
+            let new_c = new_cf.to_local(&m.orig_part_cf).mul(&m.orig_joint_c);
             let new_val = Variant::CFrame(new_c.to_cframe());
             let key = ustr(if m.part0_dragged { "C0" } else { "C1" });
             self.game.doc.set_prop_live(m.joint, key, new_val.clone());
@@ -1716,6 +1753,7 @@ impl Editor {
         &mut self,
         moved: &[Ref],
         already_connected: &HashSet<(Ref, Ref)>,
+        cached_same_assembly: Option<&HashSet<Ref>>,
     ) -> JointPreview {
         const FACE_PROPS: [&str; 6] = [
             "RightSurface",
@@ -1747,22 +1785,35 @@ impl Editor {
         let carried: HashSet<Ref> = moved.iter().copied().collect();
         // Same-assembly filter (`PartMover._rootPartSet`): don't weld to parts already
         // rigidly assembled with the dragged parts.
-        let same_assembly: HashSet<Ref> = rigid_assembly(&self.game.doc, moved).into_iter().collect();
+        let owned_assembly;
+        let same_assembly: &HashSet<Ref> = match cached_same_assembly {
+            Some(cached) => cached,
+            None => {
+                owned_assembly = rigid_assembly(&self.game.doc, moved).into_iter().collect();
+                &owned_assembly
+            }
+        };
         self.game.scene.sync(&mut self.game.doc);
 
         for &a in moved {
             let Some(sa) = self.game.scene.get(a).map(|sp| self.solid_of(sp)) else { continue };
             let ra = sa.size.length() / 2.0;
             let a_humanoid = in_humanoid_model(&self.game.doc, a);
-            let others: Vec<(Ref, Solid)> = self
-                .game
-                .scene
-                .parts
-                .iter()
-                .filter(|sp| !carried.contains(&sp.r) && !same_assembly.contains(&sp.r))
-                .filter(|sp| (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05)
-                .map(|sp| (sp.r, self.solid_of(sp)))
-                .collect();
+            let h = sa.size.abs() * 0.5;
+            let ext = sa.xf.rot.x_axis.abs() * h.x
+                + sa.xf.rot.y_axis.abs() * h.y
+                + sa.xf.rot.z_axis.abs() * h.z
+                + Vec3::splat(0.06);
+            let mut others: Vec<(Ref, Solid)> = Vec::new();
+            self.game.scene.query_aabb(sa.xf.pos - ext, sa.xf.pos + ext, |_idx, sp| {
+                if !carried.contains(&sp.r)
+                    && !same_assembly.contains(&sp.r)
+                    && (sp.xf.pos - sa.xf.pos).length() <= ra + sp.size.length() / 2.0 + 0.05
+                {
+                    others.push((sp.r, self.solid_of(sp)));
+                }
+                true
+            });
             for (b, sb) in others {
                 if already_connected.contains(&(a, b)) || joined(&self.game.doc, a, b) {
                     continue;
@@ -1853,7 +1904,7 @@ impl Editor {
     /// each moved part to every part it touches face to face (including Terrain).
     #[allow(dead_code)]
     pub(crate) fn surface_joints(&mut self, moved: &[Ref]) -> Vec<(Ref, Ref)> {
-        let preview = self.compute_joint_preview(moved, &HashSet::new());
+        let preview = self.compute_joint_preview(moved, &HashSet::new(), None);
         self.create_preview_joints(&preview)
     }
 
@@ -1901,32 +1952,48 @@ impl Editor {
         } else {
             &[-sel_half_along, 0.0, sel_half_along]
         };
+        // For Scale, ignore degenerate soft snaps that would collapse the part
+        // to <= MIN_PART_SIZE (e.g. snapping the +Y face down onto a flush
+        // Baseplate at the -Y face), which would otherwise poison snap_origin
+        // with MIN_PART_SIZE (0.001).
+        let min_valid_scale_dist = -(2.0 * sel_half_along - rustudio_core::mech::MIN_PART_SIZE) + 1e-4;
 
-        let origin_coord = box_center.dot(dir);
         let mut raw_snaps: Vec<AxisSoftSnap> = Vec::new();
         let mut seen_dists: Vec<f32> = Vec::new();
 
-        for sp in &self.game.scene.parts {
+        let abs_perp1 = perp1.abs();
+        let abs_perp2 = perp2.abs();
+        let abs_dir = dir.abs();
+        let slab_hits = |lo: Vec3, hi: Vec3| -> bool {
+            let nc = (lo + hi) * 0.5;
+            let nh = (hi - lo) * 0.5;
+            let rel = nc - box_center;
+            rel.dot(perp1).abs() <= p1_half + nh.dot(abs_perp1)
+                && rel.dot(perp2).abs() <= p2_half + nh.dot(abs_perp2)
+                && rel.dot(dir).abs() <= 1023.0 + nh.dot(abs_dir)
+        };
+
+        self.game.scene.query_aabb_pred(slab_hits, |_idx, sp| {
             if carried.contains(&sp.r) {
-                continue;
+                return true;
             }
             if matches!(self.game.doc.prop(sp.r, "CanQuery"), Some(Variant::Bool(false))) {
-                continue;
+                return true;
             }
             // Reject parts whose OBB doesn't overlap our swept slab perpendicular to `dir`.
             let rel = sp.xf.pos - box_center;
             let b_p1 = half_extent(&sp.xf, sp.size, perp1);
             if rel.dot(perp1).abs() > p1_half + b_p1 {
-                continue;
+                return true;
             }
             let b_p2 = half_extent(&sp.xf, sp.size, perp2);
             if rel.dot(perp2).abs() > p2_half + b_p2 {
-                continue;
+                return true;
             }
-            let part_coord = sp.xf.pos.dot(dir);
+            let rel_coord = rel.dot(dir);
             let part_half = half_extent(&sp.xf, sp.size, dir);
-            if (part_coord - origin_coord).abs() - part_half > 1023.0 {
-                continue;
+            if rel_coord.abs() - part_half > 1023.0 {
+                return true;
             }
             // Reject glancing-only parts (e.g. spheres/rotated faces with no face normal
             // within `|n · dir| >= 0.3`, matching Studio `getSoftSnaps.thresholdCast`).
@@ -1937,11 +2004,12 @@ impl Editor {
                 .iter()
                 .any(|f| f.normal.dot(dir).abs() >= 0.3);
             if !has_aligned_face {
-                continue;
+                return true;
             }
 
-            // Collect target snap planes along `dir`: both front and back faces, plus center for Move.
-            let target_planes: [f32; 3] = [part_coord - part_half, part_coord, part_coord + part_half];
+            // Collect target snap planes along `dir` relative to `box_center`:
+            // both front and back faces, plus center for Move.
+            let target_planes: [f32; 3] = [rel_coord - part_half, rel_coord, rel_coord + part_half];
             let plane_count = if is_scale { 2 } else { 3 };
             let planes: &[f32] = if is_scale {
                 &[target_planes[0], target_planes[2]]
@@ -1951,8 +2019,11 @@ impl Editor {
 
             for &tp in planes {
                 for &so in sel_offsets {
-                    let dist = tp - (origin_coord + so);
+                    let dist = tp - so;
                     if dist.abs() > 1023.0 {
+                        continue;
+                    }
+                    if is_scale && dist <= min_valid_scale_dist {
                         continue;
                     }
                     if seen_dists.iter().any(|d| (d - dist).abs() < 0.001) {
@@ -1966,7 +2037,8 @@ impl Editor {
                     raw_snaps.push(AxisSoftSnap { distance: dist, point });
                 }
             }
-        }
+            true
+        });
 
         // Keep the `max_snaps` closest snaps to the starting position.
         raw_snaps.sort_by(|a, b| a.distance.abs().total_cmp(&b.distance.abs()));
@@ -2147,7 +2219,7 @@ impl Editor {
         if !(t >= 0.0) {
             return;
         }
-        let want = ray.at(t) - grab;
+        let want = (ray.origin - grab) + ray.dir * t;
         let target_delta = Xform { pos: want, rot: Mat3::IDENTITY };
         let (achieved_delta, moved_parts, orig_cframes) = {
             let Ok(mut ik) = ik_session.0.lock() else { return };
@@ -2260,24 +2332,43 @@ impl Editor {
     /// Collisions: whether parts at these (CFrame, Size) would overlap any
     /// part that isn't among them by more than COLLISION_OVERLAP.
     pub(crate) fn overlaps_others(&self, moved: &[(Ref, Xform, Vec3)]) -> bool {
+        self.overlaps_others_tol(moved, rustudio_core::mech::COLLISION_OVERLAP)
+    }
+
+    pub(crate) fn overlaps_others_tol(&self, moved: &[(Ref, Xform, Vec3)], tol: f32) -> bool {
         let skip: HashSet<Ref> = moved.iter().map(|(r, _, _)| *r).collect();
         let terrain = self.game.terrain_drawn.as_ref().filter(|(_, tr, _)| {
             !matches!(self.game.doc.prop(*tr, "CanCollide"), Some(Variant::Bool(false)))
         });
+        let aabb_pad = Vec3::splat((-tol).max(0.0) + 1e-3);
         moved.iter().any(|(r, xf, size)| {
             if terrain.is_some_and(|(_, _, vox)| {
-                obb_overlaps_terrain(vox, xf, *size, rustudio_core::mech::COLLISION_OVERLAP)
+                obb_overlaps_terrain(vox, xf, *size, tol)
             }) {
                 return true;
             }
             let kind = self.game.scene.get(*r).map(|sp| sp.draw.mesh).unwrap_or(MeshKind::Block);
             let a = Solid { xf: *xf, size: *size, kind };
             let ra = size.length() * 0.5;
-            self.game.scene.parts.iter().zip(&self.game.scene.bounds).any(|(sp, bd)| {
-                !skip.contains(&sp.r)
-                    && (bd.truncate() - xf.pos).length() <= ra + bd.w
-                    && solids_overlap(&a, &self.solid_of(sp), rustudio_core::mech::COLLISION_OVERLAP)
-            })
+            let h = size.abs() * 0.5;
+            let ext = xf.rot.x_axis.abs() * h.x
+                + xf.rot.y_axis.abs() * h.y
+                + xf.rot.z_axis.abs() * h.z
+                + aabb_pad;
+            let mut hit = false;
+            self.game.scene.query_aabb(xf.pos - ext, xf.pos + ext, |idx, sp| {
+                if !skip.contains(&sp.r) {
+                    let bd = self.game.scene.bounds[idx];
+                    if (bd.truncate() - xf.pos).length() <= ra + bd.w
+                        && solids_overlap(&a, &self.solid_of(sp), tol)
+                    {
+                        hit = true;
+                        return false;
+                    }
+                }
+                true
+            });
+            hit
         })
     }
 }
@@ -2416,14 +2507,12 @@ pub(crate) fn clamp_with_step(val: f64, min: f64, max: f64, step: f64) -> f64 {
 /// with `clamp_with_step`. So scaling a `16.5` part inward with `grid = 8` steps
 /// `16.5 -> 8.5 -> 0.5` instead of snapping to `16.0`.
 pub(crate) fn snap_scale_delta_from(
-    extent: f32,
+    (min_delta, max_delta): (f32, f32),
     raw_delta: f32,
     grid: f32,
     symmetric: bool,
     origin: f32,
 ) -> f32 {
-    let e = extent as f64;
-    let min_size = rustudio_core::mech::MIN_PART_SIZE as f64;
     let mult = if symmetric { 2.0 } else { 1.0 };
     let g = grid as f64;
     let o = origin as f64;
@@ -2433,15 +2522,16 @@ pub(crate) fn snap_scale_delta_from(
         raw_delta as f64
     };
     let delta_size = d_snapped * mult;
-    let min_delta = min_size - e;
     let step = if g > 0.0 { g * mult } else { 0.0 };
-    let clamped = clamp_with_step(delta_size, min_delta, f64::INFINITY, step);
+    let (min, max) = (min_delta as f64, max_delta as f64);
+    let clamped = clamp_with_step(delta_size, min, max, step).clamp(min, max);
     (clamped / mult) as f32
 }
 
-/// Studio scale-handle delta snapping from `origin = 0.0`.
+/// Single-axis part drag with no soft snap.
+#[cfg(test)]
 pub(crate) fn snap_scale_delta(extent: f32, raw_delta: f32, grid: f32, symmetric: bool) -> f32 {
-    snap_scale_delta_from(extent, raw_delta, grid, symmetric, 0.0)
+    snap_scale_delta_from((mech::MIN_PART_SIZE - extent, mech::MAX_PART_SIZE - extent), raw_delta, grid, symmetric, 0.0)
 }
 
 /// Scale modifiers from ExtrudeHandlesImplementation: Ctrl centers, Alt scales all axes.
@@ -2454,11 +2544,13 @@ pub(crate) fn scaled_size(
 ) -> (Vec3, f32) {
     let mult = if symmetric { 2.0 } else { 1.0 };
     let extent = ((size[axis] as f64 + delta as f64 * mult) as f32)
-        .max(rustudio_core::mech::MIN_PART_SIZE);
+        .clamp(mech::MIN_PART_SIZE, mech::MAX_PART_SIZE);
     let mut result = size;
     if uniform {
-        let factor = (extent / size[axis]).max(rustudio_core::mech::MIN_PART_SIZE / size.min_element());
-        result *= factor;
+        let factor = (extent / size[axis])
+            .max(mech::MIN_PART_SIZE / size.min_element())
+            .min(mech::MAX_PART_SIZE / size.max_element());
+        result = mech::clamp_part_size(size * factor, false);
     } else {
         result[axis] = extent;
     }
@@ -2550,8 +2642,8 @@ mod tests {
 
         // Soft-snap increment rebasing on Scale: after hitting a soft snap at +1.0 with
         // increment 2.0, subsequent grid steps advance to +3.0, +5.0, etc.
-        assert_eq!(snap_scale_delta_from(4.0, 2.5, 2.0, false, 1.0), 3.0);
-        assert_eq!(snap_scale_delta_from(4.0, 4.6, 2.0, false, 1.0), 5.0);
+        assert_eq!(snap_scale_delta_from((-3.999, 2044.0), 2.5, 2.0, false, 1.0), 3.0);
+        assert_eq!(snap_scale_delta_from((-3.999, 2044.0), 4.6, 2.0, false, 1.0), 5.0);
 
         // Default 1.2-tall part with 0.25 snapping steps in exact 0.25 delta increments.
         let base = Vec3::new(4.0, 1.2, 2.0);
@@ -2747,6 +2839,21 @@ pub(crate) fn apply_model_pivots(doc: &mut rustudio_core::doc::Document, pivots:
         doc.set_prop_live(p.r,ustr("WorldPivotData"),Variant::OptionalCFrame(Some(xf.to_cframe())));
     }
 }
+
+/// Pivot-relative model pivot update (avoids `new.pos - rot * old.pos`
+/// cancellation far from the world origin).
+pub(crate) fn apply_model_pivots_about(
+    doc: &mut rustudio_core::doc::Document,
+    pivots: &[PivotSnapshot],
+    pivot_old: Vec3,
+    pivot_new: Vec3,
+    rot: Mat3,
+) {
+    for p in pivots {
+        let xf = p.xf.apply_about(pivot_old, pivot_new, rot);
+        doc.set_prop_live(p.r, ustr("WorldPivotData"), Variant::OptionalCFrame(Some(xf.to_cframe())));
+    }
+}
 /// RotateSelectionAction's matrix (Studio): 90° about world +Y.
 pub(crate) const ROTATE_MATRIX: Mat3 = Mat3::from_cols(Vec3::NEG_Z, Vec3::Y, Vec3::X);
 
@@ -2768,16 +2875,17 @@ pub(crate) fn tilt_matrix(cam_forward: Vec3) -> Mat3 {
 /// The centre a quarter turn goes about (Studio): the box around every
 /// part's corners in `basis`'s frame, back in world space.
 pub(crate) fn quarter_turn_centre(parts: &[(Xform, Vec3)], basis: &Xform) -> Vec3 {
-    let inv = basis.inverse();
+    let rt = basis.rot.transpose();
     let (mut lo, mut hi) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
     for (xf, size) in parts {
+        let rel_center = xf.pos - basis.pos;
         for i in 0..8 {
             let s = Vec3::new(
                 if i & 1 == 0 { -0.5 } else { 0.5 },
                 if i & 2 == 0 { -0.5 } else { 0.5 },
                 if i & 4 == 0 { -0.5 } else { 0.5 },
             );
-            let p = inv.apply(xf.apply(*size * s));
+            let p = rt * (rel_center + xf.rot * (*size * s));
             lo = lo.min(p);
             hi = hi.max(p);
         }
@@ -2792,10 +2900,14 @@ pub(crate) fn round_turned(xf: Xform) -> Xform {
     fn r(v: f32) -> f32 {
         if v.abs() < 1e-5 {
             0.0
-        } else if v > 0.0 {
-            (v * 1e6 - 0.5).ceil() / 1e6
         } else {
-            (v * 1e6 + 0.5).floor() / 1e6
+            let d = v as f64;
+            let rounded = if d > 0.0 {
+                (d * 1e6 - 0.5).ceil() / 1e6
+            } else {
+                (d * 1e6 + 0.5).floor() / 1e6
+            };
+            rounded as f32
         }
     }
     let pos = Vec3::new(r(xf.pos.x), r(xf.pos.y), r(xf.pos.z));
@@ -2829,16 +2941,15 @@ pub(crate) fn quarter_turn_selection(doc: &mut rustudio_core::doc::Document, par
     let Some(&(_, basis, _)) = boxes.last() else { return };
     let shapes: Vec<(Xform, Vec3)> = boxes.iter().map(|&(_, xf, size)| (xf, size)).collect();
     let centre = quarter_turn_centre(&shapes, &basis);
-    let delta = Xform { pos: centre - m * centre, rot: m };
     let pivots = selected_model_pivots(doc);
     let mut changes = Vec::new();
     for (r, xf, _) in boxes {
         let old = doc.prop(r, "CFrame");
-        let new = Variant::CFrame(round_turned(Xform { pos: delta.apply(xf.pos), rot: m * xf.rot }).to_cframe());
+        let new = Variant::CFrame(round_turned(xf.apply_about(centre, centre, m)).to_cframe());
         doc.set_prop_live(r, ustr("CFrame"), new.clone());
         changes.push((r, ustr("CFrame"), old, new));
     }
-    apply_model_pivots(doc, &pivots, delta);
+    apply_model_pivots_about(doc, &pivots, centre, centre, m);
     changes.extend(pivot_changes(doc, &pivots));
     doc.record_props(if tilt { "SelectionTilt" } else { "SelectionRotate" }, changes);
 }

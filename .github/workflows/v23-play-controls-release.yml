@@ -1,4 +1,4 @@
-name: RuStudio V28 Android Storage Import signed ARM64 release
+name: RuStudio V29 upstream 0.11.1 signed ARM64 release
 # This workflow builds the selected V25 source ref and signs with the existing V19 certificate.
 
 on:
@@ -29,11 +29,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v28-storage-import-1004026
+  group: rustudio-v29-upstream-0.11.1-1004027
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004026"
+  ANDROID_VERSION_CODE: "1004027"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -65,6 +65,11 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           checks = {
+              "official 0.11.1 base": ('Cargo.toml', 'version = "0.11.1"'),
+              "upload_asset schema": ('src/mcp/tools.rs', 'tool!("upload_asset"'),
+              "upload_assets schema": ('src/mcp/tools.rs', 'tool!("upload_assets"'),
+              "upload_asset dispatch": ('src/mcp/exec.rs', '"upload_asset" => self.mcp_upload_asset(a)'),
+              "upload_assets dispatch": ('src/mcp/exec.rs', '"upload_assets" => self.mcp_upload_assets(a)'),
               "play_select schema": ('src/mcp/tools.rs', 'tool!("play_select"'),
               "play_move_tool schema": ('src/mcp/tools.rs', 'tool!("play_move_tool"'),
               "play_test_report schema": ('src/mcp/tools.rs', 'tool!("play_test_report"'),
@@ -109,6 +114,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Focused background scope regression tests
+        run: |
+          rustc --edition=2021 --test src/mcp/background_session.rs -o "$RUNNER_TEMP/background-session-tests"
+          "$RUNNER_TEMP/background-session-tests" --quiet
 
       - name: Focused Android storage ZIP tests
         run: |
@@ -167,7 +177,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V28 Android Storage Import ARM64 release APK
+      - name: Build V29 upstream 0.11.1 ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -183,7 +193,8 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004026"
+          test "$version_code" = "1004027"
+          grep -F "versionName='0.11.1'" "$RUNNER_TEMP/badging.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
@@ -196,34 +207,35 @@ jobs:
           actual=$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")
           test -n "$expected"
           test "$expected" = "$actual"
+          test "$actual" = c327ff88f970b311d25d41feedef1ef43ae471fef0467533bf33210ad0e40eff
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V28-Storage-Import-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V28-Storage-Import-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V29-0.11.1-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V29-0.11.1-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V28-Storage-Import-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V29-0.11.1-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v28-storage-import-arm64
+          name: rustudio-v29-upstream-0.11.1-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V28 release asset for Samsung download
+      - name: Publish V29 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v28-1004026
-          name: RuStudio V28 — Android Storage Import
+          tag_name: rustudio-v29-1004027
+          name: RuStudio V29 — upstream 0.11.1
           body: |
-            ARM64 Android release for updating RuStudio V27. Adds explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
-            versionCode: 1004026 (V28: 1004026).
+            ARM64 Android release based on official v0.11.1 for updating RuStudio V28. Retains explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
+            versionCode: 1004027 (V29: 1004027).
             Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. The grant is revoked on lock, place/session change, service stop or permission change.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
-            The workflow runs focused background permission tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
+            The workflow runs focused background permission and ZIP tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V28-Storage-Import-arm64.apk
+            release-dist/RuStudio-V29-0.11.1-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false

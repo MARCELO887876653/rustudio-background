@@ -789,14 +789,11 @@ impl FrameReader {
     }
 }
 
-pub(crate) fn sync_received_shared(decoder: &mut crate::replicator::Decoder, known: &Mutex<crate::writer::SharedSent>) {
-    if !decoder.has_new_shared() {
-        return;
-    }
-    let mut guard = known.lock().unwrap();
-    for hash in decoder.drain_new_shared() {
-        guard.insert(hash);
-    }
+#[cfg(not(target_arch = "wasm32"))]
+enum ProtocolReply {
+    PingBack(crate::replicator::PingData),
+    LargeReplicatorAck { channel_id: u8, frame_id: u32 },
+    Marker(u32),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -811,9 +808,9 @@ async fn receive_lane(
     ready_done: Arc<AtomicBool>,
     lane_ended: Arc<AtomicBool>,
     shared_schema: Arc<Mutex<Option<Schema>>>,
-    shared_known: Arc<Mutex<crate::writer::SharedSent>>,
+    shared_sent: Arc<Mutex<crate::writer::SharedSent>>,
     next_id: Arc<AtomicU64>,
-    ping_back_tx: tokio::sync::mpsc::UnboundedSender<crate::replicator::PingData>,
+    reply_tx: tokio::sync::mpsc::UnboundedSender<ProtocolReply>,
     last_rx_wall_ms: Arc<AtomicU64>,
     transport_closed: Arc<AtomicBool>,
 ) {
@@ -821,7 +818,10 @@ async fn receive_lane(
         return;
     };
     let primary = channel == CH_REPLICATION && tag == lane_tag(1);
+    let large_rep_rx = channel == CH_REPLICATION && tag == lane_tag(12);
+    let rep_ctrl = channel == CH_REPLICATION && tag == TAG_CTRL;
     let mut decoder = Decoder::new();
+    decoder.set_sent_shared(shared_sent);
     let mut reader = FrameReader::new();
     let mut pending: Vec<RepOp> = Vec::with_capacity(BATCH_SIZE);
     let mut schema_frame = Vec::new();
@@ -888,7 +888,78 @@ async fn receive_lane(
             use std::io::Write;
             let _ = file.write_all(&rtcio::frame(&frame));
         }
-        if !primary || frame.is_empty() {
+        if frame.is_empty() {
+            continue;
+        }
+        if !primary {
+            if large_rep_rx {
+                let frame = if frame[0] == packet_id::COMPRESSED {
+                    match crate::replicator::decompress_packet(&frame[1..]) {
+                        Ok(inner) if !inner.is_empty() => inner,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            log::warn!(
+                                "Team Create lane 12 compressed packet error (place={place}, bytes={}): {error:?}",
+                                frame.len()
+                            );
+                            continue;
+                        }
+                    }
+                } else {
+                    frame
+                };
+                if let Some((channel_id, frame_id)) =
+                    crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+                {
+                    let _ = reply_tx.send(ProtocolReply::LargeReplicatorAck { channel_id, frame_id });
+                }
+                if matches!(frame[0], packet_id::SOLID_MESH | packet_id::LARGE_REPLICATOR_PULL) {
+                    let prev_errors = decoder.errors.len();
+                    let ops = decoder.decode_frame(frame[0], &frame[1..]);
+                    if decoder.errors.len() != prev_errors {
+                        if let Some(error) = decoder.errors.last() {
+                            log::warn!(
+                                "Team Create lane 12 LargeReplicator decode warning (place={place}): {error}"
+                            );
+                        }
+                        decoder.errors.truncate(prev_errors);
+                    }
+                    if !ops.is_empty() {
+                        let remaining = {
+                            let state = initial.lock().unwrap();
+                            if let Some(btx) = state.builder.as_ref() {
+                                let _ = btx.send(BuilderMsg::Ops(ops));
+                                None
+                            } else {
+                                Some(ops)
+                            }
+                        };
+                        if let Some(ops) = remaining {
+                            while !ready_done.load(Ordering::Acquire) {
+                                if cancel.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                            }
+                            if !emit(&tx, &cancel, LiveEvent::Batch(ops)).await {
+                                return;
+                            }
+                        }
+                    }
+                }
+            } else if rep_ctrl && frame[0] == 0x01 {
+                let hex: String = frame.iter().take(24).map(|b| format!("{b:02x}")).collect();
+                log::warn!(
+                    "Team Create control stream notice (place={place}, len={}, head={hex})",
+                    frame.len()
+                );
+            } else if channel == CH_REPLICATION && !rep_ctrl {
+                log::debug!(
+                    "Team Create non-primary replication lane frame (place={place}, lane={tag:02x?}, packet={:#04x}, bytes={})",
+                    frame[0],
+                    frame.len()
+                );
+            }
             continue;
         }
         if let Some(file) = capture.as_mut() {
@@ -918,6 +989,14 @@ async fn receive_lane(
         } else {
             frame
         };
+        if let Some((channel_id, frame_id)) =
+            crate::replicator::decode_large_replicator_frame_end(frame[0], &frame[1..])
+        {
+            let _ = reply_tx.send(ProtocolReply::LargeReplicatorAck { channel_id, frame_id });
+        }
+        if let Some(marker_id) = crate::replicator::decode_marker_request(frame[0], &frame[1..]) {
+            let _ = reply_tx.send(ProtocolReply::Marker(marker_id));
+        }
         if frame[0] == packet_id::SET_GLOBALS {
             initial.lock().unwrap().streaming = frame.get(1) == Some(&1);
             match crate::replicator::assigned_peer_scope(&frame[1..]) {
@@ -945,9 +1024,6 @@ async fn receive_lane(
         }
         let errors = decoder.errors.len();
         let ops = decoder.decode_frame(frame[0], &frame[1..]);
-        if decoder.has_new_shared() {
-            sync_received_shared(&mut decoder, &shared_known);
-        }
         if !decoder.skipped.is_empty() {
             let kinds: Vec<String> = decoder.skipped.drain(..).map(|k| format!("{k:#04x}")).collect();
             let saved = save_unknown_frame(&schema_frame, &frame, &kinds.join("-"));
@@ -1060,7 +1136,7 @@ async fn receive_lane(
         }
         for op in &ops {
             if let RepOp::Ping(ping) = op {
-                let _ = ping_back_tx.send(*ping);
+                let _ = reply_tx.send(ProtocolReply::PingBack(*ping));
             }
         }
         reserve_seen_ids(&next_id, &ops);
@@ -1235,7 +1311,7 @@ async fn run(
         return Ok(());
     }
     let shared_schema = Arc::new(Mutex::new(None::<Schema>));
-    let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+    let shared_sent = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
     let seen_sync = Arc::new(AtomicBool::new(false));
     let lane_ended = Arc::new(AtomicBool::new(false));
     let builder = build_in_background.then(|| spawn_initial_builder(tx.clone(), cancel.clone()));
@@ -1248,9 +1324,11 @@ async fn run(
     let mut finish_rx: Option<mpsc::Receiver<()>> = None;
     let mut held_lanes = vec![rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(0)).await?];
     let mut replication = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(1)).await?;
-    for seq in [2, 4, 7, 8, 9, 10, 12, 13] {
+    for seq in [2, 4, 7, 8, 9, 10] {
         held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(seq)).await?);
     }
+    let mut large_rep_lane = rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(12)).await?;
+    held_lanes.push(rtcio::open_lane(&connection, CH_REPLICATION, lane_tag(13)).await?);
     let mut replication_control = rtcio::open_lane(&connection, CH_REPLICATION, TAG_CTRL).await?;
     rtcio::send(&mut replication_control, &[0, 0]).await?;
     for (lane, stream) in [(3u32, 2u32), (5, 4), (6, 6), (11, 8)] {
@@ -1281,18 +1359,20 @@ async fn run(
     let mut ready = false;
     let mut sent_stream_request = false;
     let mut rejected_document_edit = false;
-    let mut gate = EditGate::with_shared(shared_known.clone());
+    let mut gate = EditGate::with_shared(shared_sent.clone());
     // The last edits written, logged if the server ends the session, so a
     // reset ("Error while receiving data") can be traced to an item.
     let mut recent: std::collections::VecDeque<(Instant, String)> = Default::default();
     let mut dgram_capture = std::env::var("RUSTUDIO_TC_LANES_OUT").ok().and_then(|dir| {
         std::fs::File::create(std::path::Path::new(&dir).join("datagrams.bin")).ok()
     });
-    let (ping_back_tx, mut ping_back_rx) =
-        tokio::sync::mpsc::unbounded_channel::<crate::replicator::PingData>();
+    let (reply_tx, mut reply_rx) =
+        tokio::sync::mpsc::unbounded_channel::<ProtocolReply>();
     let mut dgram_ping_seq: u64 = 1;
     let mut dgram_ping_backs: u64 = 0;
     let mut reliable_ping_backs: u64 = 0;
+    let mut lr_acks: u64 = 0;
+    let mut marker_replies: u64 = 0;
     let mut dgram_closed = false;
     let mut last_rx_dgrams = connection.stats().udp_rx.datagrams;
     last_rx_wall_ms.store(now_wall_ms(), Ordering::Relaxed);
@@ -1329,25 +1409,53 @@ async fn run(
                     }
                 }
             }
-            Some(ping) = ping_back_rx.recv() => {
-                let body = crate::writer::ping_back(&ping);
-                if let Err(error) = rtcio::send(&mut replication, &body).await {
-                    transport_closed.store(true, Ordering::Release);
-                    emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
-                    break 'session;
-                }
-                reliable_ping_backs += 1;
-                if reliable_ping_backs == 1 {
-                    log::info!(
-                        "Team Create: answered server reliable PingItem (place={place}, ts={})",
-                        ping.ts
-                    );
+            Some(reply) = reply_rx.recv() => {
+                match reply {
+                    ProtocolReply::PingBack(ping) => {
+                        let body = crate::writer::ping_back(&ping);
+                        if let Err(error) = rtcio::send(&mut replication, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        reliable_ping_backs += 1;
+                        if reliable_ping_backs == 1 {
+                            log::info!(
+                                "Team Create: answered server reliable PingItem (place={place}, ts={})",
+                                ping.ts
+                            );
+                        }
+                    }
+                    ProtocolReply::LargeReplicatorAck { channel_id, frame_id } => {
+                        let body = crate::writer::large_replicator_ack(channel_id, frame_id);
+                        if let Err(error) = rtcio::send(&mut large_rep_lane, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        lr_acks += 1;
+                        if lr_acks == 1 {
+                            log::info!(
+                                "Team Create: sent LargeReplicator ACK (place={place}, ch={channel_id}, frame={frame_id})"
+                            );
+                        }
+                    }
+                    ProtocolReply::Marker(id) => {
+                        let body = crate::writer::marker(id);
+                        if let Err(error) = rtcio::send(&mut replication, &body).await {
+                            transport_closed.store(true, Ordering::Release);
+                            emit(&tx, &cancel, LiveEvent::Disconnected(format!("The Team Create connection ended: {error}"))).await;
+                            break 'session;
+                        }
+                        marker_replies += 1;
+                        log::info!("Team Create: answered server Marker request (place={place}, id={id})");
+                    }
                 }
             }
             incoming = connection.accept_uni() => {
                 match incoming {
                     Ok(stream) => {
-                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_known.clone(), next_id.clone(), ping_back_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
+                        tokio::spawn(receive_lane(place, stream, tx.clone(), cancel.clone(), seen_sync.clone(), initial.clone(), ready_done.clone(), lane_ended.clone(), shared_schema.clone(), shared_sent.clone(), next_id.clone(), reply_tx.clone(), last_rx_wall_ms.clone(), transport_closed.clone()));
                     }
                     Err(_) => {
                         transport_closed.store(true, Ordering::Release);
@@ -1514,7 +1622,7 @@ async fn run(
     transport_closed.store(true, Ordering::Release);
     if !cancel.load(Ordering::Acquire) {
         log::info!(
-            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs})"
+            "Team Create session ended (place={place}, ping_backs: dgram={dgram_ping_backs}, reliable={reliable_ping_backs}, lr_acks={lr_acks}, markers={marker_replies})"
         );
         if !recent.is_empty() {
             log::warn!("Team Create session ended (place={place}); the last {} edit(s) written, oldest first:", recent.len());
@@ -1547,8 +1655,9 @@ pub(crate) enum Outcome {
 #[derive(Default)]
 pub(crate) struct EditGate {
     failed: std::collections::HashSet<u64>,
-    /// Shared strings (script Source, Tags, etc.) already received from or sent
-    /// to the server on this connection.
+    /// Shared strings (script Source, Tags, etc.) already sent from this client
+    /// to the server on this connection (never populated from server-received
+    /// strings, because the server keeps separate sent/received dictionaries).
     shared: Arc<Mutex<crate::writer::SharedSent>>,
     /// Mirrors `SET_GLOBALS` byte 0 (streaming enabled): gates the `0x8d` mode byte.
     terrain_streaming: bool,
@@ -1864,10 +1973,12 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn edit_gate_deduplicates_shared_strings_received_from_server() {
+    fn edit_gate_sends_inline_shared_string_even_after_server_sent_same_source() {
         let s = schema();
         let src = "print('hello from replicated script')\n".repeat(12);
-        let initial_frame = crate::writer::create(
+        // Server → client sends a script with `src` (populates server's sent
+        // table and client's received table, NOT server's received table).
+        let server_initial = crate::writer::create(
             &s,
             10,
             "ModuleScript",
@@ -1878,50 +1989,144 @@ mod tests {
             ],
         )
         .unwrap();
-        let mut dec = Decoder::new();
-        dec.schema = Some(s.clone());
-        let _ = dec.decode_frame(initial_frame[0], &initial_frame[1..]);
-        assert!(dec.errors.is_empty(), "{:?}", dec.errors);
-        assert!(!dec.shared.is_empty());
+        let shared_sent = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+        let mut client_dec = Decoder::new();
+        client_dec.schema = Some(s.clone());
+        client_dec.set_sent_shared(shared_sent.clone());
+        let _ = client_dec.decode_frame(server_initial[0], &server_initial[1..]);
+        assert!(client_dec.errors.is_empty(), "{:?}", client_dec.errors);
+        assert!(!client_dec.shared.is_empty());
 
-        let shared_known = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
-        sync_received_shared(&mut dec, &shared_known);
-
-        let mut gate = EditGate::with_shared(shared_known);
-        let out = gate.encode(
+        // Client → server creates a new script with the same `src` (e.g.
+        // pasting a playtest character whose Health / Animate Source matches
+        // an existing script in the place). The server's received table is
+        // still empty, so the first client send MUST include inline bytes.
+        let mut gate = EditGate::with_shared(shared_sent.clone());
+        let first_out = gate.encode(
             Some(&s),
             create(
                 11,
                 "ModuleScript",
                 1,
                 vec![
-                    ("Name", PropValue::String("Copy".into())),
+                    ("Name", PropValue::String("Copy1".into())),
                     ("Source", PropValue::String(src.clone())),
                 ],
             ),
         );
-        let Outcome::Frame(copy_frame) = &out[0] else {
-            panic!("expected Frame, got {out:?}");
+        let Outcome::Frame(first_frame) = &first_out[0] else {
+            panic!("expected Frame, got {first_out:?}");
         };
-        assert!(
-            copy_frame.len() + 100 < initial_frame.len(),
-            "copy frame ({}) should omit already-replicated inline shared bytes (initial {})",
-            copy_frame.len(),
-            initial_frame.len()
+        assert_eq!(
+            first_frame.len(),
+            server_initial.len() + 1, // "Copy1" vs "Orig"
+            "first client send must include inline shared bytes even if server already sent the same source"
         );
-        let ops = dec.decode_frame(copy_frame[0], &copy_frame[1..]);
-        assert!(dec.errors.is_empty(), "decode errors: {:?}", dec.errors);
+
+        // Fresh server-side receive decoder (separate from server's sent table).
+        let mut server_recv = Decoder::new();
+        server_recv.schema = Some(s.clone());
+        let ops = server_recv.decode_frame(first_frame[0], &first_frame[1..]);
+        assert!(server_recv.errors.is_empty(), "decode errors: {:?}", server_recv.errors);
         match &ops[0] {
             RepOp::NewInstance { id: 11, props, .. } => {
                 assert!(
                     props.iter().any(|(n, v)| n == "Source"
-                        && match v {
-                            PropValue::String(t) => t == &src,
-                            PropValue::CachedSharedString { bytes, .. }
-                            | PropValue::SharedString(bytes) => bytes.as_slice() == src.as_bytes(),
-                            _ => false,
-                        }),
-                    "decoded copy should resolve Source from shared table: {props:?}"
+                        && matches!(v, PropValue::CachedSharedString { bytes, .. } if bytes.as_slice() == src.as_bytes())),
+                    "server should resolve first client copy from inline bytes: {props:?}"
+                );
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
+
+        // Second client → server send of the same `src` omits inline bytes
+        // because the server now has it in its received table.
+        let second_out = gate.encode(
+            Some(&s),
+            create(
+                12,
+                "ModuleScript",
+                1,
+                vec![
+                    ("Name", PropValue::String("Copy2".into())),
+                    ("Source", PropValue::String(src.clone())),
+                ],
+            ),
+        );
+        let Outcome::Frame(second_frame) = &second_out[0] else {
+            panic!("expected Frame, got {second_out:?}");
+        };
+        assert!(
+            second_frame.len() + 100 < first_frame.len(),
+            "second client send ({}) should omit inline shared bytes (first {})",
+            second_frame.len(),
+            first_frame.len()
+        );
+        let ops2 = server_recv.decode_frame(second_frame[0], &second_frame[1..]);
+        assert!(server_recv.errors.is_empty(), "decode errors: {:?}", server_recv.errors);
+        match &ops2[0] {
+            RepOp::NewInstance { id: 12, props, .. } => {
+                assert!(
+                    props.iter().any(|(n, v)| n == "Source"
+                        && matches!(v, PropValue::CachedSharedString { bytes, .. } if bytes.as_slice() == src.as_bytes())),
+                    "server should resolve second client copy from received table: {props:?}"
+                );
+            }
+            other => panic!("expected NewInstance, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn decoder_resolves_server_echo_shared_string_marker() {
+        let s = schema();
+        let src = "return 'brand new client script'\n".repeat(8);
+        let shared_sent = Arc::new(Mutex::new(crate::writer::SharedSent::default()));
+        let mut gate = EditGate::with_shared(shared_sent.clone());
+        let out = gate.encode(
+            Some(&s),
+            create(
+                20,
+                "ModuleScript",
+                1,
+                vec![
+                    ("Name", PropValue::String("ClientNew".into())),
+                    ("Source", PropValue::String(src.clone())),
+                ],
+            ),
+        );
+        assert!(matches!(&out[0], Outcome::Frame(_)));
+        let hash = *shared_sent.lock().unwrap().keys().next().unwrap();
+
+        // Simulate the server later sending a NewObject referencing `hash`
+        // with the `<hash> 0x01` echo marker (no inline body).
+        let mut echo_frame = vec![0x83, 2, 1, 21, 0, 0, 0, 1, 0];
+        // Group 1 (early): prop 1 (Source, ty 0x06) = 16-byte hash, then 0xff.
+        echo_frame.push(1);
+        echo_frame.extend_from_slice(&hash);
+        echo_frame.push(0xff);
+        // Group 2 (normal): prop 0 (Name, ty 0x31) = "Echoed", then 0xff.
+        echo_frame.push(0);
+        echo_frame.push(6);
+        echo_frame.extend_from_slice(b"Echoed");
+        echo_frame.push(0xff);
+        // Inline shared string echo marker: <hash> 0x01.
+        echo_frame.extend_from_slice(&hash);
+        echo_frame.push(1);
+        // Parent ref 1, end sentinel 0.
+        echo_frame.extend_from_slice(&[1, 1, 0, 0, 0, 0]);
+
+        let mut client_dec = Decoder::new();
+        client_dec.schema = Some(s);
+        client_dec.set_sent_shared(shared_sent);
+        let ops = client_dec.decode_frame(echo_frame[0], &echo_frame[1..]);
+        assert!(client_dec.errors.is_empty(), "decode errors: {:?}", client_dec.errors);
+        match &ops[0] {
+            RepOp::NewInstance { id: 21, props, .. } => {
+                assert!(
+                    props.iter().any(|(n, v)| n == "Source"
+                        && matches!(v, PropValue::CachedSharedString { bytes, .. } if bytes.as_slice() == src.as_bytes())),
+                    "echo marker 0x01 should resolve Source from shared_sent: {props:?}"
                 );
             }
             other => panic!("expected NewInstance, got {other:?}"),

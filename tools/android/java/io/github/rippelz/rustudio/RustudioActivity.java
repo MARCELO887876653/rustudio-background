@@ -5,6 +5,7 @@ import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ClipDescription;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
@@ -75,7 +76,28 @@ public class RustudioActivity extends NativeActivity {
     private final AtomicBoolean lowMemoryFlag = new AtomicBoolean(false);
     private final AtomicBoolean inputBlurred = new AtomicBoolean(false);
     private final AtomicReference<String> pendingOpenPath = new AtomicReference<>(null);
-    private final ConcurrentLinkedQueue<String> imeQueue = new ConcurrentLinkedQueue<>();
+    private final ConcurrentLinkedQueue<String> imeQueue = new ConcurrentLinkedQueue<String>() {
+        @Override
+        public boolean add(String e) {
+            boolean ok = super.add(e);
+            if (ok) {
+                safeNativeImeEventsDirty();
+            }
+            return ok;
+        }
+
+        @Override
+        public boolean offer(String e) {
+            boolean ok = super.offer(e);
+            if (ok) {
+                safeNativeImeEventsDirty();
+            }
+            return ok;
+        }
+    };
+    private boolean windowMetricsObserverInstalled = false;
+    private ClipboardManager.OnPrimaryClipChangedListener clipboardListener = null;
+    private final Runnable imeDropRecheckRunnable = () -> pushWindowMetricsToNative();
 
     private ImeBridgeView imeView = null;
     private volatile boolean imeDesired = false;
@@ -97,6 +119,7 @@ public class RustudioActivity extends NativeActivity {
     private boolean pointerCaptureListenerInstalled = false;
     private volatile boolean hardwareMouseActive = false;
     private volatile boolean pointerCaptured = false;
+    private volatile boolean pointerCaptureDesired = false;
     private float lastUncapturedMouseX = Float.NaN;
     private float lastUncapturedMouseY = Float.NaN;
     private float lastTouchpadX = Float.NaN;
@@ -128,6 +151,13 @@ public class RustudioActivity extends NativeActivity {
     );
     static native void nativeHardwareMouseDetected(boolean active);
     static native void nativePointerCaptureChanged(boolean hasCapture);
+    static native void nativeWindowMetrics(float l, float t, float r, float b, float imeHeightDp);
+    static native void nativeInputBlurred();
+    static native void nativeImeEventsDirty();
+    static native void nativePendingOpenDirty();
+    static native void nativeHardwareKeyboardChanged(boolean active);
+    static native void nativeLowMemory();
+    static native void nativeHasClipboardText(boolean hasText);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -141,6 +171,7 @@ public class RustudioActivity extends NativeActivity {
         }
         installImeBridgeView();
         installCaptureView();
+        installWindowMetricsObserver();
     }
 
     private void installCaptureView() {
@@ -235,6 +266,152 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    private void safeNativeWindowMetrics(float l, float t, float r, float b, float imeHeightDp) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeWindowMetrics(l, t, r, b, imeHeightDp);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeInputBlurred() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeInputBlurred();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeImeEventsDirty() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeImeEventsDirty();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativePendingOpenDirty() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativePendingOpenDirty();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeHardwareKeyboardChanged(boolean active) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeHardwareKeyboardChanged(active);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeLowMemory() {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeLowMemory();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private void safeNativeHasClipboardText(boolean hasText) {
+        if (!nativeLibLoaded) {
+            return;
+        }
+        try {
+            nativeHasClipboardText(hasText);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    private boolean hasClipboardTextOnUiThread() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip()) {
+                return false;
+            }
+            ClipDescription desc = cm.getPrimaryClipDescription();
+            if (desc == null) {
+                return true;
+            }
+            return desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)
+                || desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+                || desc.hasMimeType("text/*");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void pushClipboardHasTextToNative() {
+        safeNativeHasClipboardText(hasClipboardTextOnUiThread());
+    }
+
+    private void pushWindowMetricsToNative() {
+        pushWindowMetricsToNative(null);
+    }
+
+    private void pushWindowMetricsToNative(WindowInsets providedInsets) {
+        try {
+            float[] insets = extractSafeInsetsDp(providedInsets);
+            float imeH = getImeHeightDp();
+            safeNativeWindowMetrics(insets[0], insets[1], insets[2], insets[3], imeH);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void installWindowMetricsObserver() {
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        Runnable install = () -> {
+            if (isFinishing() || isDestroyed() || windowMetricsObserverInstalled) {
+                return;
+            }
+            Window w = getWindow();
+            View d = w != null ? w.getDecorView() : null;
+            if (d == null) {
+                return;
+            }
+            windowMetricsObserverInstalled = true;
+            d.setOnApplyWindowInsetsListener((v, insets) -> {
+                WindowInsets applied = v.onApplyWindowInsets(insets);
+                pushWindowMetricsToNative(applied != null ? applied : insets);
+                return applied;
+            });
+            d.getViewTreeObserver().addOnGlobalLayoutListener(this::pushWindowMetricsToNative);
+            d.requestApplyInsets();
+            pushWindowMetricsToNative();
+            safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+            if (clipboardListener == null) {
+                try {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        clipboardListener = this::pushClipboardHasTextToNative;
+                        cm.addPrimaryClipChangedListener(clipboardListener);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            pushClipboardHasTextToNative();
+        };
+        if (decor != null) {
+            decor.post(install);
+        } else {
+            runOnUiThread(install);
+        }
+    }
+
     private void installCapturedPointerListenerIfNeeded(View target) {
         if (Build.VERSION.SDK_INT < 26 || target == null || pointerCaptureListenerInstalled) {
             return;
@@ -247,17 +424,29 @@ public class RustudioActivity extends NativeActivity {
             int action = event.getActionMasked();
             int source = event.getSource();
             boolean isRelative = (source & InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE;
-            boolean isTouchpad = !isRelative && ((source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD);
+            boolean isMouse = isRelative || (source & InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE;
+            boolean isTouchpad = !isMouse && ((source & InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD);
             float dx = 0.0f;
             float dy = 0.0f;
-            if (isRelative) {
-                if (action == MotionEvent.ACTION_MOVE) {
-                    dx = event.getX();
-                    dy = event.getY();
-                    int history = event.getHistorySize();
-                    for (int i = 0; i < history; i++) {
-                        dx += event.getHistoricalX(i);
-                        dy += event.getHistoricalY(i);
+            if (isMouse) {
+                if (action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_HOVER_MOVE) {
+                    if (isRelative) {
+                        dx = event.getX();
+                        dy = event.getY();
+                        int history = event.getHistorySize();
+                        for (int i = 0; i < history; i++) {
+                            dx += event.getHistoricalX(i);
+                            dy += event.getHistoricalY(i);
+                        }
+                    }
+                    if (dx == 0.0f && dy == 0.0f) {
+                        dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X);
+                        dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y);
+                        int history = event.getHistorySize();
+                        for (int i = 0; i < history; i++) {
+                            dx += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i);
+                            dy += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i);
+                        }
                     }
                 }
             } else if (isTouchpad) {
@@ -358,6 +547,7 @@ public class RustudioActivity extends NativeActivity {
             inputDeviceListener = new InputManager.InputDeviceListener() {
                 @Override
                 public void onInputDeviceAdded(int deviceId) {
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
 
                 @Override
@@ -365,6 +555,7 @@ public class RustudioActivity extends NativeActivity {
                     if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
                         releaseHardwareMouseCapture(true);
                     }
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
 
                 @Override
@@ -372,6 +563,7 @@ public class RustudioActivity extends NativeActivity {
                     if (hardwareMouseActive && !hasAnyPhysicalHardwareMouse()) {
                         releaseHardwareMouseCapture(true);
                     }
+                    safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
                 }
             };
             inputManager.registerInputDeviceListener(inputDeviceListener, new Handler(Looper.getMainLooper()));
@@ -379,16 +571,23 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
-    private void activateHardwareMouseCapture() {
+    private void noteHardwareMouseActive() {
         if (!hardwareMouseActive) {
             hardwareMouseActive = true;
             safeNativeHardwareMouseDetected(true);
+        }
+        registerInputDeviceListener();
+    }
+
+    private void activateHardwareMouseCapture() {
+        if (!hardwareMouseActive) {
+            pointerCaptureDesired = false;
+            return;
         }
         if (Build.VERSION.SDK_INT < 26 || captureView == null || imeDesired) {
             return;
         }
         installCapturedPointerListenerIfNeeded(captureView);
-        registerInputDeviceListener();
         if (hasWindowFocus() && !captureView.hasPointerCapture()) {
             try {
                 if (!captureView.hasFocus()) {
@@ -411,9 +610,12 @@ public class RustudioActivity extends NativeActivity {
             } catch (Throwable ignored) {
             }
         }
-        if (deactivateMouse && hardwareMouseActive) {
-            hardwareMouseActive = false;
-            safeNativeHardwareMouseDetected(false);
+        if (deactivateMouse) {
+            pointerCaptureDesired = false;
+            if (hardwareMouseActive) {
+                hardwareMouseActive = false;
+                safeNativeHardwareMouseDetected(false);
+            }
         }
     }
 
@@ -424,8 +626,14 @@ public class RustudioActivity extends NativeActivity {
         }
         runOnUiThread(() -> {
             if (capture) {
+                if (!hardwareMouseActive) {
+                    pointerCaptureDesired = false;
+                    return;
+                }
+                pointerCaptureDesired = true;
                 activateHardwareMouseCapture();
-            } else if (!hardwareMouseActive) {
+            } else {
+                pointerCaptureDesired = false;
                 releaseHardwareMouseCapture(false);
             }
         });
@@ -445,14 +653,13 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent ev) {
         if (isHardwareMouseEvent(ev)) {
-            activateHardwareMouseCapture();
+            noteHardwareMouseActive();
             boolean captured = Build.VERSION.SDK_INT >= 26
                     && captureView != null
                     && captureView.hasPointerCapture();
-            if (!captured) {
-                forwardUncapturedMouseEvent(ev);
+            if (captured) {
+                return true;
             }
-            return true;
         }
         return super.dispatchGenericMotionEvent(ev);
     }
@@ -460,14 +667,13 @@ public class RustudioActivity extends NativeActivity {
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
         if (isHardwareMouseEvent(ev)) {
-            activateHardwareMouseCapture();
+            noteHardwareMouseActive();
             boolean captured = Build.VERSION.SDK_INT >= 26
                     && captureView != null
                     && captureView.hasPointerCapture();
-            if (!captured) {
-                forwardUncapturedMouseEvent(ev);
+            if (captured) {
+                return true;
             }
-            return true;
         } else if ((hardwareMouseActive || pointerCaptured) && isRealFingerTouchEvent(ev)) {
             releaseHardwareMouseCapture(true);
         }
@@ -688,15 +894,32 @@ public class RustudioActivity extends NativeActivity {
     }
 
     @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+        pushWindowMetricsToNative();
+        Window w = getWindow();
+        View d = w != null ? w.getDecorView() : null;
+        if (d != null) {
+            d.requestApplyInsets();
+            d.post(this::pushWindowMetricsToNative);
+        }
+    }
+
+    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
+            applyPreferredRefreshRate();
             if (!imeDesired && lastImeHeightDp <= 10.0f) {
                 applyImmersiveMode();
             }
-            if (!imeDesired && hardwareMouseActive) {
+            if (!imeDesired && pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             }
+            pushWindowMetricsToNative();
+            safeNativeHardwareKeyboardChanged(hasHardwareKeyboard());
+            pushClipboardHasTextToNative();
         } else {
             releaseHardwareMouseCapture(false);
         }
@@ -710,6 +933,7 @@ public class RustudioActivity extends NativeActivity {
         // fire on every normal app switch even when plenty of RAM is free.
         if (level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE) {
             lowMemoryFlag.set(true);
+            safeNativeLowMemory();
         } else if (level == TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_MODERATE) {
             ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
@@ -720,6 +944,7 @@ public class RustudioActivity extends NativeActivity {
                     : 512L * 1024L * 1024L;
                 if (mi.lowMemory || mi.availMem < threshold) {
                     lowMemoryFlag.set(true);
+                    safeNativeLowMemory();
                 }
             }
         }
@@ -729,6 +954,7 @@ public class RustudioActivity extends NativeActivity {
     public void onLowMemory() {
         super.onLowMemory();
         lowMemoryFlag.set(true);
+        safeNativeLowMemory();
     }
 
     private void configureWindow() {
@@ -743,7 +969,53 @@ public class RustudioActivity extends NativeActivity {
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             window.setAttributes(lp);
         }
+        applyPreferredRefreshRate();
         applyImmersiveMode();
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applyPreferredRefreshRate() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        try {
+            Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+            if (display == null) {
+                return;
+            }
+            Display.Mode current = display.getMode();
+            Display.Mode[] modes = display.getSupportedModes();
+            if (current == null || modes == null || modes.length == 0) {
+                return;
+            }
+            Display.Mode best = current;
+            for (Display.Mode m : modes) {
+                if (m.getPhysicalWidth() == current.getPhysicalWidth()
+                        && m.getPhysicalHeight() == current.getPhysicalHeight()
+                        && m.getRefreshRate() > best.getRefreshRate() + 0.5f) {
+                    best = m;
+                }
+            }
+            WindowManager.LayoutParams lp = window.getAttributes();
+            boolean changed = false;
+            if (lp.preferredDisplayModeId != best.getModeId()) {
+                lp.preferredDisplayModeId = best.getModeId();
+                changed = true;
+            }
+            if (best.getRefreshRate() > 60.5f && Math.abs(lp.preferredRefreshRate - best.getRefreshRate()) > 0.5f) {
+                lp.preferredRefreshRate = best.getRefreshRate();
+                changed = true;
+            }
+            if (changed) {
+                window.setAttributes(lp);
+                Log.i(TAG, "Requested display mode " + best.getModeId() + " (" + best.getRefreshRate() + " Hz)");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "applyPreferredRefreshRate failed", t);
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -812,6 +1084,7 @@ public class RustudioActivity extends NativeActivity {
             String copied = copyUriToImports(intent.getData());
             if (copied != null) {
                 pendingOpenPath.set(copied);
+                safeNativePendingOpenDirty();
             }
         }
     }
@@ -895,14 +1168,40 @@ public class RustudioActivity extends NativeActivity {
     // -------------------------------------------------------------------------
 
     public float[] getSafeInsetsDp() {
+        return extractSafeInsetsDp(null);
+    }
+
+    @SuppressWarnings("deprecation")
+    private float[] extractSafeInsetsDp(WindowInsets providedInsets) {
         float density = getResources().getDisplayMetrics().density;
         if (density <= 0.0f) {
             density = 1.0f;
         }
         float l = 0f, t = 0f, r = 0f, b = 0f;
-        View decor = getWindow() != null ? getWindow().getDecorView() : null;
-        WindowInsets insets = decor != null ? decor.getRootWindowInsets() : null;
+        WindowInsets insets = providedInsets;
+        if (insets == null) {
+            View decor = getWindow() != null ? getWindow().getDecorView() : null;
+            if (decor != null) {
+                insets = decor.getRootWindowInsets();
+            }
+        }
+        if (insets == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                WindowManager wm = getWindowManager();
+                if (wm != null) {
+                    insets = wm.getCurrentWindowMetrics().getWindowInsets();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
         if (insets != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Insets cut = insets.getInsets(WindowInsets.Type.displayCutout());
+                l = Math.max(l, cut.left);
+                t = Math.max(t, cut.top);
+                r = Math.max(r, cut.right);
+                b = Math.max(b, cut.bottom);
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 DisplayCutout cutout = insets.getDisplayCutout();
                 if (cutout != null) {
@@ -911,6 +1210,20 @@ public class RustudioActivity extends NativeActivity {
                     r = Math.max(r, cutout.getSafeInsetRight());
                     b = Math.max(b, cutout.getSafeInsetBottom());
                 }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !isInMultiWindowMode()) {
+            try {
+                Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ? getDisplay()
+                    : (getWindowManager() != null ? getWindowManager().getDefaultDisplay() : null);
+                DisplayCutout cutout = display != null ? display.getCutout() : null;
+                if (cutout != null) {
+                    l = Math.max(l, cutout.getSafeInsetLeft());
+                    t = Math.max(t, cutout.getSafeInsetTop());
+                    r = Math.max(r, cutout.getSafeInsetRight());
+                    b = Math.max(b, cutout.getSafeInsetBottom());
+                }
+            } catch (Throwable ignored) {
             }
         }
         return new float[] { l / density, t / density, r / density, b / density };
@@ -956,6 +1269,10 @@ public class RustudioActivity extends NativeActivity {
                 long dropSince = imeDropSinceUptimeMs;
                 if (dropSince == 0L) {
                     imeDropSinceUptimeMs = nowMs;
+                    if (decor != null) {
+                        decor.removeCallbacks(imeDropRecheckRunnable);
+                        decor.postDelayed(imeDropRecheckRunnable, 130L);
+                    }
                     return lastImeHeightDp;
                 }
                 if (nowMs - dropSince < 120L) {
@@ -964,6 +1281,7 @@ public class RustudioActivity extends NativeActivity {
                 long sinceShowMs = nowMs - lastShowKeyboardUptimeMs;
                 if (sinceShowMs > 450L) {
                     inputBlurred.set(true);
+                    safeNativeInputBlurred();
                     imeDesired = false;
                     runOnUiThread(() -> {
                         if (imeView != null && !imeDesired) {
@@ -1083,7 +1401,7 @@ public class RustudioActivity extends NativeActivity {
                 captureView.setFocusable(true);
                 captureView.setFocusableInTouchMode(true);
             }
-            if (hardwareMouseActive) {
+            if (pointerCaptureDesired) {
                 activateHardwareMouseCapture();
             }
             if (target != null) {
@@ -1551,6 +1869,8 @@ public class RustudioActivity extends NativeActivity {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
             } else if (mode == 2) {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
+            } else if (mode == 3) {
+                orientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
             } else {
                 orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
             }
@@ -1577,6 +1897,7 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void clipboardSet(String text) {
+        safeNativeHasClipboardText(text != null && !text.isEmpty());
         runOnUiThread(() -> {
             try {
                 ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -1844,8 +2165,14 @@ public class RustudioActivity extends NativeActivity {
             }
             final Uri treeUri = data.getData();
             new Thread(() -> {
-                String copied = copyTreeUriToImports(treeUri);
-                finishFileDialog(copied);
+                String copied = null;
+                try {
+                    copied = copyTreeUriToImports(treeUri);
+                } catch (Throwable t) {
+                    Log.w(TAG, "saf-folder-copy failed", t);
+                } finally {
+                    finishFileDialog(copied);
+                }
             }, "saf-folder-copy").start();
             return;
         }
@@ -1854,32 +2181,46 @@ public class RustudioActivity extends NativeActivity {
                 finishFileDialog(null);
                 return;
             }
-            List<String> paths = new ArrayList<>();
+            final List<Uri> uris = new ArrayList<>();
             ClipData clip = data.getClipData();
             if (clip != null) {
                 for (int i = 0; i < clip.getItemCount(); i++) {
                     Uri u = clip.getItemAt(i).getUri();
-                    String p = copyUriToImports(u);
-                    if (p != null) {
-                        paths.add(p);
+                    if (u != null) {
+                        uris.add(u);
                     }
                 }
             } else if (data.getData() != null) {
-                String p = copyUriToImports(data.getData());
-                if (p != null) {
-                    paths.add(p);
-                }
+                uris.add(data.getData());
             }
-            if (paths.isEmpty()) {
+            if (uris.isEmpty()) {
                 finishFileDialog(null);
-            } else {
-                StringBuilder sb = new StringBuilder();
-                for (int i = 0; i < paths.size(); i++) {
-                    if (i > 0) sb.append('\n');
-                    sb.append(paths.get(i));
-                }
-                finishFileDialog(sb.toString());
+                return;
             }
+            new Thread(() -> {
+                String result = null;
+                try {
+                    List<String> paths = new ArrayList<>();
+                    for (Uri u : uris) {
+                        String p = copyUriToImports(u);
+                        if (p != null) {
+                            paths.add(p);
+                        }
+                    }
+                    if (!paths.isEmpty()) {
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < paths.size(); i++) {
+                            if (i > 0) sb.append('\n');
+                            sb.append(paths.get(i));
+                        }
+                        result = sb.toString();
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "saf-file-copy failed", t);
+                } finally {
+                    finishFileDialog(result);
+                }
+            }, "saf-file-copy").start();
             return;
         }
         super.onActivityResult(requestCode, resultCode, data);

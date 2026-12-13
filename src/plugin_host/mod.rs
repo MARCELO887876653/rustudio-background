@@ -258,6 +258,24 @@ impl PluginHost {
         !self.cmds.is_empty() || !self.pending_triggers.is_empty() || self.specs.iter().any(|s| s.running)
     }
 
+    /// True when the user, MCP, or a plugin-driven playtest has queued
+    /// Edit-mode commands or triggers that must run even while Play is active.
+    /// Background `Cmd::Load` entries queued during initial startup are
+    /// excluded so Edit plugins do not load mid-Play.
+    pub fn has_pending_commands(&self) -> bool {
+        !self.pending_triggers.is_empty()
+            || self.playtest.is_some()
+            || self.cmds.iter().any(|c| !matches!(c, Cmd::Load(_)))
+    }
+
+    /// Re-anchors Edit-mode plugin `task.wait`/`task.delay` wall clocks when
+    /// returning from Play so paused Edit plugins do not burst-fire timers.
+    pub fn reset_edit_timer_walls(&self) {
+        if let Some(edit) = self.edit.as_ref() {
+            edit.rt.reset_timer_walls();
+        }
+    }
+
     pub fn deferred_rev(&self) -> u64 {
         self.deferred_rev
     }
@@ -924,6 +942,8 @@ impl PluginHost {
             return None;
         }
         let mut w = e.world.take()?;
+        let was_clean = !doc.dirty();
+        let place_rev = doc.place_revision;
         // Edits the editor made since the last frame reach the plugins
         // first (signals, deleted instances lent back): otherwise the
         // after_frame below would drop their marks, and threads this resumes
@@ -945,7 +965,13 @@ impl PluginHost {
         *doc = w.doc.take().expect("edit document returned");
         self.log.extend(std::mem::take(&mut w.output));
         e.world = Some(w);
-        self.sync.after_frame(doc);
+        let touched = self.sync.after_frame(doc);
+        if !touched {
+            doc.place_revision = place_rev;
+            if was_clean {
+                doc.mark_saved_at(doc.place_revision);
+            }
+        }
         Some(r)
     }
 
@@ -1024,7 +1050,7 @@ impl PluginHost {
             return;
         }
         let was_clean = !doc.dirty();
-        let rev = doc.revision;
+        let place_rev = doc.place_revision;
         // A different document: running plugins load again into it; deferred
         // stubs stay deferred until used.
         if self.edit.as_ref().is_some_and(|e| e.doc_id != doc.id) {
@@ -1299,9 +1325,12 @@ impl PluginHost {
         let touched = self.sync.after_frame(doc);
         self.sync.note_selection(doc);
         // Plugin bookkeeping (its own instances, out of the DataModel)
-        // doesn't make the place unsaved.
-        if was_clean && doc.revision != rev && !touched {
-            doc.mark_saved_at(doc.revision);
+        // doesn't make the place unsaved or count as a local place edit.
+        if !touched {
+            doc.place_revision = place_rev;
+            if was_clean {
+                doc.mark_saved_at(doc.place_revision);
+            }
         }
     }
 
@@ -1450,7 +1479,7 @@ fn edit_loadstring(rt: &Runtime) -> mlua::Result<()> {
             return Err(mlua::Error::runtime("loadstring() is not available"));
         }
         let src = src.to_str()?.to_string();
-        let env = rustudio_engine::globals_parity::new_env(lua, None)?;
+        let env = rustudio_engine::globals_parity::new_privileged_env(lua, None)?;
         let chunk = lua.load(&src).set_name(name.unwrap_or_else(|| src.clone())).set_environment(env);
         match chunk.into_function() {
             Ok(f) => Ok((Value::Function(f), Value::Nil)),

@@ -15,9 +15,6 @@ fn main() {
     // up at runtime. Fail at link time instead: every undefined symbol must
     // come from a library in NEEDED. Weak references stay allowed.
     println!("cargo:rustc-link-arg-cdylib=-Wl,--no-undefined");
-    // Android Luau/native C++ code needs the shared NDK runtime.
-    println!("cargo:rustc-link-arg-cdylib=-Wl,--no-as-needed");
-    println!("cargo:rustc-link-arg-cdylib=-lc++_shared");
     // Android 15+ devices with 16 KB memory pages require 16 KB-aligned ELF
     // LOAD segments in 64-bit shared libraries (arm64-v8a, x86_64).
     if matches!(

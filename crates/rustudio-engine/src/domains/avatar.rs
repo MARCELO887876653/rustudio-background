@@ -55,6 +55,8 @@ pub const EVENTS: &[(&str, &str)] = &[
     ("EmoteTriggered", "Humanoid"),
     ("EmotesChanged", "HumanoidDescription"),
     ("EquippedEmotesChanged", "HumanoidDescription"),
+    // avatar_apply.luau: ApplyDescription replacing or removing a Shirt / Pants.
+    ("OutfitChanged", "BasePart"),
 ];
 /// Methods written in Luau because they yield (installed into
 /// `__rs_lua_methods` by `install`).
@@ -296,22 +298,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             },
         })
     })?;
-    // WrapDeformer's cage field (cage_rbf.rs): (reference cage, deformer
-    // cage, mesh vertices, points) as flat x, y, z lists, all in cage space;
-    // the points moved, or nil when the cages don't pair up.
-    let wrap_rbf = lua.create_function(|lua, (rest, goal, mesh, pts): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)| {
-        let v = |f: &[f32]| -> Vec<glam::Vec3> { f.chunks_exact(3).map(|c| glam::Vec3::new(c[0], c[1], c[2])).collect() };
-        match rustudio_core::cage_rbf::fit_points_near(&v(&rest), &v(&goal), &v(&mesh), &v(&pts)) {
-            Some(out) => Ok(Value::Table(lua.create_sequence_from(out.iter().flat_map(|p| [p.x, p.y, p.z]))?)),
-            None => Ok(Value::Nil),
+    let wrap_deform = lua.create_function(crate::runtime::editable::deform)?;
+    let wrap_cage = lua.create_function(crate::runtime::editable::wrap_cage)?;
+    let wrap_target = lua.create_function(crate::runtime::editable::wrap_target)?;
+    let wrap_prepare = lua.create_function(crate::runtime::editable::prepare)?;
+    let wrap_bind = lua.create_function(|lua, (deformer, cage): (Value, Value)| {
+        if let Some(d) = opt_inst(&deformer) {
+            if let Ok(w) = world(lua) {
+                crate::runtime::editable::bind_wrap_deformer(w.d().id, d, opt_inst(&cage));
+            }
         }
-    })?;
-    // Draw a part with an EditableMesh's snapshot (a WrapDeformer's result),
-    // or with its own mesh again (nil): (part, mesh or nil, centre).
-    let wrap_show = lua.create_function(|lua, (part, em, centre): (Value, Value, Value)| {
-        let Some(part) = opt_inst(&part) else { return Ok(()) };
-        let c = opt_ud::<crate::runtime::LVector3>(&centre).map(|v| v.0).unwrap_or(glam::Vec3::ZERO);
-        crate::runtime::editable::show_mesh(lua, part, opt_inst(&em), c)
+        Ok(())
     })?;
     // A client's ApplyDescription on a Humanoid the server made: the error
     // Studio's Humanoid::setupApplyDescription raises (a network client,
@@ -340,24 +337,123 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     let spawn_effects_enabled = lua.create_function(|lua, ()| {
         Ok(world(lua)?.d().spawn_effects_enabled())
     })?;
-    lua.load(include_str!("avatar_apply.luau"))
+    let refresh: mlua::Function = lua
+        .load(include_str!("avatar_apply.luau"))
         .set_name("=rustudio.avatar.apply")
-        .call::<()>((
+        .call((
             server_made,
             fire,
             load_start,
             load_poll,
-            wrap_rbf,
-            wrap_show,
+            wrap_deform,
+            wrap_bind,
             spawn_effect_played,
             spawn_effects_enabled,
             rustudio_core::mech::SPAWN_EFFECT_LIFETIME_S,
             rustudio_core::mech::SPAWN_EFFECT_DESTROY_DELAY_S,
+            wrap_prepare,
+            wrap_cage,
+            wrap_target,
         ))?;
+    lua.set_named_registry_value("rs_wrap_deformer_refresh", refresh)?;
     Ok(())
 }
 
-pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
+pub fn step(lua: &Lua, _dt: f64) -> mlua::Result<()> {
     face::step(lua)?;
+    let doc_id = match world(lua) {
+        Ok(w) => w.d().id,
+        Err(_) => return Ok(()),
+    };
+    let dirty = crate::runtime::editable::take_dirty_wrap_deformers(doc_id);
+    if !dirty.is_empty() {
+        if let Ok(refresh) = lua.named_registry_value::<mlua::Function>("rs_wrap_deformer_refresh") {
+            for r in dirty {
+                let alive = world(lua).is_ok_and(|w| w.d().exists(r));
+                if alive {
+                    if let Ok(inst) = inst_value(lua, r) {
+                        let _ = refresh.call::<()>(inst);
+                    }
+                } else {
+                    crate::runtime::editable::bind_wrap_deformer(doc_id, r, None);
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime::{RunMode, Runtime, World};
+    use rbx_dom_weak::InstanceBuilder;
+    use rustudio_core::doc::Document;
+
+    /// OutfitChanged fires once per apply on each body part a removed Shirt /
+    /// Pants covered, and on nothing when an apply leaves the clothing alone.
+    #[test]
+    fn outfit_changed_fires_on_the_parts_the_clothing_covered() {
+        let mut d = Document::new_place();
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let s = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script").with_name("T").with_property(
+                "Source",
+                r##"
+local char = Instance.new("Model"); char.Name = "Dummy"
+for _, n in {"HumanoidRootPart", "Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"} do
+    local p = Instance.new("Part"); p.Name = n; p.Parent = char
+end
+local h = Instance.new("Humanoid"); h.RigType = Enum.HumanoidRigType.R6; h.Parent = char
+char.Parent = workspace
+local other = Instance.new("Part", workspace); other.Name = "Torso"
+local log = {}
+for _, p in {char.Head, char.Torso, char["Left Arm"], char["Right Arm"], char["Left Leg"], char["Right Leg"], char.HumanoidRootPart, other} do
+    p.OutfitChanged:Connect(function(...) table.insert(log, p.Name .. ":" .. select("#", ...)) end)
+end
+local twice = 0
+char.Torso.OutfitChanged:Connect(function() twice += 1 end)
+local function flush() task.wait(); task.wait() end
+-- Nothing applied yet, nothing changed.
+flush()
+assert(#log == 0, table.concat(log, ","))
+-- An apply that leaves the (absent) clothing alone fires nothing.
+h:ApplyDescription(Instance.new("HumanoidDescription"))
+flush()
+assert(#log == 0, "no-op apply fired: " .. table.concat(log, ","))
+-- The character wears a Shirt only; a reset to no clothing removes it.
+Instance.new("Shirt", char)
+h:ApplyDescriptionReset(Instance.new("HumanoidDescription"))
+flush()
+table.sort(log)
+assert(table.concat(log, ",") == "Left Arm:0,Right Arm:0,Torso:0", table.concat(log, ","))
+assert(twice == 1, twice)
+-- Shirt and Pants together: the torso once, every limb once.
+log = {}
+Instance.new("Shirt", char); Instance.new("Pants", char)
+h:ApplyDescriptionReset(Instance.new("HumanoidDescription"))
+flush()
+table.sort(log)
+assert(table.concat(log, ",") == "Left Arm:0,Left Leg:0,Right Arm:0,Right Leg:0,Torso:0", table.concat(log, ","))
+assert(twice == 2, twice)
+-- Applying the same (empty) outfit again: nothing to change.
+log = {}
+h:ApplyDescriptionReset(Instance.new("HumanoidDescription"))
+flush()
+assert(#log == 0 and twice == 2, table.concat(log, ","))
+print("outfit-pass")
+"##
+                .to_string(),
+            ),
+        );
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(s);
+        for _ in 0..20 {
+            rt.step(1.0 / 60.0);
+        }
+        let out = rt.leave().output;
+        assert!(out.iter().any(|(_, t)| t.contains("outfit-pass")), "{out:?}");
+    }
 }

@@ -35,8 +35,21 @@ use std::sync::OnceLock;
 use rustc_hash::FxHashSet;
 use rustudio_core::doc::{Mark, Marks, Reader};
 
+#[path = "anim_graph.rs"]
+mod anim_graph;
+use anim_graph::{Composition, GraphPlayback};
+use crate::anim_replicate::GraphParams;
+
 static EMPTY_USTR: OnceLock<Ustr> = OnceLock::new();
+static ROOT_PART_USTR: OnceLock<Ustr> = OnceLock::new();
 static TRANSFORM_KEY: OnceLock<Ustr> = OnceLock::new();
+
+fn root_motion_key() -> JointName {
+    (
+        *EMPTY_USTR.get_or_init(|| ustr("")),
+        *ROOT_PART_USTR.get_or_init(|| ustr("HumanoidRootPart")),
+    )
+}
 #[cfg(target_arch = "wasm32")]
 static CFRAME_KEY: OnceLock<Ustr> = OnceLock::new();
 
@@ -89,8 +102,11 @@ struct FloatKey {
     v: f64,
     left: f64,
     right: f64,
+    /// For KeyframeSequence `NumberPose` keys: exact `(EasingStyle, EasingDirection)`.
+    /// `None` for CurveAnimation `FloatCurve` keys.
+    pose_ease: Option<(Ustr, Ustr)>,
+    packed: bool,
 }
-
 /// Studio ignores track contributions below 0.001 (measured: 0.0009 -> 0, 0.001 -> included).
 const MIN_BLEND_WEIGHT: f64 = 0.001;
 
@@ -106,26 +122,64 @@ struct BoundJoint {
 }
 
 impl BoundJoint {
-    fn channel<'a, T>(&self, channels: &'a rustc_hash::FxHashMap<JointName, T>) -> Option<&'a T> {
-        channels.get(&self.name).or_else(|| {
+    fn binding<'a>(&self, retargeter: Option<&'a Retargeter>) -> PoseBinding<'a> {
+        let channel = retargeter.and_then(|r| r.channel(self.instance));
+        PoseBinding {
+            name: channel.map_or(self.name, |c| c.source),
+            unqualified: self.unqualified,
+            channel,
+            retargeter,
+        }
+    }
+}
+
+/// Described rigs can bind a differently named source joint. Choose the
+/// channel before sampling and apply its correction before blending.
+struct PoseBinding<'a> {
+    name: JointName,
+    unqualified: bool,
+    channel: Option<&'a super::anim_retarget::Channel>,
+    retargeter: Option<&'a Retargeter>,
+}
+
+impl PoseBinding<'_> {
+    fn sample<'a, T>(&self, name: JointName, channels: &'a rustc_hash::FxHashMap<JointName, T>) -> Option<&'a T> {
+        channels.get(&name).or_else(|| {
             if self.unqualified {
                 let empty = *EMPTY_USTR.get_or_init(|| ustr(""));
-                channels.get(&(empty, self.name.1))
+                channels.get(&(empty, name.1))
             } else {
                 None
             }
         })
+    }
+
+    #[inline]
+    fn evaluate<E>(&self, sample: impl Fn(JointName) -> Result<Option<Xform>, E>) -> Result<Option<Xform>, E> {
+        let pose = sample(self.name)?;
+        if let Some(c) = self.channel {
+            return c.evaluate(pose, sample);
+        }
+        Ok(pose.map(|cf| {
+            self.retargeter.map_or(cf, |r| r.apply(super::anim_retarget::label_of_part(&self.name.1), cf))
+        }))
     }
 }
 type Retargeter = super::anim_retarget::Retargeter;
 
 struct Frame {
     t: f64,
+    /// Time returned by `GetTimeOfKeyframe` (NaN for packed 1-keyframe clips).
+    lookup_t: f64,
+    /// Whether this frame emits KeyframeReached / MarkerReached during playback.
+    fire: bool,
     name: String,
     markers: Vec<(String, String)>,
 }
 
 pub struct Seq {
+    /// Immutable AnimationGraphDefinition snapshot, shared by its tracks.
+    graph: Option<Table>,
     /// Native keyframes can be sampled without the Lua VM.
     keys: KeyframeJoints,
     /// CurveAnimation channels are Lua tables and stay on the VM thread.
@@ -133,6 +187,7 @@ pub struct Seq {
     /// CurveAnimation FaceControls FACS channels (control name -> FloatCurve keys).
     facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
     frames: Vec<Frame>,
+    packed: bool,
     length: f64,
     looped: bool,
     priority: Value,
@@ -140,6 +195,17 @@ pub struct Seq {
     curve: bool,
     /// The clip's authoring rig (its AnimationRigData), for retargeting.
     rig: Option<Rc<super::anim_retarget::Rig>>,
+    /// True when the clip has a root-level `HumanoidRootPart` track (Weight > 0),
+    /// enabling `Animator.RootMotion` / `Animator.RootMotionWeight`.
+    has_root_motion: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RootMotionCache {
+    start: Xform,
+    end: Xform,
+    last_time: f64,
+    last_cf: Xform,
 }
 
 struct Track {
@@ -148,7 +214,11 @@ struct Track {
     owner: Ref,
     rig: Ref,
     seq: Option<Rc<Seq>>,
+    graph: Option<Box<GraphPlayback>>,
     pending: Option<String>,
+    // Only tracks with overrides written before their asset arrived.
+    resolve_parameters: Option<Function>,
+    pending_graph: GraphParams,
     playing: bool,
     active: bool,
     ended: bool,
@@ -162,14 +232,21 @@ struct Track {
     fade_start: f64,
     fade_elapsed: f64,
     time: f64,
+    prev_time: f64,
+    rm_cache: Option<RootMotionCache>,
     looped: bool,
     looped_set: bool,
     priority: Value,
     priority_set: bool,
     /// Stop(0) let it go: not stepped, WeightCurrent kept (Studio).
     cut: bool,
+    /// Position in the active list. Playing an already active track
+    /// restarts it in place, even if a different track was loaded later.
+    activation: u64,
     /// Bumped on every Play() / explicit TimePosition write for replication.
     play_gen: u64,
+    /// Speed and weight edits outside fixed binds will not run again on replay.
+    external_edit: u32,
     /// True for tracks created by anim_replicate::sync (never echoed back).
     mirrored: bool,
     /// When mirrored onto the Server from a client's character Animator,
@@ -178,10 +255,22 @@ struct Track {
     origin_player: Option<Ref>,
 }
 
+impl Track {
+    fn pose_source(&self) -> Option<(&Rc<Seq>, f64, f64)> {
+        match &self.graph {
+            Some(node) => node.primary(),
+            None => Some((self.seq.as_ref()?, self.prev_time, self.time)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Tracks {
+    /// Present only during delayed client resimulation.
+    replay: Option<FxHashSet<Ref>>,
     /// Load order (iteration order of the step).
     order: Vec<Ref>,
+    activation_count: u64,
     all: rustc_hash::FxHashMap<Ref, Track>,
     seqs: rustc_hash::FxHashMap<String, Rc<Seq>>,
     /// Rig → cached animation bindings, refreshed when its topology changes.
@@ -193,8 +282,12 @@ pub struct Tracks {
     char_rigs: rustc_hash::FxHashMap<Ref, Option<Rc<super::anim_retarget::Rig>>>,
     /// (clip, rig) → its retargeter.
     retargeters: rustc_hash::FxHashMap<(usize, Ref), Rc<super::anim_retarget::Retargeter>>,
+    /// Only active for described rigs, which depend on more than topology.
+    rest_cursor: Option<u64>,
     /// Last written Transform and previous Transform per joint, plus dt, for ApplyJointVelocities.
     prev_transforms: rustc_hash::FxHashMap<Ref, (Xform, Xform, f64)>,
+    /// Last evaluated `(RootMotion, RootMotionWeight)` per `Animator` instance.
+    root_motion: rustc_hash::FxHashMap<Ref, (Xform, f32)>,
     #[cfg(target_arch = "wasm32")]
     posed_once: FxHashSet<Ref>,
     steps: u64,
@@ -210,6 +303,15 @@ pub struct Tracks {
     scratch_pose_tracks: Vec<PoseTrack>,
     scratch_rigs: Vec<(Rc<Vec<BoundJoint>>, Rc<Vec<Ref>>, std::ops::Range<usize>, f32)>,
     scratch_history: Vec<(Ref, Xform, Xform)>,
+}
+
+impl Tracks {
+    fn retain_retargeters(&mut self, keep: impl Fn(Ref) -> bool) {
+        self.retargeters.retain(|(_, r), _| keep(*r));
+        if self.rest_cursor.is_some() && !self.retargeters.values().any(|r| r.described()) {
+            self.rest_cursor = None;
+        }
+    }
 }
 
 struct RigBindings {
@@ -238,7 +340,9 @@ fn tracks(lua: &Lua) -> mlua::AppDataRefMut<'_, Tracks> {
 /// the main WeakDom or allocates Lua tables for `__rs_kfs_parts` + `convert`.
 struct ParsedKfs {
     keys: KeyframeJoints,
+    facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
     frames: Vec<Frame>,
+    packed: bool,
     length: f64,
     looped: bool,
     priority: Option<u32>,
@@ -268,6 +372,121 @@ fn numeric_asset_id(id: &str) -> Option<u64> {
     s[start..].parse().ok()
 }
 
+/// Adapted from `roblox-engine-emulator` (`src/animation/clip.rs`):
+/// Check whether a KeyframeSequence qualifies for Studio's evenly-keyed packed
+/// representation and pack keyframe times, 15-bit translations, and 15-bit
+/// smallest-3 quaternions in place.
+fn maybe_pack_kfs(
+    frames: &mut Vec<Frame>,
+    keys: &mut KeyframeJoints,
+    facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+    length: f64,
+    numbers_linear: bool,
+) -> bool {
+    let count = frames.len();
+    if count == 0 || !numbers_linear {
+        return false;
+    }
+    let mut times: Vec<f32> = frames.iter().map(|f| f.t as f32).collect();
+    times.sort_by(f32::total_cmp);
+    let first_gap = times.get(1).map_or(0.0f32, |second| second - times[0]);
+    let even_times = times
+        .windows(2)
+        .all(|pair| (pair[1] - pair[0] - first_gap).abs() <= first_gap * 0.1);
+    if !even_times {
+        return false;
+    }
+    if !keys.values().all(|list| list.len() == count && list.iter().all(|k| k.style.as_str() == "Linear")) {
+        return false;
+    }
+    if !facs.values().all(|list| list.len() == count) {
+        return false;
+    }
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| (frames[a].t as f32).total_cmp(&(frames[b].t as f32)));
+    let mut place = vec![0f32; count];
+    for (index, &ordinal) in order.iter().enumerate() {
+        place[ordinal] = index as f32;
+    }
+    let len_f32 = length as f32;
+    if count > 1 {
+        let step = len_f32 / (count - 1) as f32;
+        let at = |ordinal: usize| (place[ordinal] * step) as f64;
+        for list in keys.values_mut() {
+            for (ordinal, k) in list.iter_mut().enumerate() {
+                k.t = at(ordinal);
+            }
+        }
+        for list in facs.values_mut() {
+            for (ordinal, k) in list.iter_mut().enumerate() {
+                k.t = at(ordinal);
+                k.packed = true;
+            }
+        }
+        for (ordinal, f) in frames.iter_mut().enumerate() {
+            let nt = at(ordinal);
+            f.t = nt;
+            f.lookup_t = nt;
+        }
+    } else if let Some(only) = frames.first_mut() {
+        // Packed single-keyframe sequence: GetTimeOfKeyframe returns nil (NaN),
+        // while playback fires markers/name only if the keyframe is at t > 0.
+        only.lookup_t = f64::NAN;
+        only.fire = only.t > 0.0;
+        for list in facs.values_mut() {
+            for k in list.iter_mut() {
+                k.packed = true;
+            }
+        }
+    }
+    const PACKED_TRANSLATION: f32 = 32767.0;
+    const PACKED_ROTATION: f32 = 16383.0;
+    let rot_step = std::f32::consts::SQRT_2 / (2.0 * PACKED_ROTATION);
+    let packed_style = ustr("Packed");
+    for list in keys.values_mut() {
+        let most = list.iter().fold(0.0f32, |m, k| m.max(k.cf.pos.abs().max_element()));
+        for k in list.iter_mut() {
+            k.style = packed_style;
+            if most > 0.0 {
+                k.cf.pos = (k.cf.pos / most * PACKED_TRANSLATION).floor() * most / PACKED_TRANSLATION;
+            }
+            let mut q = k.rotation.to_array();
+            let largest = (0..4).fold(0, |best, idx| if q[idx].abs() > q[best].abs() { idx } else { best });
+            let sign = if q[largest] < 0.0 { -1.0f32 } else { 1.0f32 };
+            let mut rest = 0.0f32;
+            for idx in (0..4).filter(|&i| i != largest) {
+                q[idx] = (q[idx] * sign / rot_step).trunc() * rot_step;
+                rest += q[idx] * q[idx];
+            }
+            q[largest] = (1.0 - rest).max(0.0).sqrt();
+            k.rotation = Quat::from_array(q);
+            k.cf.rot = Mat3::from_quat(k.rotation);
+        }
+    }
+    if count > 1 && len_f32 <= 0.0 {
+        let first = order[0];
+        for list in keys.values_mut() {
+            let kept = std::mem::replace(
+                &mut list[first],
+                Key { t: 0.0, cf: super::anim_ik::ident(), rotation: Quat::IDENTITY, style: packed_style, dir: ustr("In") },
+            );
+            list.clear();
+            list.push(kept);
+        }
+        for list in facs.values_mut() {
+            let kept = list[first];
+            list.clear();
+            list.push(kept);
+        }
+        // Keep all frame entries at lookup_t = 0 so GetTimeOfKeyframe finds all names,
+        // while only the first keyframe fires markers/KeyframeReached during playback.
+        for (idx, f) in frames.iter_mut().enumerate() {
+            f.fire = idx == first;
+        }
+    }
+    true
+}
+
 fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
     let enum_name = |v: Option<Variant>, e: &str, dflt: &str| match v {
         Some(Variant::Enum(x)) => LEnumItem::from_value(e, x.to_u32())
@@ -287,12 +506,43 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         parent_name: Ustr,
         t: f64,
         out: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+        numbers_linear: &mut bool,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> String,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
+            if doc::is_a(&ci.class, "NumberPose") {
+                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                if style.as_str() != "Linear" {
+                    *numbers_linear = false;
+                }
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(ustr(&ci.name)).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: num(d.prop(c, "Value"), 0.0),
+                        left: 0.0,
+                        right: 0.0,
+                        pose_ease: Some((ustr(&style), ustr(&dir))),
+                        packed: false,
+                    });
+                }
+                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
+                continue;
+            }
+            if ci.class == "Folder" {
+                walk(d, c, parent_name, t, out, facs, numbers_linear, enum_name, num);
+                continue;
+            }
             if !doc::is_a(&ci.class, "Pose") {
                 continue;
             }
@@ -310,12 +560,14 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                     dir: enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In").into(),
                 });
             }
-            walk(d, c, cname, t, out, enum_name, num);
+            walk(d, c, cname, t, out, facs, numbers_linear, enum_name, num);
         }
     }
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = rustc_hash::FxHashMap::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
+    let mut numbers_linear = true;
     let empty = ustr("");
     let mut rig_ref = None;
     if let Some(ki) = d.dom.get_by_ref(kfs) {
@@ -331,7 +583,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
             if t > length {
                 length = t;
             }
-            walk(d, k, empty, t, &mut keys, &enum_name, &num);
+            walk(d, k, empty, t, &mut keys, &mut facs, &mut numbers_linear, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -345,10 +597,14 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
                     (m.name.clone(), v)
                 })
                 .collect();
-            frames.push(Frame { t, name: kk.name.clone(), markers });
+            frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
         }
     }
+    let packed = maybe_pack_kfs(&mut frames, &mut keys, &mut facs, length, numbers_linear);
     for list in keys.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
+    for list in facs.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
@@ -358,7 +614,7 @@ fn parse_kfs_from_doc(d: &Document, kfs: Ref) -> ParsedKfs {
         _ => None,
     };
     let rig = rig_ref.and_then(|r| super::anim_retarget::clip_rig(d, r));
-    ParsedKfs { keys, frames, length, looped, priority, rig }
+    ParsedKfs { keys, facs, frames, packed, length, looped, priority, rig }
 }
 
 fn decode_and_parse_clip(bytes: &[u8]) -> Option<DecodedClip> {
@@ -383,16 +639,20 @@ fn seq_from_parsed(lua: &Lua, p: ParsedKfs) -> mlua::Result<Seq> {
         Some(item) => Value::UserData(lua.create_userdata(item)?),
         None => Value::Nil,
     };
+    let has_root_motion = p.keys.contains_key(&root_motion_key());
     Ok(Seq {
+        graph: None,
         keys: p.keys,
         curves: Default::default(),
-        facs: Default::default(),
+        facs: p.facs,
         frames: p.frames,
+        packed: p.packed,
         length: p.length,
         looped: p.looped,
         priority,
         curve: false,
         rig: p.rig.map(Rc::new),
+        has_root_motion,
     })
 }
 
@@ -443,7 +703,8 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
                 markers.push((m.get::<String>(1)?, m.get::<Option<String>>(2)?.unwrap_or_default()));
             }
         }
-        frames.push(Frame { t: f.get("t")?, name: f.get::<Option<String>>("name")?.unwrap_or_default(), markers });
+        let ft: f64 = f.get("t")?;
+        frames.push(Frame { t: ft, lookup_t: ft, fire: true, name: f.get::<Option<String>>("name")?.unwrap_or_default(), markers });
     }
     let mut facs = rustc_hash::FxHashMap::default();
     if let Ok(Some(ft)) = t.get::<Option<Table>>("facs") {
@@ -452,18 +713,38 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
             let mut keys = Vec::new();
             for k in list.sequence_values::<Table>() {
                 let k = k?;
+                let pose_ease = match (k.get::<Option<String>>("style")?, k.get::<Option<String>>("dir")?) {
+                    (Some(s), Some(d)) => Some((ustr(&s), ustr(&d))),
+                    _ => None,
+                };
                 keys.push(FloatKey {
                     t: k.get("t")?,
                     mode: k.get::<Option<u8>>("mode")?.unwrap_or(1),
                     v: k.get::<Option<f64>>("v")?.unwrap_or(0.0),
                     left: k.get::<Option<f64>>("left")?.unwrap_or(0.0),
                     right: k.get::<Option<f64>>("right")?.unwrap_or(0.0),
+                    pose_ease,
+                    packed: false,
                 });
             }
             if !keys.is_empty() {
                 facs.insert(ustr(&name), keys);
             }
         }
+    }
+    let length = t.get::<Option<f64>>("length")?.unwrap_or(0.0);
+    let curve = t.get::<Option<bool>>("curve")?.unwrap_or(false);
+    let mut packed = false;
+    if !curve {
+        let numbers_linear = t.get::<Option<bool>>("numbers_linear")?.unwrap_or(true);
+        packed = maybe_pack_kfs(&mut frames, &mut keyframes, &mut facs, length, numbers_linear);
+        for list in keyframes.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        for list in facs.values_mut() {
+            list.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        frames.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
     let rig = match opt_inst(&t.get::<Value>("rig")?) {
         Some(r) => {
@@ -472,16 +753,21 @@ fn convert(lua: &Lua, t: &Table) -> mlua::Result<Seq> {
         }
         None => None,
     };
+    let rk = root_motion_key();
+    let has_root_motion = keyframes.contains_key(&rk) || curves.contains_key(&rk);
     Ok(Seq {
+        graph: t.get("graph")?,
         rig,
         keys: keyframes,
         curves,
         facs,
         frames,
-        length: t.get::<Option<f64>>("length")?.unwrap_or(0.0),
+        packed,
+        length,
         looped: t.get::<Option<bool>>("loop")?.unwrap_or(false),
         priority: t.get("priority")?,
-        curve: t.get::<Option<bool>>("curve")?.unwrap_or(false),
+        curve,
+        has_root_motion,
     })
 }
 
@@ -547,8 +833,10 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
     };
 
     let mut keys = KeyframeJoints::default();
+    let mut facs: rustc_hash::FxHashMap<Ustr, Vec<FloatKey>> = Default::default();
     let mut frames = Vec::new();
     let mut length = 0.0f64;
+    let mut numbers_linear = true;
 
     fn walk_poses(
         d: &rustudio_core::doc::Document,
@@ -556,32 +844,61 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         parent_name: Ustr,
         t: f64,
         keys: &mut KeyframeJoints,
+        facs: &mut rustc_hash::FxHashMap<Ustr, Vec<FloatKey>>,
+        numbers_linear: &mut bool,
         enum_name: &dyn Fn(Option<Variant>, &str, &str) -> Ustr,
         num: &dyn Fn(Option<Variant>, f64) -> f64,
     ) {
         let Some(i) = d.dom.get_by_ref(parent) else { return };
         for &c in i.children() {
             let Some(ci) = d.dom.get_by_ref(c) else { continue };
-            if !rustudio_core::doc::is_a(&ci.class, "Pose") {
+            let cname = ustr(&ci.name);
+            if rustudio_core::doc::is_a(&ci.class, "NumberPose") {
+                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                if style.as_str() != "Linear" {
+                    *numbers_linear = false;
+                }
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let val = num(d.prop(c, "Value"), 0.0);
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    let mode = match style.as_str() {
+                        "Constant" => 0,
+                        "Cubic" | "CubicV2" => 2,
+                        _ => 1,
+                    };
+                    facs.entry(cname).or_default().push(FloatKey {
+                        t,
+                        mode,
+                        v: val,
+                        left: 0.0,
+                        right: 0.0,
+                        pose_ease: Some((style, dir)),
+                        packed: false,
+                    });
+                }
+                walk_poses(d, c, parent_name, t, keys, facs, numbers_linear, enum_name, num);
                 continue;
             }
-            let cname = ustr(&ci.name);
-            if num(d.prop(c, "Weight"), 1.0) > 0.0 {
-                let cf = match d.prop(c, "CFrame") {
-                    Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
-                    _ => super::anim_ik::ident(),
-                };
-                let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
-                let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
-                keys.entry((parent_name, cname)).or_default().push(Key {
-                    t,
-                    cf,
-                    rotation: Quat::from_mat3(&cf.rot),
-                    style,
-                    dir,
-                });
+            if rustudio_core::doc::is_a(&ci.class, "Pose") {
+                if num(d.prop(c, "Weight"), 1.0) > 0.0 {
+                    let cf = match d.prop(c, "CFrame") {
+                        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf),
+                        _ => super::anim_ik::ident(),
+                    };
+                    let style = enum_name(d.prop(c, "EasingStyle"), "PoseEasingStyle", "Linear");
+                    let dir = enum_name(d.prop(c, "EasingDirection"), "PoseEasingDirection", "In");
+                    keys.entry((parent_name, cname)).or_default().push(Key {
+                        t,
+                        cf,
+                        rotation: Quat::from_mat3(&cf.rot),
+                        style,
+                        dir,
+                    });
+                }
+                walk_poses(d, c, cname, t, keys, facs, numbers_linear, enum_name, num);
+            } else if ci.class == "Folder" {
+                walk_poses(d, c, parent_name, t, keys, facs, numbers_linear, enum_name, num);
             }
-            walk_poses(d, c, cname, t, keys, enum_name, num);
         }
     }
 
@@ -592,7 +909,7 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                 continue;
             }
             let t = num(tmp.prop(k, "Time"), 0.0);
-            walk_poses(&tmp, k, ustr(""), t, &mut keys, &enum_name, &num);
+            walk_poses(&tmp, k, ustr(""), t, &mut keys, &mut facs, &mut numbers_linear, &enum_name, &num);
             let markers = kk
                 .children()
                 .iter()
@@ -606,15 +923,18 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
                     (m.name.clone(), v)
                 })
                 .collect();
-            frames.push(Frame { t, name: kk.name.clone(), markers });
+            frames.push(Frame { t, lookup_t: t, fire: true, name: kk.name.clone(), markers });
             length = length.max(t);
         }
     }
+    let packed = maybe_pack_kfs(&mut frames, &mut keys, &mut facs, length, numbers_linear);
     for list in keys.values_mut() {
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
+    for list in facs.values_mut() {
+        list.sort_by(|a, b| a.t.total_cmp(&b.t));
+    }
     frames.sort_by(|a, b| a.t.total_cmp(&b.t));
-
     let looped = matches!(tmp.prop(kfs, "Loop"), Some(Variant::Bool(true)));
     let prio_item = match tmp.prop(kfs, "Priority") {
         Some(Variant::Enum(x)) => crate::ltypes::LEnumItem::from_value("AnimationPriority", x.to_u32()),
@@ -636,16 +956,20 @@ fn try_load_kfs_native(lua: &Lua, id: &str) -> mlua::Result<Option<(Option<Rc<Se
         })
         .and_then(|r| super::anim_retarget::clip_rig(&tmp, r).map(Rc::new));
 
+    let has_root_motion = keys.contains_key(&root_motion_key());
     let s = Rc::new(Seq {
+        graph: None,
         keys,
         curves: rustc_hash::FxHashMap::default(),
-        facs: rustc_hash::FxHashMap::default(),
+        facs,
         frames,
+        packed,
         length,
         looped,
         priority,
         curve: false,
         rig,
+        has_root_motion,
     });
     tracks(lua).seqs.insert(id.to_string(), s.clone());
     Ok(Some((Some(s), false)))
@@ -877,19 +1201,23 @@ fn pose_lerp(a: &Key, b: &Key, t: f64, slerp: bool) -> Xform {
     }
     let tf = t as f32;
     let rot = if slerp {
-        let delta = (qa.conjugate() * qb).normalize();
-        let (axis, angle) = delta.to_axis_angle();
-        if angle.abs() < 1e-7 {
-            Mat3::from_quat(qa.normalize())
+        if (0.0..=1.0).contains(&tf) {
+            Mat3::from_quat(qa.slerp(qb, tf))
         } else {
-            let q = (qa * Quat::from_axis_angle(axis, (angle as f64 * t) as f32)).normalize();
-            Mat3::from_quat(q)
+            let delta = (qa.conjugate() * qb).normalize();
+            let (axis, angle) = delta.to_axis_angle();
+            if angle.abs() < 1e-7 {
+                Mat3::from_quat(qa.normalize())
+            } else {
+                let q = (qa * Quat::from_axis_angle(axis, (angle as f64 * t) as f32)).normalize();
+                Mat3::from_quat(q)
+            }
         }
     } else {
         let q = qa * (1.0 - tf) + qb * tf;
         if q.length() > 1e-8 { Mat3::from_quat(q.normalize()) } else { Mat3::IDENTITY }
     };
-    Xform { pos: a.cf.pos.lerp(b.cf.pos, tf), rot }
+    Xform { pos: a.cf.pos + (b.cf.pos - a.cf.pos) * tf, rot }
 }
 
 fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
@@ -904,10 +1232,23 @@ fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
     let next = keys.partition_point(|k| k.t <= t);
     let b = &keys[next.min(keys.len() - 1)];
     let a = &keys[next.saturating_sub(1)];
-    if a.mode == 0 || b.t <= a.t {
-        return a.v;
+    if b.t <= a.t {
+        return b.v;
     }
     let dt = b.t - a.t;
+    if let Some((style, dir)) = a.pose_ease {
+        if a.packed {
+            let u = (((t as f32) - (a.t as f32)) / (dt as f32)).clamp(0.0, 1.0);
+            let alpha = pose_alpha(u as f64, style.as_str(), dir.as_str()) as f32;
+            return ((a.v as f32) + ((b.v as f32) - (a.v as f32)) * alpha) as f64;
+        }
+        let u = (1.0 - (b.t - t) / dt).clamp(0.0, 1.0);
+        let alpha = pose_alpha(u, style.as_str(), dir.as_str());
+        return a.v + (b.v - a.v) * alpha;
+    }
+    if a.mode == 0 {
+        return a.v;
+    }
     let u = (t - a.t) / dt;
     if a.mode == 1 {
         return a.v + (b.v - a.v) * u;
@@ -922,22 +1263,37 @@ fn sample_float_keys(keys: &[FloatKey], t: f64) -> f64 {
 
 fn sample_keys(list: &[Key], t: f64) -> Option<Xform> {
     let first = list.first()?;
-    if t <= first.t {
-        return Some(first.cf);
+    let packed = first.style.as_str() == "Packed";
+    if t.is_nan() {
+        return list.last().map(|k| k.cf);
+    }
+    if t < first.t {
+        return if packed { Some(first.cf) } else { None };
     }
     // The clip loader sorts the keys by time. Exact hits use the last
-    // key at that time, except at the first endpoint.
-    let next = list.partition_point(|key| t.is_nan() || key.t <= t);
+    // key at that time (including duplicate keys at the first keyframe time).
+    let next = list.partition_point(|key| key.t <= t);
     let Some(b) = list.get(next) else { return list.last().map(|k| k.cf) };
     let a = &list[next.saturating_sub(1)];
     if b.t <= a.t {
-        return Some(a.cf);
+        return Some(b.cf);
     }
-    let alpha = pose_alpha((t - a.t) / (b.t - a.t), a.style.as_str(), a.dir.as_str());
-    let slerp = a.style.as_str() != "Linear" && a.style.as_str() != "Constant";
+    let (at, bt, tf) = (a.t as f32, b.t as f32, t as f32);
+    let span = bt - at;
+    let u = if packed {
+        ((tf - at) / span).clamp(0.0, 1.0) as f64
+    } else {
+        (1.0f32 - (bt - tf) / span).clamp(0.0, 1.0) as f64
+    };
+    let alpha = if packed {
+        u
+    } else {
+        pose_alpha(u, a.style.as_str(), a.dir.as_str())
+    };
+    // Unpacked KeyframeSequences (including Linear) use SLERP; packed sequences use NLERP.
+    let slerp = !packed && a.style.as_str() != "Constant";
     Some(pose_lerp(a, b, alpha, slerp))
 }
-
 fn rank(priority: &Value) -> i64 {
     match priority {
         Value::UserData(u) => match u.borrow::<LEnumItem>() {
@@ -970,16 +1326,21 @@ const END_FADE: f64 = 0.3;
 
 /// One track's time / weight / events; returns whether it poses its rig.
 fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
-    let pending = {
+    let (pending, mut inputs) = {
         let t = tracks(lua);
         let Some(st) = t.all.get(&r) else { return Ok(None) };
-        st.pending.clone()
+        (st.pending.clone(), st.graph.as_ref().and_then(|node| node.pending_inputs()))
     };
     if let Some(id) = pending {
         let (seq, still) = load(lua, &id)?;
+        let mut resolve = None;
+        let mut overrides = GraphParams::default();
         if let Some(st) = tracks(lua).all.get_mut(&r) {
             if let Some(seq) = &seq {
                 st.seq = Some(seq.clone());
+                st.graph = GraphPlayback::new(seq, &id);
+                inputs = st.graph.as_ref().and_then(|node| node.pending_inputs());
+                st.rm_cache = None;
                 if !st.looped_set {
                     st.looped = seq.looped;
                 }
@@ -993,7 +1354,33 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             }
             if seq.is_some() || !still {
                 st.pending = None;
+                resolve = st.resolve_parameters.take();
+                overrides = std::mem::take(&mut st.pending_graph);
             }
+        }
+        // Release the track map borrow before applying the validated
+        // bindings. They must be live before the input's initial seek.
+        if let Some(f) = resolve {
+            // An idle track can finish loading before Play. Its st.me is
+            // intentionally nil until active, so use the VM's weak cache.
+            f.call::<()>(inst_value(lua, r)?)?;
+        }
+        if !overrides.is_empty() {
+            receive_graph(lua, &inst_value(lua, r)?, &id, &overrides, None)?;
+        }
+    }
+    if let Some(inputs) = inputs {
+        // Each input resolves independently. Never recurse into another
+        // graph or seek the other branch when a delayed source arrives.
+        for (index, id) in inputs {
+            let (source, still) = load(lua, &id)?;
+            if still {
+                continue;
+            }
+            let mut t = tracks(lua);
+            let Some(st) = t.all.get_mut(&r) else { continue };
+            let Some(node) = &mut st.graph else { continue };
+            node.attach(index, &id, source, st.time);
         }
     }
     // Check deferred releases/cuts at the start of the step:
@@ -1048,6 +1435,7 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
         ImmediateEnd::None => {}
     }
 
+    let mut graph_markers = Vec::new();
     // (frames crossed, loops, stopped_natural, stopped_zero_weight, ended_now, playback generation)
     let (crossed, loops, stopped_natural, stopped_zero_weight, ended_now, generation) = {
         let mut t = tracks(lua);
@@ -1108,8 +1496,12 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                 // Studio accumulates TimePosition in f32 (even while fading out after
                 // Stop(fade > 0) so looped clips keep moving smoothly during fade-out),
                 // and fires markers/keyframes/DidLoop only while IsPlaying is true.
+                st.prev_time = st.time;
                 let before = st.time as f32;
                 let step_dt = (dt as f32) * (st.speed as f32);
+                if let Some(node) = &mut st.graph {
+                    node.advance(step_dt as f64, st.playing.then_some(&mut graph_markers));
+                }
                 let after = (before + step_dt) as f64;
                 let before_f64 = before as f64;
                 let emit_events = st.playing;
@@ -1131,6 +1523,11 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
                 };
                 if length <= 0.0 {
                     st.time = after;
+                    if st.speed >= 0.0 {
+                        events_fwd(before_f64, st.time, false, &mut crossed);
+                    } else {
+                        events_rev(st.time, before_f64, true, false, &mut crossed);
+                    }
                 } else if st.looped {
                     if st.speed >= 0.0 {
                         let wraps = (after / length).floor().max(0.0) as i64;
@@ -1204,6 +1601,20 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
     // Immediate marker/keyframe handlers can restart the same track. An end
     // belonging to the old playback must not stop or release the new one.
     let same_generation = || tracks(lua).all.get(&r).is_some_and(|s| s.play_gen == generation);
+    let fire_markers = |frame: &Frame| -> mlua::Result<()> {
+        for (name, value) in &frame.markers {
+            if !same_generation() {
+                break;
+            }
+            fire(lua, r, &format!("MarkerReached:{name}"), vec![Value::String(lua.create_string(value)?)])?;
+        }
+        Ok(())
+    };
+    // Dispatch after releasing the mutable track borrow. Like the native
+    // graph queue, forward only marker pairs, never the input keyframe names.
+    for (source, i) in graph_markers {
+        fire_markers(&source.frames[i])?;
+    }
     if !crossed.is_empty() || loops > 0 || stopped_natural || stopped_zero_weight {
         let seq = tracks(lua).all.get(&r).and_then(|s| s.seq.clone());
         if let Some(seq) = seq {
@@ -1211,15 +1622,14 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
             // then (on natural end) flip IsPlaying=false + begin 0.3s fade-out,
             // then Stopped, then DidLoop.
             for &i in &crossed {
-                for (name, value) in &seq.frames[i].markers {
-                    if same_generation() {
-                        fire(lua, r, &format!("MarkerReached:{name}"), vec![Value::String(lua.create_string(value)?)])?;
-                    }
+                if !seq.frames[i].fire {
+                    continue;
                 }
+                fire_markers(&seq.frames[i])?;
             }
             for &i in &crossed {
                 let f = &seq.frames[i];
-                if f.name != "Keyframe" && same_generation() {
+                if f.fire && f.name != "Keyframe" && same_generation() {
                     fire(lua, r, "KeyframeReached", vec![Value::String(lua.create_string(&f.name)?)])?;
                 }
             }
@@ -1286,9 +1696,18 @@ fn step_track(lua: &Lua, r: Ref, dt: f64) -> mlua::Result<Option<Ref>> {
 /// or Default while DFFlagWorkspaceAnimatorRetargetingEnabledDefault (on in
 /// Studio 0.744); Disabled is off. A script's write lives in the stub
 /// store, a place's saved value in the document.
-fn retargeting_enabled(lua: &Lua) -> mlua::Result<bool> {
-    let ws = { world(lua)?.d().workspace() };
-    let Some(ws) = ws else { return Ok(false) };
+/// Studio 0.750 also reads a boolean Workspace attribute once per
+/// animation step. See checks/parity/animation-blending.md.
+fn animation_settings(lua: &Lua) -> mlua::Result<(bool, bool)> {
+    let (ws, legacy) = {
+        let w = world(lua)?;
+        let d = w.d();
+        let Some(ws) = d.workspace() else { return Ok((false, false)) };
+        let attributes = d.dom.get_by_ref(ws).and_then(|i| i.properties.get(&rustudio_core::ukey!("Attributes")));
+        let legacy = matches!(attributes, Some(Variant::Attributes(a))
+            if matches!(a.get("RbxLegacyAnimationBlending"), Some(Variant::Bool(true))));
+        (ws, legacy)
+    };
     let mut mode: Option<u32> = None;
     if let Ok(store) = lua.named_registry_value::<Table>("rs_stub_store") {
         if let Ok(Some(t)) = store.get::<Option<Table>>(format!("{ws:?}")) {
@@ -1303,7 +1722,7 @@ fn retargeting_enabled(lua: &Lua) -> mlua::Result<bool> {
         Some(m) => m,
         None => rustudio_render::scene::enum_u32(world(lua)?.d().prop(ws, "Retargeting")).unwrap_or(0),
     };
-    Ok(mode == 2 || mode == 0)
+    Ok((mode == 2 || mode == 0, legacy))
 }
 
 /// The retargeter for a clip on a rig: the clip carries an AnimationRigData
@@ -1339,7 +1758,11 @@ fn retargeter_for(lua: &Lua, seq: &Rc<Seq>, rig: Ref) -> mlua::Result<Option<Rc<
     };
     let Some(tgt) = tgt else { return Ok(None) };
     let r = Rc::new(super::anim_retarget::initialize(&src, &tgt));
-    tracks(lua).retargeters.insert(key, r.clone());
+    let mut t = tracks(lua);
+    if r.described() && t.rest_cursor.is_none() {
+        t.rest_cursor = Some(world(lua)?.d().journal_end());
+    }
+    t.retargeters.insert(key, r.clone());
     Ok(Some(r))
 }
 
@@ -1395,7 +1818,7 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         if i.class == "AnimationConstraint" {
             for key in ["Attachment0", "Attachment1"] {
                 if let Some(Variant::Ref(a)) = d.prop(i.referent(), key) {
-                    dependencies.insert(a);
+                    note_hierarchy(a, &mut dependencies);
                 }
             }
         }
@@ -1410,23 +1833,24 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
             continue;
         };
         let name = (ustr(&parent.name), ustr(&child.name));
-        if let Some(binding) = out.iter_mut().find(|binding| binding.name == name) {
-            // Prefer a live joint to a disabled duplicate of the same channel.
-            // Keep the existing last-match rule when both have equal status,
-            // and still animate a unique disabled joint's Transform.
-            if rustudio_core::body::joint_enabled(d, i.referent())
-                || !rustudio_core::body::joint_enabled(d, binding.instance)
-            {
-                binding.instance = i.referent();
-            }
-        } else {
-            out.push(BoundJoint { name, instance: i.referent(), unqualified: false });
+        let enabled = rustudio_core::body::joint_enabled(d, i.referent());
+        if enabled {
+            // If an enabled duplicate exists for this channel, drop any earlier disabled ones
+            // while keeping all enabled Motor6Ds with the same endpoint names.
+            out.retain(|b| b.name != name || rustudio_core::body::joint_enabled(d, b.instance));
+            out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
+        } else if !out.iter().any(|b| b.name == name && rustudio_core::body::joint_enabled(d, b.instance)) {
+            out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
         }
     }
-    // A skinned rig targets Bones by name within their parent. If a part and
-    // a Bone share the same endpoints' names, the animated joint takes precedence.
+    // A skinned rig targets every Bone by (parent.Name, bone.Name), even when a
+    // Motor6D shares the same endpoint names; flat CurveAnimations match by bone.Name.
     let mut face_controls = Vec::new();
     for i in nodes {
+        if matches!(i.class.as_str(), "HumanoidRigDescription" | "Humanoid") {
+            note_hierarchy(i.referent(), &mut dependencies);
+            continue;
+        }
         if i.class == "FaceControls" {
             note_hierarchy(i.referent(), &mut dependencies);
             face_controls.push(i.referent());
@@ -1438,20 +1862,14 @@ fn joints_of(lua: &Lua, rig: Ref) -> mlua::Result<RigBindings> {
         note_hierarchy(i.referent(), &mut dependencies);
         let parent = d.dom.get_by_ref(i.parent()).map_or("", |p| p.name.as_str());
         let name = (ustr(parent), ustr(&i.name));
-        if !out.iter().any(|binding| binding.name == name) {
-            out.push(BoundJoint { name, instance: i.referent(), unqualified: false });
-        }
-    }
-    let mut seen = FxHashSet::default();
-    for binding in out.iter_mut().rev() {
-        binding.unqualified = seen.insert(binding.name.1);
+        out.push(BoundJoint { name, instance: i.referent(), unqualified: true });
     }
     Ok(RigBindings { joints: Rc::new(out), face_controls: Rc::new(face_controls), root_part, dependencies })
 }
 
 fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     let mut w = world(lua)?;
-    let t = tracks(lua);
+    let mut t = tracks(lua);
     if t.animated.is_empty() {
         // Establish a journal position before recording the first bindings.
         w.dm().discard_marks_for(Reader::AnimatorBindings);
@@ -1471,10 +1889,31 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     }) {
         return Ok(t.animated.keys().copied().collect());
     }
+    // The topology reader deliberately omits high-volume property
+    // changes. Look at the existing general journal only for the lifetime
+    // of a described rig. Ignore animation output and moving BaseParts.
+    let d = w.d();
+    if let Some(cursor) = &mut t.rest_cursor {
+        let start = std::mem::replace(cursor, d.journal_end());
+        let Some(marks) = d.marks_since(start) else {
+            return Ok(t.animated.keys().copied().collect());
+        };
+        for &mark in marks {
+            let Mark::Prop(r, key) = mark else { continue };
+            let changed = match key.as_str() {
+                "Transform" => false,
+                "CFrame" => d.class_of(r).is_some_and(|c| matches!(c.as_str(), "Attachment" | "Bone")),
+                "C0" | "C1" | "Name" | "HipHeight" | "Scale" => true,
+                _ => d.class_of(r).is_some_and(|c| c == "HumanoidRigDescription"),
+            };
+            if changed {
+                prop_marks.push(r);
+            }
+        }
+    }
     if tree_marks.is_empty() && prop_marks.is_empty() {
         return Ok(FxHashSet::default());
     }
-    let d = w.d();
     let mut changed = FxHashSet::default();
     let mut dirty = FxHashSet::default();
     for r in tree_marks {
@@ -1490,7 +1929,7 @@ fn dirty_bindings(lua: &Lua) -> mlua::Result<FxHashSet<Ref>> {
     changed.extend(prop_marks);
     if !changed.is_empty() {
         dirty.extend(t.animated.iter().filter_map(|(rig, bindings)| {
-            bindings.dependencies.iter().any(|r| changed.contains(r)).then_some(*rig)
+            (changed.contains(rig) || bindings.dependencies.iter().any(|r| changed.contains(r))).then_some(*rig)
         }));
     }
     Ok(dirty)
@@ -1576,6 +2015,15 @@ pub fn last_joint_delta(lua: &Lua, joint: Ref) -> Option<(Xform, Xform, f64)> {
     tracks(lua).prev_transforms.get(&joint).copied()
 }
 
+/// Last evaluated `(RootMotion, RootMotionWeight)` for an `Animator`.
+pub fn root_motion(lua: &Lua, animator: Ref) -> (Xform, f32) {
+    tracks(lua)
+        .root_motion
+        .get(&animator)
+        .copied()
+        .unwrap_or((super::anim_ik::ident(), 0.0))
+}
+
 /// Blend scalar values (FACS FaceControls) in priority order with Roblox's weighted blend rules.
 fn blend_scalar(samples: &mut [(i64, f64, f64)]) -> Option<f64> {
     if samples.is_empty() {
@@ -1599,10 +2047,13 @@ fn blend_scalar(samples: &mut [(i64, f64, f64)]) -> Option<f64> {
 }
 
 fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> mlua::Result<()> {
-    if face_controls.is_empty() || tracks_list.iter().all(|t| t.seq.facs.is_empty()) {
+    if face_controls.is_empty()
+        || tracks_list.iter().all(|t| t.seq.facs.is_empty())
+        || world(lua).is_ok_and(|w| w.side == Side::Server)
+    {
         return Ok(());
     }
-    let mut keys: FxHashSet<Ustr> = FxHashSet::default();
+    let mut keys = rustc_hash::FxHashSet::default();
     for tr in tracks_list {
         keys.extend(tr.seq.facs.keys().copied());
     }
@@ -1613,9 +2064,11 @@ fn write_facs(lua: &Lua, face_controls: &[Ref], tracks_list: &[PoseTrack]) -> ml
     let mut writes: Vec<(Ustr, f32)> = Vec::with_capacity(keys.len());
     for key in keys {
         samples.clear();
-        for tr in tracks_list {
-            if let Some(fkeys) = tr.seq.facs.get(&key) {
-                let v = sample_float_keys(fkeys, tr.time);
+        let sample = |t: &PoseTrack| {
+            Ok::<_, std::convert::Infallible>(t.seq.facs.get(&key).map(|keys| sample_float_keys(keys, t.time)))
+        };
+        for (tr, value) in composed(tracks_list, |t| t.composition, sample, Composition::scalar) {
+            if let Ok(Some(v)) = value {
                 samples.push((tr.rank, v, tr.weight));
             }
         }
@@ -1663,6 +2116,7 @@ struct PoseTrack {
     rank: i64,
     time: f64,
     retargeter: Option<Rc<Retargeter>>,
+    composition: Option<Composition>,
 }
 
 struct NativePoseTrack<'a> {
@@ -1671,10 +2125,54 @@ struct NativePoseTrack<'a> {
     rank: i64,
     time: f64,
     retargeter: Option<&'a Retargeter>,
+    composition: Option<Composition>,
 }
 
-fn retarget(name: &str, cf: Xform, retargeter: Option<&Retargeter>) -> Xform {
-    retargeter.map_or(cf, |r| r.apply(super::anim_retarget::label_of_part(name), cf))
+// Each ordinary track occupies one slot. Binary graph operations consume
+// their operands in child order and return one result at the outer track's
+// priority and weight. Only nested graphs need the recursive sampler.
+#[inline]
+fn composed<'a, T, V, E>(
+    tracks: &'a [T],
+    op: impl Fn(&T) -> Option<Composition>,
+    sample: impl Fn(&T) -> Result<Option<V>, E>,
+    mix: impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+) -> impl Iterator<Item = (&'a T, Result<Option<V>, E>)> {
+    fn branch<'a, T, V, E>(
+        tracks: &mut std::slice::Iter<'a, T>,
+        op: &impl Fn(&T) -> Option<Composition>,
+        sample: &impl Fn(&T) -> Result<Option<V>, E>,
+        mix: &impl Fn(Composition, Option<V>, Option<V>) -> Option<V>,
+    ) -> Result<Option<V>, E> {
+        let track = tracks.next().expect("compiled graph operand");
+        match op(track) {
+            Some(c) if c.nested => {
+                let first = branch(tracks, op, sample, mix)?;
+                let second = branch(tracks, op, sample, mix)?;
+                Ok(mix(c, first, second))
+            }
+            Some(c) => Ok(mix(c, sample(track)?, sample(tracks.next().expect("paired clip"))?)),
+            None => sample(track),
+        }
+    }
+
+    let mut iter = tracks.iter();
+    std::iter::from_fn(move || {
+        let root = iter.as_slice().first()?;
+        let result = match op(root) {
+            Some(c) if c.nested => branch(&mut iter, &op, &sample, &mix),
+            Some(c) => {
+                iter.next();
+                let second = iter.next().expect("paired clip");
+                sample(root).and_then(|a| Ok(mix(c, a, sample(second)?)))
+            }
+            None => {
+                iter.next();
+                sample(root)
+            }
+        };
+        Some((root, result))
+    })
 }
 
 /// Blend the contributions in priority order, retaining load order within each
@@ -1682,7 +2180,12 @@ fn retarget(name: &str, cf: Xform, retargeter: Option<&Retargeter>) -> Xform {
 /// Measured in Studio: track weights < 0.001 are ignored; any remaining weight
 /// `(1 - used)` blends directly with the Identity quaternion (0, 0, 0, 1) in
 /// the NLERP sum rather than post-slerping from Identity.
-fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
+fn blend(poses: &mut [(i64, Xform, f64)], legacy: bool) -> Option<Xform> {
+    let result = if legacy { blend_with_weight::<true>(poses) } else { blend_with_weight::<false>(poses) };
+    result.map(|(xf, _)| xf)
+}
+
+fn blend_with_weight<const LEGACY: bool>(poses: &mut [(i64, Xform, f64)]) -> Option<(Xform, f64)> {
     if poses.is_empty() {
         return None;
     }
@@ -1705,21 +2208,24 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
                 let q = if q.w < 0.0 { -q } else { q };
                 let mut v = glam::DVec3::new(q.x as f64, q.y as f64, q.z as f64);
                 let mut s = q.w as f64;
-                let refq = *reference.get_or_insert((v, s));
+                let refq = if LEGACY { (vector, scalar) } else { *reference.get_or_insert((v, s)) };
                 if refq.0.dot(v) + refq.1 * s < 0.0 {
                     v = -v;
                     s = -s;
                 }
                 position += cf.pos * w as f32;
-                vector += v * w;
-                scalar += s * w;
+                // Studio clamps an overweight slot's
+                // translation, retaining its rotation magnitude.
+                let rotation_weight = if LEGACY { take * pw.max(1.0) } else { w };
+                vector += v * rotation_weight;
+                scalar += s * rotation_weight;
             }
             used += take;
             remaining -= take;
         }
     }
     if used <= 0.0 {
-        return Some(super::anim_ik::ident());
+        return Some((super::anim_ik::ident(), 0.0));
     }
     let norm = (vector.dot(vector) + scalar * scalar).sqrt();
     let mut rot = if norm > 1e-8 {
@@ -1733,7 +2239,6 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
         Quat::IDENTITY
     };
     // Remaining weight (1 - used) NLERPs the normalized blended quaternion with Identity.
-    // Verified exact against Studio 0.748 for single-track, same-priority, and cross-priority <1.0 sums.
     if used < 1.0 {
         let u = used as f32;
         if rot.w < 0.0 {
@@ -1748,27 +2253,203 @@ fn blend(poses: &mut [(i64, Xform, f64)]) -> Option<Xform> {
             Quat::IDENTITY
         };
     }
-    Some(Xform { pos: position, rot: Mat3::from_quat(rot) })
+    Some((Xform { pos: position, rot: Mat3::from_quat(rot) }, used))
+}
+
+fn sample_root_channel(lua: &Lua, seq: &Seq, t: f64) -> mlua::Result<Option<Xform>> {
+    let rk = root_motion_key();
+    if let Some(curves) = seq.curves.get(&rk) {
+        let f: Function = lua.globals().get("__rs_anim_sample")?;
+        return Ok(xform_of(&f.call::<Value>((curves.clone(), t))?));
+    }
+    Ok(seq.keys.get(&rk).and_then(|keys| sample_keys(keys, t)))
+}
+
+/// Evaluates and blends `Animator.RootMotion` and `Animator.RootMotionWeight`
+/// for one rig's active tracks when at least one track carries a root-level
+/// `HumanoidRootPart` channel.
+fn update_rig_root_motion(lua: &Lua, list: &[Ref], scale: f32) -> mlua::Result<()> {
+    let mut by_owner: Vec<(Ref, Vec<(i64, Xform, f64)>)> = Vec::new();
+    for &r in list {
+        let (owner, seq, rank_v, weight, prev_time, curr_time, cached) = {
+            let t = tracks(lua);
+            let Some(st) = t.all.get(&r) else { continue };
+            let Some((seq, prev, now)) = st.pose_source().filter(|(s, _, _)| s.has_root_motion) else { continue };
+            if st.weight < MIN_BLEND_WEIGHT {
+                continue;
+            }
+            (st.owner, seq.clone(), rank(&st.priority), st.weight, prev, now, st.rm_cache)
+        };
+        let mut cache = match cached {
+            Some(c) => c,
+            None => {
+                let start = sample_root_channel(lua, &seq, 0.0)?.unwrap_or_else(super::anim_ik::ident);
+                let end = sample_root_channel(lua, &seq, seq.length)?.unwrap_or(start);
+                RootMotionCache { start, end, last_time: 0.0, last_cf: start }
+            }
+        };
+        let prev_cf = if (prev_time - cache.last_time).abs() <= 1e-5 {
+            cache.last_cf
+        } else {
+            sample_root_channel(lua, &seq, prev_time)?.unwrap_or_else(super::anim_ik::ident)
+        };
+        let mut p_prev = prev_cf.pos;
+        let mut q_prev = Quat::from_mat3(&prev_cf.rot).normalize();
+        if seq.length > 0.0 && (curr_time - prev_time).abs() > seq.length * 0.5 {
+            let q_start = Quat::from_mat3(&cache.start.rot).normalize();
+            let q_end = Quat::from_mat3(&cache.end.rot).normalize();
+            if prev_time > curr_time {
+                p_prev += cache.start.pos - cache.end.pos;
+                q_prev = (q_start * q_end.conjugate() * q_prev).normalize();
+            } else {
+                p_prev += cache.end.pos - cache.start.pos;
+                q_prev = (q_end * q_start.conjugate() * q_prev).normalize();
+            }
+        }
+        let curr_cf = sample_root_channel(lua, &seq, curr_time)?.unwrap_or_else(super::anim_ik::ident);
+        cache.last_time = curr_time;
+        cache.last_cf = curr_cf;
+        if let Some(st) = tracks(lua).all.get_mut(&r) {
+            st.rm_cache = Some(cache);
+        }
+        let q_curr = Quat::from_mat3(&curr_cf.rot).normalize();
+        let q_inv = q_prev.conjugate();
+        let delta_pos = q_inv * (curr_cf.pos - p_prev);
+        let delta_rot = (q_inv * q_curr).normalize();
+        let delta = Xform { pos: delta_pos, rot: Mat3::from_quat(delta_rot) };
+        if let Some((_, samples)) = by_owner.iter_mut().find(|(o, _)| *o == owner) {
+            samples.push((rank_v, delta, weight));
+        } else {
+            by_owner.push((owner, vec![(rank_v, delta, weight)]));
+        }
+    }
+    if by_owner.is_empty() {
+        return Ok(());
+    }
+    let mut t = tracks(lua);
+    for (owner, mut samples) in by_owner {
+        if let Some((mut delta, used)) = blend_with_weight::<false>(&mut samples) {
+            if used > 0.0 {
+                delta.pos *= scale;
+                t.root_motion.insert(owner, (delta, used as f32));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn evaluate_native_with(
     joints: &[BoundJoint],
     tracks: &[NativePoseTrack<'_>],
+    legacy: bool,
     contributions: &mut Vec<(i64, Xform, f64)>,
 ) -> Vec<(Ref, Xform)> {
     let mut pose = Vec::with_capacity(joints.len());
     for joint in joints {
         contributions.clear();
-        for track in tracks {
-            if let Some(cf) = joint.channel(track.keys).and_then(|keys| sample_keys(keys, track.time)) {
-                contributions.push((track.rank, retarget(joint.name.1.as_str(), cf, track.retargeter), track.weight));
+        let sample = |track: &NativePoseTrack| {
+            let binding = joint.binding(track.retargeter);
+            binding.evaluate(|name| {
+                let cf = binding.sample(name, track.keys).and_then(|k| sample_keys(k, track.time));
+                Ok::<_, std::convert::Infallible>(cf)
+            })
+        };
+        for (track, value) in composed(tracks, |t| t.composition, sample, Composition::pose) {
+            if let Ok(Some(cf)) = value {
+                contributions.push((track.rank, cf, track.weight));
             }
         }
-        if let Some(cf) = blend(contributions) {
+        if let Some(cf) = blend(contributions, legacy) {
             pose.push((joint.instance, cf));
         }
     }
     pose
+}
+
+// Animation slots are stepped again after an Aurora correction. Only
+// store clock state, not Lua userdata or the shared decoded sequence.
+#[derive(Clone, Debug)]
+pub(crate) struct TrackClock {
+    id: Ref,
+    generation: u64,
+    external_edit: u32,
+    time: f64,
+    speed: f64,
+    weight: f64,
+    target: f64,
+    fade: f64,
+    fade_start: f64,
+    fade_elapsed: f64,
+    zero_weight_steps: u8,
+    playing: bool,
+    root_motion: Option<Box<RootMotionCache>>,
+    graph: Option<anim_graph::GraphClock>,
+}
+
+pub fn capture_clocks(lua: &Lua, snap: &mut crate::prediction::FrameSnapshot) {
+    let Some(t) = lua.app_data_ref::<Tracks>() else { return };
+    for &id in &t.order {
+        let Some(s) = t.all.get(&id) else { continue };
+        if !s.active || s.seq.is_none()
+            || !(snap.instances.contains_key(&s.owner) || snap.instances.contains_key(&s.rig))
+        {
+            continue;
+        }
+        snap.animation.push(TrackClock {
+            id,
+            generation: s.play_gen,
+            external_edit: s.external_edit,
+            time: s.time,
+            speed: s.speed,
+            weight: s.weight,
+            target: s.target,
+            fade: s.fade,
+            fade_start: s.fade_start,
+            fade_elapsed: s.fade_elapsed,
+            zero_weight_steps: s.zero_weight_steps,
+            playing: s.playing,
+            root_motion: s.rm_cache.map(Box::new),
+            graph: s.graph.as_ref().map(|n| n.clock()),
+        });
+    }
+}
+
+/// Studio 0.750 restores speed, weight and fade before
+/// stepping the slot again. Keep newer playback generations, stops and
+/// edits from outside the two fixed binds, which replay cannot reproduce.
+pub fn rewind_clocks(lua: &Lua, snap: &crate::prediction::FrameSnapshot) {
+    let mut t = tracks(lua);
+    let mut replay = FxHashSet::default();
+    for clock in &snap.animation {
+        let Some(s) = t.all.get_mut(&clock.id) else { continue };
+        if !s.active || s.play_gen != clock.generation || s.playing != clock.playing
+            || s.external_edit != clock.external_edit
+        {
+            continue;
+        }
+        s.time = clock.time;
+        // step_track sets prev_time from time before sampling root motion.
+        // Its prior value is never needed across a replay boundary.
+        s.speed = clock.speed;
+        s.weight = clock.weight;
+        s.target = clock.target;
+        s.fade = clock.fade;
+        s.fade_start = clock.fade_start;
+        s.fade_elapsed = clock.fade_elapsed;
+        s.zero_weight_steps = clock.zero_weight_steps;
+        s.rm_cache = clock.root_motion.as_deref().copied();
+        if let (Some(node), Some(saved)) = (&mut s.graph, &clock.graph) {
+            node.rewind(saved);
+        }
+        replay.insert(clock.id);
+    }
+    t.replay = Some(replay);
+}
+
+pub fn end_replay(lua: &Lua) {
+    if let Some(mut t) = lua.app_data_mut::<Tracks>() {
+        t.replay = None;
+    }
 }
 
 /// The Animator step over every track, then each animated rig's joints.
@@ -1778,6 +2459,12 @@ pub fn step(lua: &Lua, dt: f64) -> mlua::Result<()> {
 
 /// Animator:StepAnimations(dt): steps only this Animator's tracks and poses its rig.
 pub fn step_animator(lua: &Lua, animator: Ref, dt: f64) -> mlua::Result<()> {
+    // Edit plugins can step an Animator without any intervening global
+    // steps. Give each invocation one clip-loading budget. During Play
+    // all Animators still draw from the same global frame allowance.
+    if world(lua)?.mode == RunMode::Edit {
+        tracks(lua).load_ms = 0.0;
+    }
     step_filtered(lua, Some(animator), dt)
 }
 
@@ -1786,7 +2473,10 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     let advance = rustudio_core::bench::scope("anim_tracks_advance");
     let (mut order, mut by_rig, mut track_vecs, mut rig_at, mut pose_tracks, mut rigs, mut history) = {
         let mut t = tracks(lua);
-        if only_owner.is_none() {
+        if only_owner.is_none() && t.replay.as_ref().is_some_and(FxHashSet::is_empty) {
+            return Ok(());
+        }
+        if only_owner.is_none() && t.replay.is_none() {
             t.steps += 1;
             if t.steps % 120 == 0 {
                 // Tracks the collector freed (inactive and unreferenced).
@@ -1799,6 +2489,22 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 t.order = alive;
             }
         }
+        if dt > 0.0 {
+            match only_owner {
+                Some(owner) => {
+                    t.root_motion.remove(&owner);
+                }
+                None if t.replay.is_some() => {
+                    let Tracks { replay, all, root_motion, .. } = &mut *t;
+                    for r in replay.iter().flatten() {
+                        if let Some(s) = all.get(r) {
+                            root_motion.remove(&s.owner);
+                        }
+                    }
+                }
+                None => t.root_motion.clear(),
+            }
+        }
         if t.order.is_empty() && t.animated.is_empty() {
             return Ok(());
         }
@@ -1806,6 +2512,10 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         order.clear();
         match only_owner {
             Some(owner) => order.extend(t.order.iter().copied().filter(|r| t.all.get(r).is_some_and(|s| s.owner == owner))),
+            None if t.replay.is_some() => {
+                let replay = t.replay.as_ref().unwrap();
+                order.extend(t.order.iter().copied().filter(|r| replay.contains(r)));
+            }
             None => order.extend_from_slice(&t.order),
         }
         let mut by_rig = std::mem::take(&mut t.scratch_by_rig);
@@ -1846,9 +2556,9 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     if !dirty.is_empty() {
         let mut t = tracks(lua);
         t.char_rigs.retain(|r, _| !dirty.contains(r));
-        t.retargeters.retain(|(_, r), _| !dirty.contains(r));
+        t.retain_retargeters(|r| !dirty.contains(&r));
     }
-    let mut retarget_on: Option<bool> = None;
+    let (retarget, legacy) = if by_rig.is_empty() { (false, false) } else { animation_settings(lua)? };
     rigs.reserve(by_rig.len());
     #[cfg(target_arch = "wasm32")]
     let (cam_pos, step_num) = if only_owner.is_none() {
@@ -1856,7 +2566,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     } else {
         (None, 0)
     };
-    for (rig, list) in &by_rig {
+    for (rig, list) in &mut by_rig {
         let cached = {
             let t = tracks(lua);
             t.animated.get(rig).map(|b| (b.joints.clone(), b.face_controls.clone(), b.root_part))
@@ -1918,23 +2628,34 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         let tracks_start = pose_tracks.len();
         {
             let t = tracks(lua);
-            for r in list {
+            // Studio applies one track at a time in reverse
+            // activation order in legacy mode. Give each slot its own
+            // rank within the priority so the per-joint mask still
+            // determines which tracks consume the remaining weight.
+            if legacy {
+                list.sort_unstable_by_key(|r| t.all.get(r).map(|s| s.activation));
+            }
+            for (index, r) in list.iter().enumerate() {
                 let Some(s) = t.all.get(r) else { continue };
-                let Some(seq) = s.seq.clone() else { continue };
-                pose_tracks.push(PoseTrack {
-                    seq,
+                let priority = rank(&s.priority);
+                let mut push = |seq: &Rc<Seq>, time, composition| pose_tracks.push(PoseTrack {
+                    seq: seq.clone(),
                     weight: s.weight,
-                    rank: rank(&s.priority),
-                    time: s.time,
+                    rank: if legacy { priority * list.len() as i64 + index as i64 } else { priority },
+                    time,
                     retargeter: None,
+                    composition,
                 });
+                if let Some(seq) = &s.seq {
+                    if let Some(graph) = &s.graph {
+                        graph.samples(seq, push);
+                    } else {
+                        push(seq, s.time, None);
+                    }
+                }
             }
         }
         let tracks_range = tracks_start..pose_tracks.len();
-        let retarget = match retarget_on {
-            Some(v) => v,
-            None => *retarget_on.insert(retargeting_enabled(lua)?),
-        };
         if retarget {
             for track in &mut pose_tracks[tracks_range.clone()] {
                 track.retargeter = retargeter_for(lua, &track.seq, *rig)?;
@@ -1943,11 +2664,23 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
         let scale = {
             let w = world(lua)?;
             let d = w.d();
-            match d.class_of(*rig) {
-                Some(c) if rustudio_core::doc::is_a(&c, "Model") => rustudio_render::scene::f32_of(d.prop(*rig, "Scale")).unwrap_or(1.0),
+            match d.dom.get_by_ref(*rig) {
+                Some(inst)
+                    if inst.class == "Model"
+                        || rustudio_core::doc::is_a(inst.class.as_str(), "Model") =>
+                {
+                    match inst.properties.get(&rustudio_core::ukey!("Scale")) {
+                        Some(Variant::Float32(v)) => *v,
+                        Some(Variant::Float64(v)) => *v as f32,
+                        _ => 1.0,
+                    }
+                }
                 _ => 1.0,
             }
         };
+        if dt > 0.0 && pose_tracks[tracks_range.clone()].iter().any(|p| p.seq.has_root_motion) {
+            update_rig_root_motion(lua, list, scale)?;
+        }
         rigs.push((joints, face_controls, tracks_range, scale));
     }
     let keyframes_only = |tracks: &[PoseTrack]| tracks.iter().all(|t| t.seq.curves.is_empty());
@@ -1967,6 +2700,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
                 rank: t.rank,
                 time: t.time,
                 retargeter: t.retargeter.as_deref(),
+                composition: t.composition,
             }));
             inputs.push((joints.as_slice(), start..native_tracks.len()));
         }
@@ -1979,7 +2713,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             inputs
                 .into_par_iter()
                 .map_init(Vec::new, |contributions, (joints, range)| {
-                    evaluate_native_with(joints, &native_tracks_ref[range], contributions)
+                    evaluate_native_with(joints, &native_tracks_ref[range], legacy, contributions)
                 })
                 .collect::<Vec<_>>()
         });
@@ -2025,18 +2759,23 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             }
             for joint in joints.iter() {
                 contributions.clear();
-                for track in track_slice {
-                    let cf = if let Some(curves) = joint.channel(&track.seq.curves) {
-                        let f: Function = lua.globals().get("__rs_anim_sample")?;
-                        xform_of(&f.call::<Value>((curves.clone(), track.time))?)
-                    } else {
-                        joint.channel(&track.seq.keys).and_then(|keys| sample_keys(keys, track.time))
-                    };
-                    if let Some(cf) = cf {
-                        contributions.push((track.rank, retarget(joint.name.1.as_str(), cf, track.retargeter.as_deref()), track.weight));
+                let sample = |track: &PoseTrack| -> mlua::Result<Option<Xform>> {
+                    let binding = joint.binding(track.retargeter.as_deref());
+                    binding.evaluate(|name| {
+                        if let Some(curves) = binding.sample(name, &track.seq.curves) {
+                            let f: Function = lua.globals().get("__rs_anim_sample")?;
+                            Ok(xform_of(&f.call::<Value>((curves.clone(), track.time))?))
+                        } else {
+                            Ok(binding.sample(name, &track.seq.keys).and_then(|keys| sample_keys(keys, track.time)))
+                        }
+                    })
+                };
+                for (track, value) in composed(track_slice, |t| t.composition, sample, Composition::pose) {
+                    if let Some(cf) = value? {
+                        contributions.push((track.rank, cf, track.weight));
                     }
                 }
-                if let Some(cf) = blend(&mut contributions) {
+                if let Some(cf) = blend(&mut contributions, legacy) {
                     if native {
                         pose.push((joint.instance, cf));
                     } else {
@@ -2056,7 +2795,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
     // already wrote Identity on the frame weight reached 0; Stop(0) keeps the
     // last pose in Studio, so we do not force-reset Transforms here).
     let mut t = tracks(lua);
-    if only_owner.is_none() {
+    if only_owner.is_none() && t.replay.is_none() {
         let mut anim_order = std::mem::take(&mut t.animated_order);
         anim_order.retain(|r| {
             if rig_at.contains_key(r) {
@@ -2064,7 +2803,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
             }
             t.animated.remove(r);
             t.char_rigs.remove(r);
-            t.retargeters.retain(|k, _| k.1 != *r);
+            t.retain_retargeters(|rig| rig != *r);
             #[cfg(target_arch = "wasm32")]
             t.posed_once.remove(r);
             false
@@ -2106,6 +2845,7 @@ fn step_filtered(lua: &Lua, only_owner: Option<Ref>, dt: f64) -> mlua::Result<()
 /// (crate::anim_replicate). Read-only view of the native state.
 pub struct TrackRep {
     pub track: Ref,
+    pub playable_graph: bool,
     pub owner: Ref,
     pub anim: Option<Ref>,
     pub playing: bool,
@@ -2131,6 +2871,7 @@ pub fn replicated_state(lua: &Lua) -> Vec<TrackRep> {
         .filter(|(_, s)| s.active)
         .map(|(r, s)| TrackRep {
             track: r,
+            playable_graph: s.graph.is_some(),
             owner: s.owner,
             anim: opt_inst(&s.anim),
             playing: s.playing,
@@ -2196,6 +2937,45 @@ pub fn has_local_track(lua: &Lua, animator: Ref, asset_id: &str) -> bool {
     })
 }
 
+pub(crate) fn graph_snapshot(lua: &Lua, r: Ref, id: &str, now: f64) -> GraphParams {
+    tracks(lua).all.get_mut(&r)
+        .and_then(|st| st.graph.as_mut())
+        .filter(|node| node.graph_id == id)
+        .map(|node| node.updates.snapshot(now))
+        .unwrap_or_default()
+}
+
+/// Only mirrored tracks of the matching graph can consume these overrides.
+/// Defer the latest snapshot until the asset's authored keys are available.
+pub(crate) fn receive_graph(
+    lua: &Lua, me: &Value, id: &str, snapshot: &GraphParams, previous: Option<&GraphParams>,
+) -> mlua::Result<()> {
+    let Some(r) = me_ref(me) else { return Ok(()) };
+    let defaults: Table = {
+        let mut state = tracks(lua);
+        let Some(st) = state.all.get_mut(&r).filter(|st| st.mirrored) else { return Ok(()) };
+        if st.pending.as_deref() == Some(id) {
+            st.pending_graph = snapshot.clone();
+            return Ok(());
+        }
+        if !st.graph.as_ref().is_some_and(|node| node.graph_id == id) {
+            return Ok(());
+        }
+        let Some(graph) = st.seq.as_ref().and_then(|s| s.graph.as_ref()) else { return Ok(()) };
+        graph.raw_get("defaults")?
+    };
+    let Value::UserData(track) = me else { return Ok(()) };
+    for (name, value) in snapshot.entries() {
+        if previous.and_then(|p| p.get(name)) == Some(*value) {
+            continue;
+        }
+        if let Some(v) = value.with_default(&defaults.raw_get(name.as_str())?) {
+            mlua::ObjectLike::call_method::<()>(track, "SetParameter", (name.as_str(), v))?;
+        }
+    }
+    Ok(())
+}
+
 /// Marks a server-side track mirrored from a client's character Animator so
 /// `publish` forwards it to every other client without echoing back to `player`.
 pub fn mark_mirrored_from_client(lua: &Lua, track: &Value, player: Ref) {
@@ -2228,8 +3008,11 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         rig: me_ref(&rig).unwrap_or_else(Ref::none),
         looped: seq.as_ref().is_some_and(|s| s.looped),
         priority: seq.as_ref().map(|s| s.priority.clone()).unwrap_or(core),
+        graph: seq.as_deref().and_then(|s| GraphPlayback::new(s, &id)),
         seq,
         pending: pending.then_some(id),
+        resolve_parameters: None,
+        pending_graph: GraphParams::default(),
         playing: false,
         active: false,
         ended: false,
@@ -2243,10 +3026,14 @@ fn new_track(lua: &Lua, (me, anim, owner, rig, id): (Value, Value, Value, Value,
         fade_start: 0.0,
         fade_elapsed: 0.0,
         time: 0.0,
+        prev_time: 0.0,
+        rm_cache: None,
         looped_set: false,
         priority_set: false,
         cut: false,
+        activation: 0,
         play_gen: 0,
+        external_edit: 0,
         mirrored: false,
         origin_player: None,
     };
@@ -2278,6 +3065,8 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         None => return Ok((true, Value::Nil, Value::Nil)),
     };
     let count = t.all.values().filter(|s| s.active && s.owner == owner).count();
+    t.activation_count = t.activation_count.wrapping_add(1);
+    let activation = t.activation_count;
     let st = t.all.get_mut(&r).expect("track");
     let spd = speed.unwrap_or(1.0);
     // Studio restarts a playing track too; negative speed starts at Length.
@@ -2294,6 +3083,9 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
         st.start_at_end = false;
     }
     st.cut = false;
+    if let Some(node) = &mut st.graph {
+        node.seek(st.time);
+    }
     st.playing = true;
     st.ended = false;
     st.end_pending = false;
@@ -2307,6 +3099,7 @@ fn play(lua: &Lua, (me, fade, weight, speed): (Value, Option<f64>, Option<f64>, 
             drop(t);
             return Ok((false, anim, inst_value(lua, rig)?));
         }
+        st.activation = activation;
         st.active = true;
     }
     st.me = me.clone();
@@ -2354,7 +3147,11 @@ fn stop(lua: &Lua, (me, fade): (Value, Option<f64>)) -> mlua::Result<()> {
 fn adjust_speed(lua: &Lua, (me, speed): (Value, Option<f64>)) -> mlua::Result<()> {
     let Some(r) = me_ref(&me) else { return Ok(()) };
     if let Some(st) = tracks(lua).all.get_mut(&r) {
-        st.speed = speed.unwrap_or(1.0);
+        let next = speed.unwrap_or(1.0);
+        if st.speed != next && !crate::runtime::in_simulation() {
+            st.external_edit = st.external_edit.wrapping_add(1);
+        }
+        st.speed = next;
     }
     Ok(())
 }
@@ -2363,8 +3160,13 @@ fn adjust_weight(lua: &Lua, (me, weight, fade): (Value, Option<f64>, Option<f64>
     let Some(r) = me_ref(&me) else { return Ok(()) };
     if let Some(st) = tracks(lua).all.get_mut(&r) {
         if st.playing {
+            let target = weight.unwrap_or(1.0).max(0.0);
+            let fade = fade.unwrap_or(0.1).max(0.0);
+            if (st.weight != target || st.target != target || st.fade != fade) && !crate::runtime::in_simulation() {
+                st.external_edit = st.external_edit.wrapping_add(1);
+            }
             st.zero_weight_steps = 0;
-            fade_track(st, weight.unwrap_or(1.0).max(0.0), fade.unwrap_or(0.1).max(0.0));
+            fade_track(st, target, fade);
         }
     }
     Ok(())
@@ -2413,11 +3215,14 @@ fn set(lua: &Lua, (me, key, value): (Value, String, Value)) -> mlua::Result<bool
                 // Preserve requested seek position while the KeyframeSequence is
                 // still decoding so mirrored/replicated tracks don't reset to 0.
                 None => v.max(0.0),
-                Some(seq) if seq.length <= 0.0 => 0.0,
+                Some(seq) if seq.length <= 0.0 => v as f32 as f64,
                 Some(seq) if st.looped => v.rem_euclid(seq.length),
                 Some(seq) => v.clamp(0.0, seq.length),
             };
             st.start_at_end = false;
+            if let Some(node) = &mut st.graph {
+                node.seek(st.time);
+            }
             st.play_gen = st.play_gen.wrapping_add(1);
         }
         _ => return Ok(false),
@@ -2447,7 +3252,7 @@ fn keyframe_time(lua: &Lua, (me, name): (Value, String)) -> mlua::Result<Value> 
     if q.curve {
         return Ok(Value::Boolean(false));
     }
-    Ok(q.frames.iter().find(|f| f.name == name).map(|f| Value::Number(f.t)).unwrap_or(Value::Nil))
+    Ok(q.frames.iter().filter(|f| f.name == name && !f.lookup_t.is_nan()).map(|f| f.lookup_t).reduce(f64::min).map(Value::Number).unwrap_or(Value::Nil))
 }
 
 /// Animator:GetTrackByAnimationId: an active track of this Animator.
@@ -2477,6 +3282,7 @@ fn by_id(lua: &Lua, (owner, id): (Value, String)) -> mlua::Result<Value> {
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let g = lua.globals();
     g.set("__rs_track_new", lua.create_function(new_track)?)?;
+    g.set("__rs_anim_graph", lua.create_function(anim_graph::parameters)?)?;
     g.set("__rs_track_play", lua.create_function(play)?)?;
     g.set("__rs_track_stop", lua.create_function(stop)?)?;
     g.set("__rs_track_speed", lua.create_function(adjust_speed)?)?;
@@ -2496,9 +3302,85 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
+/// Exercise the asynchronous completion path without racing an asset worker.
+/// Keep the clip in the VM cache so the next animation step resolves it.
+#[cfg(test)]
+pub(crate) fn defer_registered_clip(lua: &Lua, (track, id): (Value, String)) -> mlua::Result<()> {
+    let mut state = tracks(lua);
+    let st = state.all.get_mut(&me_ref(&track).unwrap()).unwrap();
+    st.seq = None;
+    st.graph = None;
+    st.pending = Some(id);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn test_clock_snapshot(lua: &Lua, animator: Value) -> mlua::Result<mlua::Function> {
+    use crate::prediction::{FrameSnapshot, InstanceSnapshot};
+    let mut frame = FrameSnapshot {
+        frame: 0,
+        instances: Default::default(),
+        animation: vec![],
+    };
+    frame.instances.insert(
+        me_ref(&animator).unwrap(),
+        InstanceSnapshot {
+            class: rustudio_core::ukey!("Animator"),
+            props: Default::default(),
+            attrs: Default::default(),
+            physics: None,
+        },
+    );
+    capture_clocks(lua, &mut frame);
+    assert_eq!(frame.animation.len(), 1);
+    lua.create_function(move |lua, ()| {
+        rewind_clocks(lua, &frame);
+        end_replay(lua);
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+#[path = "anim_legacy_blend_tests.rs"]
+mod legacy_blend_tests;
+
+#[cfg(test)]
+#[path = "anim_over_tests.rs"]
+mod over_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_edit_step_renews_clip_load_budget() {
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(rustudio_core::doc::Document::new_place(), RunMode::Edit));
+        rt.bind_globals().unwrap();
+        // Spend the preceding step's budget without timing a real decode.
+        let budget = rustudio_core::mech::ANIM_LOAD_BUDGET_MS;
+        tracks(&rt.lua).load_ms = budget;
+        let chunk = rt.lua.load(r#"
+            local rig = Instance.new("Model", workspace)
+            local animator = Instance.new("Animator", Instance.new("AnimationController", rig))
+            local seq = Instance.new("KeyframeSequence")
+            Instance.new("Keyframe", seq).Time = 1
+            local anim = Instance.new("Animation")
+            anim.AnimationId = game:GetService("AnimationClipProvider"):RegisterAnimationClip(seq)
+            local track = animator:LoadAnimation(anim)
+            animator:StepAnimations(0)
+            return track.Length
+        "#).into_function().unwrap();
+        let thread = rt.lua.create_thread(chunk).unwrap();
+        security::set(&thread, security::PLUGIN_IDENT);
+        assert_eq!(thread.resume::<f64>(()).unwrap(), 1.0);
+        // During Play the global step still owns the shared frame budget.
+        world(&rt.lua).unwrap().mode = RunMode::Play;
+        tracks(&rt.lua).load_ms = budget;
+        step_animator(&rt.lua, Ref::new(), 0.0).unwrap();
+        assert_eq!(tracks(&rt.lua).load_ms, budget);
+        rt.leave();
+    }
 
     #[test]
     fn keyframe_search_keeps_duplicate_and_endpoint_semantics() {
@@ -2513,7 +3395,7 @@ mod tests {
             make_key(0.0, 1.0), make_key(0.0, 2.0),
             make_key(1.0, 4.0), make_key(1.0, 6.0), make_key(2.0, 10.0),
         ];
-        for (time, position) in [(0.0, 1.0), (0.5, 3.0), (1.0, 6.0), (1.5, 8.0), (3.0, 10.0)] {
+        for (time, position) in [(0.0, 2.0), (0.5, 3.0), (1.0, 6.0), (1.5, 8.0), (3.0, 10.0)] {
             assert_eq!(sample_keys(&keys, time).unwrap().pos.x, position);
         }
     }
@@ -2549,7 +3431,10 @@ mod tests {
                     owner: Ref::none(),
                     rig: Ref::none(),
                     seq: None,
+                    graph: None,
                     pending: None,
+                    resolve_parameters: None,
+                    pending_graph: GraphParams::default(),
                     playing: true,
                     active: true,
                     ended: false,
@@ -2563,12 +3448,16 @@ mod tests {
                     fade_start: 1.0,
                     fade_elapsed: 0.0,
                     time: 0.0,
+                    prev_time: 0.0,
+                    rm_cache: None,
                     looped: false,
                     looped_set: false,
                     priority,
                     priority_set: true,
                     cut: false,
+                    activation: 0,
                     play_gen: 0,
+                    external_edit: 0,
                     mirrored: false,
                     origin_player: None,
                 },

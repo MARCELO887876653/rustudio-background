@@ -115,6 +115,14 @@ pub struct Opt {
 
 pub const SOLVERS: &[(&str, &str)] = &[("studio", "Studio solver (default)"), ("rapier", "Legacy (rapier)")];
 
+/// Screen orientation / rotation lock choices for mobile devices.
+pub const ROTATION_LOCK_MODES: &[(&str, &str)] = &[
+    ("auto", "Off (Auto)"),
+    ("locked", "Locked (Current)"),
+    ("landscape", "Landscape"),
+    ("portrait", "Portrait"),
+];
+
 /// Implementation choice for a tool that exists both natively in rustudio and
 /// as a Roblox Studio built-in plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -366,6 +374,14 @@ pub const OPTS: &[Opt] = &[
         desc: "Inverts vertical mouse look when right-dragging or Alt-dragging in the editor viewport.",
         env: "RUSTUDIO_CAMERA_INVERT_Y",
         kind: OptKind::Bool,
+    },
+    Opt {
+        key: "rotation_lock",
+        cat: "Interface",
+        label: "Rotation lock",
+        desc: "Controls screen orientation on mobile devices. Off (Auto) rotates freely; Locked (Current) freezes the current rotation; Landscape and Portrait lock to that orientation.",
+        env: "RUSTUDIO_ROTATION_LOCK",
+        kind: OptKind::Choice(ROTATION_LOCK_MODES),
     },
     Opt {
         key: "virtual_mouse",
@@ -908,15 +924,8 @@ pub fn camera_invert_y() -> bool {
     )
 }
 
-/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`;
-/// defaults to `true` on Android early releases for detailed diagnostics).
+/// Opt-in verbose debug logging (`RUSTUDIO_DEBUG_LOGGING`, then saved, then `false`).
 pub fn debug_logging() -> bool {
-    if cfg!(target_os = "android") {
-        return resolve_bool_on_default(
-            env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
-            saved("debug_logging").as_ref(),
-        );
-    }
     resolve_bool_off_default(
         env("RUSTUDIO_DEBUG_LOGGING").as_deref(),
         saved("debug_logging").as_ref(),
@@ -934,6 +943,23 @@ pub fn android_auto_telemetry() -> bool {
         env("RUSTUDIO_AUTO_TELEMETRY").as_deref(),
         saved("android_auto_telemetry").as_ref(),
     )
+}
+
+/// Explorer's insertion options are editor preferences shared across places.
+pub fn explorer_increment_names() -> bool {
+    resolve_bool_off_default(None, saved("explorer_increment_names").as_ref())
+}
+
+pub fn set_explorer_increment_names(enabled: bool) {
+    set_bool("explorer_increment_names", enabled);
+}
+
+pub fn explorer_expand_selection() -> bool {
+    resolve_bool_on_default(None, saved("explorer_expand_selection").as_ref())
+}
+
+pub fn set_explorer_expand_selection(enabled: bool) {
+    set_bool("explorer_expand_selection", enabled);
 }
 
 /// Whether the user has completed or skipped the first-run Setup Screen.
@@ -1309,12 +1335,13 @@ pub fn weak_gpu() -> bool {
 /// A Performance/Interface Choice row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
     match key {
+        "rotation_lock" => return Some("auto"),
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
     }
     if cfg!(target_os = "ios") {
         return match key {
-            "resolution" => Some("75"),
+            "resolution" => Some(if crate::platform::ios_is_ultra_low_ram() { "50" } else { "75" }),
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),
@@ -1329,7 +1356,7 @@ fn choice_default(key: &str) -> Option<&'static str> {
             "ssao" => Some("off"),
             "shadows" => Some("reduced"),
             "grass" => Some("reduced"),
-            "present" => Some("fifo"),
+            "present" => Some("mailbox"),
             _ => None,
         };
     }
@@ -1359,6 +1386,7 @@ pub fn shown(o: &Opt) -> Shown {
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
+        "rotation_lock" => Shown::Choice(performance_choice("rotation_lock")),
         "virtual_mouse" => Shown::Bool(virtual_mouse_enabled()),
         "virtual_mouse_sensitivity" => Shown::Choice(performance_choice("virtual_mouse_sensitivity")),
         "virtual_mouse_auto_hide" => Shown::Bool(virtual_mouse_auto_hide()),
@@ -1426,6 +1454,7 @@ pub fn bool_default(key: &str) -> bool {
             | "camera_invert_y"
             | "debug_logging"
             | "setup_done"
+            | "explorer_increment_names"
             | "virtual_mouse"
             | "virtual_mouse_natural_scroll"
     )
@@ -1491,6 +1520,48 @@ pub fn virtual_mouse_enabled() -> bool {
 
 pub fn set_virtual_mouse_enabled(on: bool) {
     set_virtual_mouse_enabled_for(mobile_ui(), on);
+}
+
+/// Maps a rotation lock setting id (`"auto"`, `"landscape"`, `"portrait"`, `"locked"`)
+/// to the numeric orientation mode used by the Android/iOS bridges (`0..=3`).
+pub fn rotation_lock_id_to_mode(id: &str) -> u8 {
+    match id {
+        "landscape" => 1,
+        "portrait" => 2,
+        "locked" => 3,
+        _ => 0,
+    }
+}
+
+/// Maps a numeric bridge orientation mode (`0..=3`) to its setting id.
+pub fn rotation_lock_mode_to_id(mode: u8) -> &'static str {
+    match mode {
+        1 => "landscape",
+        2 => "portrait",
+        3 => "locked",
+        _ => "auto",
+    }
+}
+
+/// Active rotation lock setting id (`RUSTUDIO_ROTATION_LOCK` > saved > `"auto"`).
+pub fn rotation_lock_id() -> &'static str {
+    performance_value("rotation_lock")
+}
+
+/// Active orientation / rotation lock mode (`0` = Auto, `1` = Landscape, `2` = Portrait, `3` = Locked).
+pub fn rotation_lock_mode() -> u8 {
+    rotation_lock_id_to_mode(rotation_lock_id())
+}
+
+/// Whether the user has an explicit saved `"rotation_lock"` setting (or env override).
+pub fn has_saved_rotation_lock() -> bool {
+    env("RUSTUDIO_ROTATION_LOCK").is_some() || saved("rotation_lock").is_some()
+}
+
+/// Persists the orientation / rotation lock mode (`0..=3`) and flushes to disk.
+pub fn set_rotation_lock_mode(mode: u8) {
+    set_choice("rotation_lock", rotation_lock_mode_to_id(mode), "auto");
+    flush();
 }
 
 pub fn virtual_mouse_sensitivity_id() -> &'static str {
@@ -1925,8 +1996,50 @@ pub fn set_default_mobile_ui(enabled: bool) {
     MOBILE_UI_DEFAULT.store(if enabled { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
 }
 
+std::thread_local! {
+    static THREAD_MOBILE_UI: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static THREAD_TOUCH_DEVICE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Restores thread-local `mobile_ui` / `touch_device` test overrides on drop.
+pub struct UiModeThreadGuard {
+    prev_mobile: u8,
+    prev_touch: u8,
+}
+
+impl Drop for UiModeThreadGuard {
+    fn drop(&mut self) {
+        THREAD_MOBILE_UI.with(|c| c.set(self.prev_mobile));
+        THREAD_TOUCH_DEVICE.with(|c| c.set(self.prev_touch));
+    }
+}
+
+/// Overrides `mobile_ui()` and/or `touch_device()` for the current thread only,
+/// preventing parallel tests from leaking global input-mode state to each other.
+pub fn override_ui_mode_for_thread(
+    mobile: Option<bool>,
+    touch: Option<bool>,
+) -> UiModeThreadGuard {
+    let encode = |v: Option<bool>| match v {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    let prev_mobile = THREAD_MOBILE_UI.with(|c| c.replace(encode(mobile)));
+    let prev_touch = THREAD_TOUCH_DEVICE.with(|c| c.replace(encode(touch)));
+    UiModeThreadGuard {
+        prev_mobile,
+        prev_touch,
+    }
+}
+
 /// Opt-in touch-first Mobile Studio UI (persisted in `settings.json`).
 pub fn mobile_ui() -> bool {
+    match THREAD_MOBILE_UI.with(|c| c.get()) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match MOBILE_UI_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -1958,6 +2071,11 @@ static TOUCH_DEVICE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::A
 /// (Android/iOS native or mobile/tablet web browser), independent of whether
 /// the user chose Mobile UI or Desktop UI.
 pub fn touch_device() -> bool {
+    match THREAD_TOUCH_DEVICE.with(|c| c.get()) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     match TOUCH_DEVICE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         1 => false,
         2 => true,
@@ -2769,5 +2887,35 @@ mod tests {
         // Restore default.
         set_virtual_mouse_enabled_for(false, false);
         set_virtual_mouse_enabled_for(true, false);
+    }
+
+    #[test]
+    fn rotation_lock_setting_round_trip() {
+        set_rotation_lock_mode(0);
+        assert_eq!(rotation_lock_id(), "auto");
+        assert_eq!(rotation_lock_mode(), 0);
+        assert_eq!(saved("rotation_lock"), None);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(0)));
+
+        set_rotation_lock_mode(3);
+        assert_eq!(rotation_lock_id(), "locked");
+        assert_eq!(rotation_lock_mode(), 3);
+        assert!(has_saved_rotation_lock());
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(1)));
+
+        set_rotation_lock_mode(1);
+        assert_eq!(rotation_lock_id(), "landscape");
+        assert_eq!(rotation_lock_mode(), 1);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(2)));
+
+        set_rotation_lock_mode(2);
+        assert_eq!(rotation_lock_id(), "portrait");
+        assert_eq!(rotation_lock_mode(), 2);
+        assert!(matches!(shown(opt("rotation_lock")), Shown::Choice(3)));
+
+        // Reset back to default removes the saved key.
+        set_rotation_lock_mode(0);
+        assert_eq!(rotation_lock_mode(), 0);
+        assert_eq!(saved("rotation_lock"), None);
     }
 }

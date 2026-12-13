@@ -53,7 +53,7 @@ pub(super) struct Cell {
     occluders: Vec<OccluderBox>,
     occluder_cells: Vec<OccluderCell>,
     /// The box its batches cover.
-    bounds: Option<(Vec3, Vec3)>,
+    pub(super) bounds: Option<(Vec3, Vec3)>,
 }
 
 /// The cells, the free regions of the static buffer and the builds in
@@ -204,6 +204,16 @@ impl StaticLayout {
         cell.dirty_at.get_or_insert_with(Instant::now);
     }
 
+    /// A stationary pending mesh can become visible or change draw keys
+    /// after the worker has snapshotted the cell. Its old rows no longer
+    /// describe this item, even though the cell membership hasn't changed.
+    pub(super) fn invalidate_pending_draws(&mut self, item: &Item) {
+        let cell = &mut self.cells.list[item.cell as usize];
+        if cell.building {
+            cell.gen += 1;
+        }
+    }
+
     /// `item` leaves its cell (before its state changes): its slots, if
     /// any, must be hidden first (`hide`).
     pub(super) fn leave(&mut self, r: Ref, item: &mut Item) {
@@ -244,6 +254,30 @@ impl StaticLayout {
             cell.members.remove(&old);
             cell.members.insert(new);
             cell.gen += 1;
+        }
+    }
+
+    /// Bulk-remaps cell member `Ref`s in place across an Edit ↔ Play document
+    /// switch without invalidating already-built GPU static batches or buffers.
+    /// Any cell currently being built on the background worker has its `gen`
+    /// bumped so the stale in-flight build (which references old `Ref`s) is
+    /// discarded and re-dispatched with the new `Ref`s.
+    pub(super) fn rekey_members(&mut self, map: &rustc_hash::FxHashMap<Ref, Ref>) {
+        for cell in &mut self.cells.list {
+            if cell.members.is_empty() {
+                continue;
+            }
+            let old = std::mem::take(&mut cell.members);
+            cell.members.reserve(old.len());
+            for r in old {
+                if let Some(&nr) = map.get(&r) {
+                    cell.members.insert(nr);
+                }
+            }
+            if cell.building {
+                cell.gen += 1;
+                cell.dirty_at.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -525,6 +559,30 @@ mod tests {
         Row { pass, key: (mesh, 0), radius: size * 0.866, raw, owner, draw: 0, occluder: None }
     }
 
+    #[test]
+    fn pending_mesh_arrival_invalidates_invisible_snapshot() {
+        let mut layout = StaticLayout::default();
+        let mut pending = RefSet::default();
+        let r = Ref::new();
+        let mut item = Item {
+            draws: Vec::new(),
+            bias: 0.0,
+            state: ItemState::Pending,
+            moved: Instant::now(),
+            cell: NO_CELL,
+        };
+        layout.join(r, &mut item);
+        pending.insert(r);
+        let c = item.cell as usize;
+        layout.cells.list[c].building = true;
+        let snapshot = build(item.cell, layout.cells.list[c].gen, vec![r], vec![]);
+        // Same bounds, different key/visibility while the worker is busy.
+        super::super::update_item_slots(r, &mut item, &mut layout, &mut pending, false, true, true);
+        assert_ne!(snapshot.gen, layout.cells.list[c].gen);
+        assert_eq!(layout.cells.list[c].pending, 1);
+        assert!(pending.contains(&r));
+    }
+
     /// A cell's draws come out grouped by (pass, mesh/texture), each group
     /// one batch with its largest parts first and a box around its parts.
     #[test]
@@ -621,6 +679,7 @@ mod tests {
                 water: Default::default(),
                 clouds: None,
                 probe: None,
+                wireframe: false,
             };
             r.render(&rs, size, &frame);
             r.finish_frame(&rs);

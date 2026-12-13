@@ -266,6 +266,8 @@ pub struct FrameIn {
     pub root_w: Vec3,
     /// The torso up (the Humanoid's RootPart, Studio) for events 7 / 8.
     pub torso_up: Option<Vec3>,
+    /// `RequiresNeck` is enabled and the character's Neck joint was broken/removed.
+    pub no_neck: bool,
 }
 
 /// What the per-step half reads from the root assembly.
@@ -315,7 +317,7 @@ pub struct Force {
 // ---------------------------------------------------------------- state
 
 /// HUMAN::HumanoidState and its subclasses' fields this port needs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Humanoid {
     pub state: State,
     /// S: the state's countdown.
@@ -531,7 +533,7 @@ impl Humanoid {
     fn holds(&self, e: Ev, inp: &FrameIn) -> bool {
         match e {
             Ev::Dead => inp.dead,
-            Ev::NoNeck => false,
+            Ev::NoNeck => inp.no_neck,
             Ev::Jump => {
                 if inp.anchored {
                     return false;
@@ -593,6 +595,11 @@ impl Humanoid {
 
     /// One frame: timers, transitions, the state's update.
     pub fn frame(&mut self, inp: &FrameIn) -> FrameOut {
+        self.frame_enabled(inp, |_| true)
+    }
+
+    /// One frame respecting `Humanoid:SetStateEnabled(state, false)`.
+    pub fn frame_enabled(&mut self, inp: &FrameIn, enabled: impl Fn(State) -> bool) -> FrameOut {
         let mut out = FrameOut::default();
         // Studio: a floor found resets the no-floor time; then
         // Studio: S −= dt, S += dt.
@@ -606,7 +613,7 @@ impl Humanoid {
         // Studio: the first event of the row that holds and whose
         // target is enabled.
         let from = self.state;
-        if let Some(&(_, to)) = row(from).iter().find(|(e, _)| self.holds(*e, inp)) {
+        if let Some(&(_, to)) = row(from).iter().find(|(e, to)| enabled(*to) && self.holds(*e, inp)) {
             if to != from {
                 self.enter(to, from, inp);
                 out.changed = Some((from, to));
@@ -1454,6 +1461,7 @@ mod tests {
             root_v: Vec3::ZERO,
             root_w: Vec3::ZERO,
             torso_up: Some(Vec3::Y),
+            no_neck: false,
         }
     }
 
@@ -1596,6 +1604,7 @@ mod tests {
             root_v: Vec3::ZERO,
             root_w: Vec3::ZERO,
             torso_up: Some(Vec3::Y),
+            no_neck: false,
         };
         let step = StepIn {
             floor: Some(floor),

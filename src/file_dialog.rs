@@ -26,6 +26,7 @@ pub enum Purpose {
     AndroidStorageImport { document: u64 },
     /// The selection when the dialog opened.
     SaveSelection { selection: Vec<Ref>, document: u64 },
+    ExportBundle { selection: Vec<Ref>, document: u64 },
     ExportObj { selection: Vec<Ref>, document: u64 },
     ExportGltf { selection: Vec<Ref>, document: u64 },
     /// Explorer > Save / Export > Export Audio/Image/Mesh/Animation raw file.

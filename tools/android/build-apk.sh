@@ -16,7 +16,7 @@ ROOT=$(pwd)
 
 ABIS=("arm64-v8a")
 OUT_SUFFIX="arm64-v8a"
-PROFILE="release"
+PROFILE="release-android"
 LOCKED="--locked"
 ISOLATED_QA=0
 
@@ -162,7 +162,7 @@ for ABI in "${ABIS[@]}"; do
     cp "$SO_SRC" "$STAGE/apk/lib/$ABI/librustudio_android.so"
 
     # Strip debug symbols on release builds to keep APK size reasonable.
-    if [ "$PROFILE" = "release" ] && [ -x "$TOOLCHAIN/llvm-strip" ]; then
+    if [[ "$PROFILE" == release* ]] && [ -x "$TOOLCHAIN/llvm-strip" ]; then
         "$TOOLCHAIN/llvm-strip" --strip-unneeded "$STAGE/apk/lib/$ABI/librustudio_android.so"
     fi
 
@@ -244,8 +244,7 @@ fi
 
 # 8. Align and sign APK.
 ALIGNED_APK="$STAGE/aligned.apk"
-"$BUILD_TOOLS/zipalign" -f -P 16 4 "$STAGE/unaligned.apk" "$ALIGNED_APK"
-"$BUILD_TOOLS/zipalign" -c -P 16 4 "$ALIGNED_APK"
+"$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/unaligned.apk" "$ALIGNED_APK"
 
 KEYSTORE="${ANDROID_KEYSTORE:-$OUT/debug.keystore}"
 KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"

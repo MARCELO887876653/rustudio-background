@@ -14,7 +14,7 @@
 -- on: R15 swaps the rig's MeshParts, R6 its CharacterMeshes and head mesh.
 -- See checks/parity/avatar.md.
 
-local server_made, fire, load_start, load_poll, wrap_rbf, wrap_show, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S = ...
+local server_made, fire, load_start, load_poll, wrap_deform, wrap_bind, set_spawn_effect_played, spawn_effects_enabled, SPAWN_EFFECT_LIFETIME_S, SPAWN_EFFECT_DESTROY_DELAY_S, wrap_prepare, wrap_cage, wrap_target = ...
 local M = __rs_lua_methods
 
 local applied = setmetatable({}, { __mode = "k" }) -- AccessoryDescription / MakeupDescription → instance
@@ -367,16 +367,17 @@ local CLOTHES = {
 	{ "GraphicTShirt", "ShirtGraphic", "Shirt Graphic", "Graphic" },
 }
 
+-- Whether the character's clothing of `class` was replaced or removed.
 local function set_clothing(char, prop, class, name, field, id, old_id, reset)
 	local cur = char:FindFirstChildOfClass(class)
 	if id == old_id and not reset and (id == 0 or cur) then
-		return
+		return false
 	end
 	if cur then
 		cur:Destroy()
 	end
 	if id == 0 then
-		return
+		return cur ~= nil
 	end
 	local m = load(id)
 	local src = first(m, class)
@@ -389,7 +390,15 @@ local function set_clothing(char, prop, class, name, field, id, old_id, reset)
 	if m then
 		m:Destroy()
 	end
+	return cur ~= nil or src ~= nil
 end
+
+-- BasePart.OutfitChanged (no parameters, deprecated): fires once per apply on
+-- each body part covered by a replaced or removed Shirt / Pants (R6 and R15).
+local OUTFIT_PARTS = {
+	Shirt = { "Torso", "UpperTorso", "LowerTorso", "Left Arm", "Right Arm", "LeftUpperArm", "LeftLowerArm", "LeftHand", "RightUpperArm", "RightLowerArm", "RightHand" },
+	Pants = { "Torso", "UpperTorso", "LowerTorso", "Left Leg", "Right Leg", "LeftUpperLeg", "LeftLowerLeg", "LeftFoot", "RightUpperLeg", "RightLowerLeg", "RightFoot" },
+}
 
 local function set_face(char, id, old_id, reset)
 	local head = char:FindFirstChild("Head")
@@ -550,8 +559,19 @@ local function apply(self, d, reset, name)
 	end
 	apply_colors(char, desc)
 	apply_scales(char, self, desc, fresh)
+	local outfit = {}
 	for _, c in CLOTHES do
-		set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset)
+		if set_clothing(char, c[1], c[2], c[3], c[4], desc[c[1]], base[c[1]], reset) and OUTFIT_PARTS[c[2]] then
+			for _, n in OUTFIT_PARTS[c[2]] do
+				outfit[n] = true
+			end
+		end
+	end
+	for _, p in char:GetChildren() do
+		if outfit[p.Name] and p:IsA("BasePart") then
+			outfit[p.Name] = nil
+			fire(p, "OutfitChanged")
+		end
 	end
 	set_face(char, desc.Face, base.Face, reset)
 
@@ -981,10 +1001,9 @@ end
 
 ------------------------------------------------------------- wraps
 -- WrapDeformer / WrapTarget / WrapTextureTransfer methods, with Studio's
--- precondition errors (read from a running Studio). The deformed CFrame
--- follows the cage: the target cage vertex nearest the point and the
--- deformer cage's vertex of the same index give the displacement (Roblox
--- pairs cage vertices by index). Texture projection between mesh and cage
+-- precondition errors. The native helper uses the reference cage field
+-- for the displayed mesh, point queries and fixed EditableMesh output.
+-- Texture projection between mesh and cage
 -- UV spaces copies the image when both meshes load (Roblox's body cages
 -- share the render mesh's UV layout); see checks/parity/avatar.md.
 
@@ -1026,11 +1045,15 @@ local function deformer_check(self, name)
 	return target
 end
 
-local function editable(content)
-	return game:GetService("AssetService"):CreateEditableMeshAsync(content)
-end
-
 local show_deformed
+
+local function is_editable_mesh(obj)
+	if obj == nil then
+		return false
+	end
+	local t = typeof(obj)
+	return (t == "Object" or t == "Instance") and obj:IsA("EditableMesh")
+end
 
 M.SetCageMeshContent = function(self, content, origin)
 	if content == nil then
@@ -1040,177 +1063,62 @@ M.SetCageMeshContent = function(self, content, origin)
 	if origin ~= nil then
 		self.CageOrigin = origin
 	end
+	if wrap_bind then
+		local ok, obj = pcall(function()
+			return content.Object
+		end)
+		if ok and is_editable_mesh(obj) then
+			wrap_bind(self, obj)
+		else
+			wrap_bind(self, nil)
+		end
+	end
 	show_deformed(self)
 end
 
--- The cage the deformer's is compared with: the WrapLayer's / WrapTarget's
--- own cage, as an EditableMesh (vertex order kept), and the part mesh.
-local function cage_object(content)
-	local ok, obj = pcall(function()
-		return content.Object
-	end)
-	if ok and obj ~= nil and typeof(obj) == "Instance" and obj:IsA("EditableMesh") then
-		return obj
-	end
-	return editable(content)
-end
-
-local function flat(em, offset)
-	local out = {}
-	for _, v in em:GetVertices() do
-		local p = em:GetPosition(v) - offset
-		out[#out + 1] = p.X
-		out[#out + 1] = p.Y
-		out[#out + 1] = p.Z
-	end
-	return out
-end
-
--- The part mesh moved by the deformer's cage (Studio, measured through
--- single moved cage vertices: cage_rbf.rs): the reference cage's field,
--- evaluated in cage space (mesh space less the CageOrigin).
-local function deform_setup(self, name)
+-- Pass Content directly. Reading cages and drawing the deformed mesh
+-- must not consume a script's EditableMesh budget.
+local function deform(self, name, destination)
 	local target = deformer_check(self, name)
-	local part = self.Parent
-	local ok, ref, new, mesh = pcall(function()
-		return editable(target.CageMeshContent), cage_object(self.CageMeshContent), editable(part.MeshContent)
-	end)
-	if not ok then
-		error("WrapDeformer:" .. name .. "(): " .. tostring(ref), 0)
+	if name == "CreateEditableMeshAsync" and not self:IsDescendantOf(game) then
+		error("WrapDeformer:CreateEditableMeshAsync(): WrapDeformer must be a child of the DataModel", 0)
 	end
-	local o = target.CageOrigin.Position
-	return ref, new, mesh, o
+	local ok, result = pcall(wrap_deform, target.CageMeshContent, self.CageMeshContent,
+		self.Parent.MeshContent, target.CageOrigin.Position, destination)
+	if not ok then
+		local message = tostring(result)
+		error("WrapDeformer:" .. name .. "(): " .. (message:match("^runtime error: ([^\n]+)") or message), 0)
+	end
+	return result
 end
 
--- Studio draws the part deformed by the cage (a WrapTarget's UpperTorso
--- with its cage stretched 1.5x in X draws 1.5x wider): the part's own
--- mesh (UVs and normals kept) moved by the cage field, shown in its
--- place; scripts still read its MeshContent.
 show_deformed = function(self)
 	local part = self.Parent
-	if wrap_show and part and part:IsA("MeshPart") and wrap_sibling(self) then
-		pcall(function()
-			local ref, new, mesh, o = deform_setup(self, "SetCageMeshContent")
-			local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
-			for _, v in mesh:GetVertices() do
-				local p = mesh:GetPosition(v)
-				lo, hi = lo:Min(p), hi:Max(p)
-			end
-			local pts = flat(mesh, o)
-			local out = wrap_rbf(flat(ref, Vector3.zero), flat(new, Vector3.zero), pts, pts)
-			if out == nil then
-				wrap_show(part, nil, Vector3.zero)
-				return
-			end
-			local k = 1
-			for _, v in mesh:GetVertices() do
-				mesh:SetPosition(v, Vector3.new(out[k], out[k + 1], out[k + 2]) + o)
-				k += 3
-			end
-			wrap_show(part, mesh, (lo + hi) / 2)
-		end)
+	if part and part:IsA("MeshPart") and wrap_sibling(self) then
+		pcall(deform, self, "SetCageMeshContent", part)
 	end
-end
-
--- The part mesh welded by position (the first of each kept, in the order
--- the faces use them): Studio's WrapDeformer:CreateEditableMeshAsync hands
--- back 929 vertices for a 1680-vertex part mesh (AssetService's loader keeps
--- the file's vertices).
-local function welded(src)
-	local em = game:GetService("AssetService"):CreateEditableMesh()
-	local by, map = {}, {}
-	for _, f in src:GetFaces() do
-		for _, v in src:GetFaceVertices(f) do
-			if map[v] == nil then
-				local p = src:GetPosition(v)
-				local k = string.format("%.9g,%.9g,%.9g", p.X, p.Y, p.Z)
-				local id = by[k]
-				if id == nil then
-					id = em:AddVertex(p)
-					by[k] = id
-				end
-				map[v] = id
-			end
-		end
-	end
-	for _, f in src:GetFaces() do
-		local vs = src:GetFaceVertices(f)
-		pcall(function()
-			em:AddTriangle(map[vs[1]], map[vs[2]], map[vs[3]])
-		end)
-	end
-	return em
 end
 
 M.CreateEditableMeshAsync = function(self)
-	local ref, new, mesh, o = deform_setup(self, "CreateEditableMeshAsync")
-	mesh = welded(mesh)
-	local pts = flat(mesh, o)
-	local out = wrap_rbf(flat(ref, Vector3.zero), flat(new, Vector3.zero), pts, pts)
-	if out == nil then
-		return mesh
-	end
-	-- Re-centred on its bounds, as Studio hands it back.
-	local lo, hi = Vector3.one * math.huge, -Vector3.one * math.huge
-	for i = 1, #out, 3 do
-		local p = Vector3.new(out[i], out[i + 1], out[i + 2])
-		lo, hi = lo:Min(p), hi:Max(p)
-	end
-	local c = (lo + hi) / 2
-	local k = 1
-	for _, v in mesh:GetVertices() do
-		mesh:SetPosition(v, Vector3.new(out[k], out[k + 1], out[k + 2]) - c)
-		k += 3
-	end
-	return mesh
+	return deform(self, "CreateEditableMeshAsync", nil)
 end
 
 M.GetDeformedCFrameAsync = function(self, cf)
 	if cf == nil then
 		error("Argument 1 missing or nil", 0)
 	end
-	local ref, new, mesh, o = deform_setup(self, "GetDeformedCFrameAsync")
-	-- In: the part's mesh space; out: the deformed point in cage space,
-	-- the rotation as given (Studio: an unmoved cage returns cf less the
-	-- CageOrigin).
-	local p = cf.Position - o
-	local out = wrap_rbf(flat(ref, Vector3.zero), flat(new, Vector3.zero), flat(mesh, o), { p.X, p.Y, p.Z })
-	local q = out and Vector3.new(out[1], out[2], out[3]) or p
-	return CFrame.new(q) * cf.Rotation
-end
-
-local stub_warned = {}
-local function stub_warn(name)
-	if not stub_warned[name] then
-		stub_warned[name] = true
-		warn("WrapTarget:" .. name .. " is a stub in rustudio: the texture comes back unchanged (not re-projected)")
+	if typeof(cf) ~= "CFrame" then
+		error("Unable to cast " .. typeof(cf) .. " to CoordinateFrame", 0)
 	end
-end
-
-local function copy_image(img)
-	local AssetService = game:GetService("AssetService")
-	local out = AssetService:CreateEditableImage({ Size = img.Size })
-	out:WritePixelsBuffer(Vector2.zero, img.Size, img:ReadPixelsBuffer(Vector2.zero, img.Size))
-	return out
+	local q = deform(self, "GetDeformedCFrameAsync", cf.Position)
+	return CFrame.new(q) * cf.Rotation
 end
 
 M.CreateTextureInCageSpaceAsync = function(self, texture, options)
 	if texture == nil then
 		error("Argument 1 missing or nil", 0)
 	end
-	local part = self.Parent
-	if part == nil or not part:IsA("MeshPart") or not has_content(part.MeshContent) or not has_content(self.CageMeshContent) then
-		error("CreateTextureInCageSpaceAsync: Failed to get mesh data for reference mesh part or cage.", 0)
-	end
-	local ok, err = pcall(function()
-		editable(part.MeshContent)
-		editable(self.CageMeshContent)
-	end)
-	if not ok then
-		error("CreateTextureInCageSpaceAsync: Failed to get mesh data for reference mesh part or cage.", 0)
-	end
-	stub_warn("CreateTextureInCageSpaceAsync")
-	return copy_image(texture)
+	return wrap_cage(self, texture, options)
 end
 
 M.CreateTextureInTargetSpaceAsync = function(self, texture, transfer)
@@ -1220,37 +1128,15 @@ M.CreateTextureInTargetSpaceAsync = function(self, texture, transfer)
 	if transfer == nil then
 		error("Argument 2 missing or nil", 0)
 	end
-	local part = self.Parent
-	if part == nil or not part:IsA("MeshPart") or not has_content(part.MeshContent) or not has_content(transfer.ReferenceCageMeshContent) then
-		error("CreateTextureInTargetSpaceAsync failed: Failed to fetch required mesh data.", 0)
-	end
-	local ok = pcall(function()
-		editable(part.MeshContent)
-		editable(transfer.ReferenceCageMeshContent)
-	end)
-	if not ok then
-		error("CreateTextureInTargetSpaceAsync failed: Failed to fetch required mesh data.", 0)
-	end
-	stub_warn("CreateTextureInTargetSpaceAsync")
-	return copy_image(texture)
+	return wrap_target(self, texture, transfer)
 end
 
 M.PrepareProjectionMeshDataAsync = function(self)
-	local decal = self.Parent
-	local part = decal and decal.Parent
-	local ok = decal and decal:IsA("Decal") and part and part:IsA("MeshPart") and has_content(part.MeshContent)
-		and part:FindFirstChildOfClass("WrapTarget") ~= nil and part:IsDescendantOf(game)
-	if not ok then
-		error("PrepareProjectionMeshDataAsync: Expected a Decal on a MeshPart with mesh content and a valid WrapTarget in a DataModel.", 0)
-	end
-	local loaded_ok, err = pcall(function()
-		editable(part.MeshContent)
-		if has_content(self.ReferenceCageMeshContent) then
-			editable(self.ReferenceCageMeshContent)
-		end
-	end)
-	if not loaded_ok then
-		error("PrepareProjectionMeshDataAsync: " .. tostring(err), 0)
+	local err = wrap_prepare(self)
+	if err then
+		error("PrepareProjectionMeshDataAsync: " .. err, 0)
 	end
 end
+
+return show_deformed
 

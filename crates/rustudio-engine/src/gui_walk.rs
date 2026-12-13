@@ -11,7 +11,7 @@ use rustudio_core::mech;
 
 fn safe_font_size(size: f32) -> f32 {
     if size.is_finite() {
-        size.max(mech::GUI_MIN_FONT_SIZE)
+        size.clamp(mech::GUI_MIN_FONT_SIZE, 2048.0)
     } else {
         mech::GUI_MIN_FONT_SIZE
     }
@@ -448,8 +448,8 @@ fn apply_cell_constraints(
     }
     if let Some(c) = child_of_class(d, lay, "UIAspectRatioConstraint") {
         let ratio = num(d, c, "AspectRatio", 1.0).max(1e-3);
-        if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-            if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+        if enum_u32(eff_prop(d, c, "AspectType")) == Some(1) {
+            if enum_u32(eff_prop(d, c, "DominantAxis")) == Some(1) {
                 cw = ch * ratio;
             } else {
                 ch = cw / ratio;
@@ -536,8 +536,8 @@ fn grid_item_span(
         let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
         let cur_w = sx as f32 * cw + sx.saturating_sub(1) as f32 * px;
         let cur_h = sy as f32 * ch + sy.saturating_sub(1) as f32 * py;
-        if enum_u32(d.prop(ar, "AspectType")) == Some(1) {
-            if enum_u32(d.prop(ar, "DominantAxis")) == Some(1) {
+        if enum_u32(eff_prop(d, ar, "AspectType")) == Some(1) {
+            if enum_u32(eff_prop(d, ar, "DominantAxis")) == Some(1) {
                 let target_w = cur_h * ratio;
                 if target_w > cur_w + 1e-3 {
                     sx = (((target_w + px) / (cw + px).max(1e-3)) - 1e-3).ceil().max(1.0) as usize;
@@ -789,6 +789,9 @@ impl Aff {
 pub(super) struct Item {
     pub shape: Shape,
     pub clip: Rect,
+    /// Canvas-space half-planes `[nx, ny, d]` (`nx*x + ny*y + d >= 0` inside)
+    /// from rotated `ClipsDescendants` / `CanvasGroup` ancestors, if any.
+    pub rot_clips: Option<Arc<[[f32; 3]]>>,
     pub aff: Aff,
     pub z: i32,
     pub seq: usize,
@@ -868,7 +871,7 @@ pub(super) struct Walk<'a, 'b> {
     pub global_z: bool,
     /// Added to canvas positions for AbsolutePosition (ScreenGui inset).
     pub abs_offset: [f32; 2],
-    /// A ScreenGui's canvas origin on screen (UIBlur samples the view there).
+    /// A ScreenGui's canvas origin on screen.
     pub screen: Option<Pos2>,
     /// SafeAreaCompatibility.FullscreenExtension: (safe_area, full_screen) in
     /// canvas coordinates when a simulated device has notch/home-bar insets.
@@ -935,6 +938,7 @@ impl Walk<'_, '_> {
         self.items.push(Item {
             shape,
             clip: dn.clip,
+            rot_clips: self.gui.rot_clips_arc.clone(),
             aff: dn.aff,
             z: dn.z,
             seq: self.seq,
@@ -1056,12 +1060,12 @@ impl Walk<'_, '_> {
         if let Some(lay) = grid_layout.or(table_layout).or(page_layout).or(list_layout) {
             let mut order: Vec<Ref> = direct_kids;
             // SortOrder: Name 0, Custom 1, LayoutOrder 2.
-            let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+            let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
             sort_layout_order(d, lay, sort_order, &mut order);
-            let halign = enum_u32(d.prop(lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
-            let valign = enum_u32(d.prop(lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
+            let halign = enum_u32(eff_prop(d, lay, "HorizontalAlignment")).unwrap_or(1); // Center 0, Left 1, Right 2
+            let valign = enum_u32(eff_prop(d, lay, "VerticalAlignment")).unwrap_or(1); // Center 0, Top 1, Bottom 2
             let default_dir = if Some(lay) == page_layout { 0 } else { 1 };
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(default_dir) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(default_dir) == 1;
             if Some(lay) == grid_layout {
                 let cell = udim2(d, lay, "CellSize");
                 let pad = udim2(d, lay, "CellPadding");
@@ -1076,7 +1080,7 @@ impl Walk<'_, '_> {
                 let px = pad[0] * content.width() + pad[1] * scale;
                 let py = pad[2] * content.height() + pad[3] * scale;
                 let max_cells = num(d, lay, "FillDirectionMaxCells", 0.0) as usize;
-                let start_corner = enum_u32(d.prop(lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
+                let start_corner = enum_u32(eff_prop(d, lay, "StartCorner")).unwrap_or(0); // TL 0, TR 1, BL 2, BR 3
                 let fit = if vertical {
                     ((content.height() + py) / (ch + py).max(1e-3) + 0.001).floor()
                 } else {
@@ -1160,7 +1164,7 @@ impl Walk<'_, '_> {
                 self.boxes.push((lay, lay_box));
             } else if Some(lay) == table_layout {
                 // MajorAxis: RowMajor 0, ColumnMajor 1; XOR with FillDirection (Vertical 1 vs Horizontal 0).
-                let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
+                let major_col = (enum_u32(eff_prop(d, lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
                 let fill_cols = boolp(d, lay, "FillEmptySpaceColumns", false);
                 let fill_rows = boolp(d, lay, "FillEmptySpaceRows", false);
                 let pad = udim2(d, lay, "Padding");
@@ -1248,7 +1252,7 @@ impl Walk<'_, '_> {
                         if let Some(ar) = child_of_class(d, *cell, "UIAspectRatioConstraint") {
                             let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
                             let (c_idx, r_idx) = if major_col { (si, ci) } else { (ci, si) };
-                            let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                            let dom = enum_u32(eff_prop(d, ar, "DominantAxis")).unwrap_or(0);
                             if dom == 1 {
                                 let w = row_h[r_idx] * ratio;
                                 if w > col_w[c_idx] + 1e-3 {
@@ -1431,12 +1435,12 @@ impl Walk<'_, '_> {
                 // Stretch 4) sets the items within their line.
                 let is_list = Some(lay) == list_layout;
                 let wraps = is_list && boolp(d, lay, "Wraps", false);
-                let hflex = if is_list { enum_u32(d.prop(lay, "HorizontalFlex")).unwrap_or(0) } else { 0 };
-                let vflex = if is_list { enum_u32(d.prop(lay, "VerticalFlex")).unwrap_or(0) } else { 0 };
+                let hflex = if is_list { enum_u32(eff_prop(d, lay, "HorizontalFlex")).unwrap_or(0) } else { 0 };
+                let vflex = if is_list { enum_u32(eff_prop(d, lay, "VerticalFlex")).unwrap_or(0) } else { 0 };
                 let (main_flex, cross_flex) = if vertical { (vflex, hflex) } else { (hflex, vflex) };
                 // Center 0, Left / Top 1, Right / Bottom 2 on each axis.
                 let (main_align, cross_align) = if vertical { (valign, halign) } else { (halign, valign) };
-                let line_align = match if is_list { enum_u32(d.prop(lay, "ItemLineAlignment")).unwrap_or(0) } else { 0 } {
+                let line_align = match if is_list { enum_u32(eff_prop(d, lay, "ItemLineAlignment")).unwrap_or(0) } else { 0 } {
                     // Automatic: the alignment across the fill axis — and
                     // Fill across stretches the items to their line.
                     0 if cross_flex == 1 => 4,
@@ -1472,7 +1476,7 @@ impl Walk<'_, '_> {
                         Some(item) => {
                             self.gui.walk_reads.push((item, self.cur));
                             let (g, s) = flex_ratios(d, item);
-                            let a = enum_u32(d.prop(item, "ItemLineAlignment")).unwrap_or(0);
+                            let a = enum_u32(eff_prop(d, item, "ItemLineAlignment")).unwrap_or(0);
                             (g, s, a)
                         }
                         None => if main_flex == 1 { (1.0, 1.0, 0) } else { (0.0, 0.0, 0) },
@@ -1503,8 +1507,8 @@ impl Walk<'_, '_> {
                     let aspect = child_of_class(d, *k, "UIAspectRatioConstraint").map(|ar| {
                         self.gui.walk_reads.push((ar, self.cur));
                         let ratio = num(d, ar, "AspectRatio", 1.0).max(1e-3);
-                        let at = enum_u32(d.prop(ar, "AspectType")).unwrap_or(0);
-                        let dom = enum_u32(d.prop(ar, "DominantAxis")).unwrap_or(0);
+                        let at = enum_u32(eff_prop(d, ar, "AspectType")).unwrap_or(0);
+                        let dom = enum_u32(eff_prop(d, ar, "DominantAxis")).unwrap_or(0);
                         // Couple cross constraints into main bounds when aspect ratio links axes.
                         let cross_to_main = |c: f32| if vertical { c / ratio } else { c * ratio };
                         if mn_c > 0.0 {
@@ -1527,7 +1531,7 @@ impl Walk<'_, '_> {
                         if gsum > 0.0 {
                             for (i, k) in order.iter().enumerate() {
                                 let fi = &flex_items[i];
-                                if fi.gr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                if fi.gr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                                     let w = (sizes[i].x + free * fi.gr / gsum).clamp(fi.min_main, fi.max_main);
                                     sizes[i].y = if reading {
                                         Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
@@ -1542,7 +1546,7 @@ impl Walk<'_, '_> {
                         if wsum > 0.0 {
                             for (i, k) in order.iter().enumerate() {
                                 let fi = &flex_items[i];
-                                if fi.sr > 0.0 && enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                                if fi.sr > 0.0 && enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                                     let w = (sizes[i].x + free * (sizes[i].x * fi.sr) / wsum).clamp(fi.min_main, fi.max_main);
                                     sizes[i].y = if reading {
                                         Sizer::new(d, super::FaceText).height_at_width(*k, w, content, scale, 0)
@@ -1963,9 +1967,15 @@ impl Walk<'_, '_> {
     fn measure_text(&mut self, r: Ref, wrap: f32, scale: f32) -> egui::Vec2 {
         let d = self.input.doc;
         let mut text = text_prop(d, r, "Text");
-        let is_placeholder = text.is_empty() && d.class_of(r).is_some_and(|c| c == "TextBox");
+        let is_tb = d.class_of(r).is_some_and(|c| c == "TextBox");
+        let is_placeholder = text.is_empty() && is_tb;
         if is_placeholder {
             text = text_prop(d, r, "PlaceholderText");
+        }
+        if !is_tb || is_placeholder {
+            if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
+                text = loc;
+            }
         }
         let rich = boolp(d, r, "RichText", false) && !(self.gui.focus == Some(r) && d.class_of(r).as_deref() == Some("TextBox"));
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
@@ -2189,7 +2199,7 @@ impl<M: AutoText> Sizer<'_, M> {
             inner.width()
         };
         if let Some(lay) = child_of_class(d, r, "UIListLayout") {
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let p = udim(d, lay, "Padding");
             let gap =
                 p[0] * if vertical {
@@ -2211,7 +2221,7 @@ impl<M: AutoText> Sizer<'_, M> {
             // at their new width.
             if !vertical && !main_auto && !wraps {
                 let used = sizes.iter().map(|s| s.x).sum::<f32>() + gap * kids.len().saturating_sub(1) as f32;
-                let fill = enum_u32(d.prop(lay, "HorizontalFlex")) == Some(1);
+                let fill = enum_u32(eff_prop(d, lay, "HorizontalFlex")) == Some(1);
                 self.flex_heights(&kids, &mut sizes, inner, room - used, fill, scale, depth + 1);
             }
             let lines = list_lines(&sizes, vertical, wraps, room, gap);
@@ -2226,7 +2236,7 @@ impl<M: AutoText> Sizer<'_, M> {
         } else if let Some(lay) = child_of_class(d, r, "UIGridLayout") {
             // A grid holds its cells (CellSize, not the children's Size), in
             // as many lines as the fill axis fits (as `children` places them).
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
             let cell = udim2(d, lay, "CellSize");
             let cp = udim2(d, lay, "CellPadding");
             let (cw, ch) = apply_cell_constraints(
@@ -2260,7 +2270,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if max_cells > 0 {
                     per_line = per_line.min(max_cells);
                 }
-                let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+                let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
                 let mut ordered = kids;
                 sort_layout_order(d, lay, sort_order, &mut ordered);
                 let spans: Vec<(usize, usize)> = ordered
@@ -2284,9 +2294,9 @@ impl<M: AutoText> Sizer<'_, M> {
                 ));
             }
         } else if let Some(lay) = child_of_class(d, r, "UITableLayout") {
-            let vertical = enum_u32(d.prop(lay, "FillDirection")).unwrap_or(1) == 1;
-            let major_col = (enum_u32(d.prop(lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
-            let sort_order = enum_u32(d.prop(lay, "SortOrder")).unwrap_or(2);
+            let vertical = enum_u32(eff_prop(d, lay, "FillDirection")).unwrap_or(1) == 1;
+            let major_col = (enum_u32(eff_prop(d, lay, "MajorAxis")).unwrap_or(0) == 1) ^ !vertical;
+            let sort_order = enum_u32(eff_prop(d, lay, "SortOrder")).unwrap_or(2);
             let pad = udim2(d, lay, "Padding");
             let pad_x = pad[0] * inner.width() + pad[1] * scale;
             let pad_y = pad[2] * inner.height() + pad[3] * scale;
@@ -2431,7 +2441,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if gr > 0.0 {
                     let (mn, mx) = bounds(*k);
                     s.x = (s.x + room * gr / sum).clamp(mn, mx);
-                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                    if enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                         s.y = self.height_at_width(*k, s.x, parent, scale, depth);
                     }
                 }
@@ -2445,7 +2455,7 @@ impl<M: AutoText> Sizer<'_, M> {
                 if sr > 0.0 {
                     let (mn, mx) = bounds(*k);
                     s.x = (s.x + room * (s.x * sr) / wsum).clamp(mn, mx);
-                    if enum_u32(d.prop(*k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
+                    if enum_u32(eff_prop(d, *k, "AutomaticSize")).unwrap_or(0) & 2 != 0 {
                         s.y = self.height_at_width(*k, s.x, parent, scale, depth);
                     }
                 }
@@ -2488,7 +2498,7 @@ impl<M: AutoText> Sizer<'_, M> {
         let d = self.d;
         let s = udim2(d, r, "Size");
         // SizeConstraint (RelativeXY 0, RelativeXX 1, RelativeYY 2).
-        let (sw, sh) = match enum_u32(d.prop(r, "SizeConstraint")) {
+        let (sw, sh) = match enum_u32(eff_prop(d, r, "SizeConstraint")) {
             Some(1) => (parent.width(), parent.width()),
             Some(2) => (parent.height(), parent.height()),
             _ => (parent.width(), parent.height()),
@@ -2510,8 +2520,8 @@ impl<M: AutoText> Sizer<'_, M> {
                 let sx = if size.x < 0.0 { -1.0 } else { 1.0 };
                 let sy = if size.y < 0.0 { -1.0 } else { 1.0 };
                 let (mut ax, mut ay) = (size.x.abs(), size.y.abs());
-                if enum_u32(d.prop(c, "AspectType")) == Some(1) {
-                    if enum_u32(d.prop(c, "DominantAxis")) == Some(1) {
+                if enum_u32(eff_prop(d, c, "AspectType")) == Some(1) {
+                    if enum_u32(eff_prop(d, c, "DominantAxis")) == Some(1) {
                         ax = ay * ratio;
                     } else {
                         ay = ax / ratio;
@@ -2539,7 +2549,7 @@ impl<M: AutoText> Sizer<'_, M> {
         };
         apply_constraints(&mut size);
         // AutomaticSize: None 0, X 1, Y 2, XY 3 (runs after UISizeConstraint/AspectRatio, matching Studio).
-        let auto = enum_u32(d.prop(r, "AutomaticSize")).unwrap_or(0);
+        let auto = enum_u32(eff_prop(d, r, "AutomaticSize")).unwrap_or(0);
         if auto != 0 && depth < 24 {
             let px = udim2(d, r, "Position");
             let anchor = anchor_point(d, r);
@@ -2638,6 +2648,7 @@ impl Walk<'_, '_> {
         }
         let key = self.memo_key(parent, laid, &dn);
         let memo_hit = !self.gui.memo_off
+            && self.gui.rot_clips.is_empty()
             && self.gui.memo.get(&k).is_some_and(|m| {
                 m.key == key
                     && m.segs.iter().all(|s| match s {
@@ -2691,7 +2702,7 @@ impl Walk<'_, '_> {
             self.cur = cur;
             self.close_own();
             let rec = self.rec.pop().unwrap();
-            if self.gui.no_cache.is_none() {
+            if self.gui.no_cache.is_none() && self.gui.rot_clips.is_empty() {
                 self.gui.memo.insert(k, Memo { key, segs: rec.segs });
             } else {
                 self.gui.memo.remove(&k);
@@ -2816,7 +2827,7 @@ impl Walk<'_, '_> {
             let short = rect.width().min(rect.height());
             let keys = ["TopLeftRadius", "TopRightRadius", "BottomRightRadius", "BottomLeftRadius"];
             std::array::from_fn(|i| {
-                let u = match d.prop(c, keys[i]) {
+                let u = match eff_prop(d, c, keys[i]) {
                     Some(Variant::UDim(u)) => [u.scale, u.offset as f32],
                     _ => base,
                 };
@@ -2825,12 +2836,12 @@ impl Walk<'_, '_> {
         });
         let is_button = doc::is_a(&class, "GuiButton");
         let frame_style = if class == "Frame" {
-            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
         } else {
             0
         };
         let button_style = if is_button {
-            rustudio_render::scene::enum_u32(d.prop(r, "Style")).unwrap_or(0)
+            rustudio_render::scene::enum_u32(eff_prop(d, r, "Style")).unwrap_or(0)
         } else {
             0
         };
@@ -2840,21 +2851,25 @@ impl Walk<'_, '_> {
         let corner_arr = corner.unwrap_or([0.0; 4]);
         let has_corner = corner_arr.iter().any(|&rad| rad >= 0.5);
         let gradient = child_of_class(d, r, "UIGradient");
+        let has_tint = (group_c[0] - 1.0).abs() > 1e-3
+            || (group_c[1] - 1.0).abs() > 1e-3
+            || (group_c[2] - 1.0).abs() > 1e-3;
         // CanvasGroup offscreen compositing: composite background + children at
-        // full opacity into a single buffer when GroupTransparency > 0, UICorner
-        // clips children, or a UIGradient tints the group as a whole.
+        // full opacity into a single buffer when GroupTransparency > 0,
+        // GroupColor3 tints the group, UICorner clips children, or a UIGradient
+        // tints/fades the group as a whole.
         let offscreen_canvas = is_canvas_group
             && !culled
             && rect.width() > 0.0
             && rect.height() > 0.0
-            && (group_t > 1e-3 || has_corner || gradient.is_some());
+            && (group_t > 1e-3 || has_tint || has_corner || gradient.is_some());
         if is_canvas_group && !offscreen_canvas {
             me.alpha *= 1.0 - group_t;
             me.tint = [me.tint[0] * group_c[0], me.tint[1] * group_c[1], me.tint[2] * group_c[2]];
         }
         // UIBlur: what's behind, blurred, under the object's own background.
         if !culled {
-            self.blur(r, rect, &me);
+            self.blur(r, rect, &me, corner_arr, gradient);
         }
         // UIShadow: outer drop shadows, behind the background.
         if !culled {
@@ -2877,6 +2892,8 @@ impl Walk<'_, '_> {
                 std::mem::take(&mut self.rec),
                 self.gui.walk_reads.len(),
                 self.gui.walk_kids.len(),
+                std::mem::take(&mut self.gui.rot_clips),
+                self.gui.rot_clips_arc.take(),
             )
         });
         let cg_hits_start = self.hits.len();
@@ -2953,7 +2970,7 @@ impl Walk<'_, '_> {
             if d.class_of(s).is_none_or(|k| k != "UIStroke") || !boolp(d, s, "Enabled", true) {
                 continue;
             }
-            if text_class && enum_u32(d.prop(s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
+            if text_class && enum_u32(eff_prop(d, s, "ApplyStrokeMode")).unwrap_or(0) == 0 {
                 text_stroke.get_or_insert(s);
                 continue;
             }
@@ -2965,7 +2982,7 @@ impl Walk<'_, '_> {
         let feather = 1.0 / self.ctx.pixels_per_point().max(1e-3);
         let border = num(d, r, "BorderSizePixel", 0.0) * me.scale;
         // BorderMode: Outline 0, Middle 1, Inset 2.
-        let border_mode = enum_u32(d.prop(r, "BorderMode")).unwrap_or(0);
+        let border_mode = enum_u32(eff_prop(d, r, "BorderMode")).unwrap_or(0);
         let border_active = border > 0.0 && corner.is_none() && !has_frame_style && !matches!(button_style, 1..=5);
         let border_inset = if border_active {
             match border_mode {
@@ -3116,7 +3133,7 @@ impl Walk<'_, '_> {
         if text_class {
             let text_base = if border_inset > 0.0 { collapse_inverted(rect.shrink(border_inset)) } else { rect };
             let text_rect = padded(d, r, text_base, me.scale);
-            let fill_grad = (!culled).then(|| gradient.map(|g| GradLut::new(d, g, rect))).flatten();
+            let fill_grad = (!culled).then(|| gradient.map(|g| Grad::new(d, g, rect))).flatten();
             let drawn_before = self.items.len();
             let seq_before = self.seq;
             let (tb, fits) = self.text(r, &class, text_rect, &draw_me, text_stroke, fill_grad, rect);
@@ -3157,14 +3174,14 @@ impl Walk<'_, '_> {
                 child_of_class(d, r, "UIPageLayout").and_then(|pl| {
                     let wheel = boolp(d, pl, "ScrollWheelInputEnabled", true);
                     let touch = boolp(d, pl, "TouchInputEnabled", true);
-                    let vertical = enum_u32(d.prop(pl, "FillDirection")).unwrap_or(0) == 1;
+                    let vertical = enum_u32(eff_prop(d, pl, "FillDirection")).unwrap_or(0) == 1;
                     (wheel || touch).then_some((pl, wheel, touch, vertical))
                 })
             })
             .flatten();
         let active = boolp(d, r, "Active", false);
         let draggable = interactable && active && boolp(d, r, "Draggable", false);
-        let scroll_vpos = if scrolling { enum_u32(d.prop(r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
+        let scroll_vpos = if scrolling { enum_u32(eff_prop(d, r, "VerticalScrollBarPosition")).unwrap_or(0) } else { 0 };
         let scroll_th = if scrolling {
             let th_raw = num(d, r, "ScrollBarThickness", 12.0);
             if (me.scale - 1.0).abs() > 1e-4 && th_raw > 0.0 {
@@ -3213,7 +3230,8 @@ impl Walk<'_, '_> {
             content = content.shrink(6.0 * me.scale);
         }
         let mut child_me = draw_me;
-        if (boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group) && child_me.aff.is_id() {
+        let mut rot_clip_restore: Option<(usize, Option<Arc<[[f32; 3]]>>)> = None;
+        if boolp(d, r, "ClipsDescendants", false) || scrolling || is_canvas_group {
             let mut clip_box = rect;
             if !offscreen_canvas {
                 if let Some((safe_c, screen_c)) = self.fullscreen_ext {
@@ -3226,11 +3244,45 @@ impl Walk<'_, '_> {
                     }
                 }
             }
-            child_me.clip = child_me.clip.intersect(clip_box);
+            if child_me.aff.is_id() {
+                child_me.clip = child_me.clip.intersect(clip_box);
+            } else {
+                let prev_len = self.gui.rot_clips.len();
+                let prev_arc = self.gui.rot_clips_arc.clone();
+                let pts = [
+                    child_me.aff.apply(clip_box.left_top()),
+                    child_me.aff.apply(clip_box.right_top()),
+                    child_me.aff.apply(clip_box.right_bottom()),
+                    child_me.aff.apply(clip_box.left_bottom()),
+                ];
+                let center = Pos2::new(
+                    (pts[0].x + pts[1].x + pts[2].x + pts[3].x) * 0.25,
+                    (pts[0].y + pts[1].y + pts[2].y + pts[3].y) * 0.25,
+                );
+                for k in 0..4 {
+                    let a = pts[k];
+                    let b = pts[(k + 1) % 4];
+                    let (mut nx, mut ny) = (-(b.y - a.y), b.x - a.x);
+                    let len = (nx * nx + ny * ny).sqrt();
+                    if len > 1e-6 {
+                        nx /= len;
+                        ny /= len;
+                        let mut d = -(nx * a.x + ny * a.y);
+                        if nx * center.x + ny * center.y + d < 0.0 {
+                            nx = -nx;
+                            ny = -ny;
+                            d = -d;
+                        }
+                        self.gui.rot_clips.push([nx, ny, d]);
+                    }
+                }
+                self.gui.rot_clips_arc = (!self.gui.rot_clips.is_empty()).then(|| Arc::from(self.gui.rot_clips.as_slice()));
+                rot_clip_restore = Some((prev_len, prev_arc));
+            }
         }
         if scrolling {
             // CanvasSize.Scale multiplies the ScrollingFrame's parent content size.
-            let cs = match d.prop(r, "CanvasSize") {
+            let cs = match eff_prop(d, r, "CanvasSize") {
                 Some(Variant::UDim2(u)) => [u.x.scale, u.x.offset as f32, u.y.scale, u.y.offset as f32],
                 _ => [0.0, 0.0, 2.0, 0.0],
             };
@@ -3238,7 +3290,7 @@ impl Walk<'_, '_> {
                 cs[0] * parent.width() + cs[1] * me.scale,
                 cs[2] * parent.height() + cs[3] * me.scale,
             );
-            let acs = enum_u32(d.prop(r, "AutomaticCanvasSize")).unwrap_or(0);
+            let acs = enum_u32(eff_prop(d, r, "AutomaticCanvasSize")).unwrap_or(0);
             let held = if acs != 0 {
                 self.content_size_in(r, rect.size(), me.scale, acs, 0, rect.width())
             } else {
@@ -3255,7 +3307,7 @@ impl Walk<'_, '_> {
             let sf_border = num(d, r, "BorderSizePixel", 1.0).max(0.0);
             let gutter = if th > 0.0 { th + sf_border * me.scale } else { 0.0 };
             // ScrollingDirection: X 1, Y 2, XY 4 (default).
-            let sd = enum_u32(d.prop(r, "ScrollingDirection")).unwrap_or(4);
+            let sd = enum_u32(eff_prop(d, r, "ScrollingDirection")).unwrap_or(4);
             let can_x = sd != 2;
             let can_y = sd != 1;
             // Coupled scrollbar visibility: showing one bar shrinks the orthogonal window
@@ -3269,8 +3321,8 @@ impl Walk<'_, '_> {
                 show_v = true;
             }
             // ScrollBarInset: None 0, ScrollBar 1, Always 2.
-            let vi = enum_u32(d.prop(r, "VerticalScrollBarInset")).unwrap_or(0);
-            let hi = enum_u32(d.prop(r, "HorizontalScrollBarInset")).unwrap_or(0);
+            let vi = enum_u32(eff_prop(d, r, "VerticalScrollBarInset")).unwrap_or(0);
+            let hi = enum_u32(eff_prop(d, r, "HorizontalScrollBarInset")).unwrap_or(0);
             let vpos = scroll_vpos; // Right 0, Left 1
             let inset_v = if vi == 2 || (vi == 1 && show_v) { gutter } else { 0.0 };
             let inset_h = if hi == 2 || (hi == 1 && show_h) { gutter } else { 0.0 };
@@ -3372,9 +3424,15 @@ impl Walk<'_, '_> {
         } else {
             self.children(r, content, child_me);
         }
-        if let Some((saved_items, saved_rec, reads_from, kids_from)) = cg_saved {
+        if let Some((prev_len, prev_arc)) = rot_clip_restore {
+            self.gui.rot_clips.truncate(prev_len);
+            self.gui.rot_clips_arc = prev_arc;
+        }
+        if let Some((saved_items, saved_rec, reads_from, kids_from, saved_rot_clips, saved_rot_arc)) = cg_saved {
             let sub_items = std::mem::replace(&mut self.items, saved_items);
             self.rec = saved_rec;
+            self.gui.rot_clips = saved_rot_clips;
+            self.gui.rot_clips_arc = saved_rot_arc;
             let extra_reads: Vec<(Ref, Ref)> = self.gui.walk_reads[reads_from..]
                 .iter()
                 .map(|&(x, _)| (x, r))
@@ -3425,7 +3483,7 @@ impl Walk<'_, '_> {
         let tint = me.tint;
         let c = rgba([ic[0] * tint[0], ic[1] * tint[1], ic[2] * tint[2]], (1.0 - st) * me.alpha);
         let image = |prop: &str, dflt: &str| {
-            let has = d.dom.get_by_ref(r).is_some_and(|i| i.properties.contains_key(&rbx_dom_weak::ustr(prop)));
+            let has = has_eff_prop(d, r, prop);
             if has { text_prop(d, r, prop) } else { dflt.to_string() }
         };
         let cap = th.min(len * 0.5);
@@ -3644,7 +3702,7 @@ impl Walk<'_, '_> {
         if id.is_empty() || it >= 1.0 {
             return;
         }
-        let pixelated = !video && enum_u32(d.prop(r, "ResampleMode")).unwrap_or(0) == 1;
+        let pixelated = !video && enum_u32(eff_prop(d, r, "ResampleMode")).unwrap_or(0) == 1;
         let tex_res = if pixelated {
             self.gui.texture_nearest(self.ctx, self.input.store, self.input.doc_dir, &id)
         } else {
@@ -3700,7 +3758,7 @@ impl Walk<'_, '_> {
         let col = |p: Pos2| if grad.is_some() { Color32::WHITE } else { paint(p) };
         let mut meshes: Vec<Mesh> = Vec::new();
         // ScaleType: Stretch 0, Slice 1, Tile 2, Fit 3, Crop 4.
-        let scale_type = enum_u32(d.prop(r, "ScaleType")).unwrap_or(0);
+        let scale_type = enum_u32(eff_prop(d, r, "ScaleType")).unwrap_or(0);
         // Minified Stretch / Fit / Crop images sample a mip copy (skipped for Pixelated).
         let tex = if !pixelated && matches!(scale_type, 0 | 3 | 4) && rect.width() > 0.0 && rect.height() > 0.0 {
             let ppp = self.ctx.pixels_per_point();
@@ -3723,7 +3781,7 @@ impl Walk<'_, '_> {
             1 => {
                 let abs_w = src_w.abs();
                 let abs_h = src_h.abs();
-                let sc = match d.prop(r, "SliceCenter") {
+                let sc = match eff_prop(d, r, "SliceCenter") {
                     Some(Variant::Rect(rc)) => Rect::from_min_max(
                         Pos2::new(rc.min.x, rc.min.y),
                         Pos2::new(rc.max.x, rc.max.y),
@@ -3833,7 +3891,7 @@ impl Walk<'_, '_> {
         rect: Rect,
         me: &Down,
         ui_stroke: Option<Ref>,
-        fill_grad: Option<GradLut>,
+        fill_grad: Option<Grad>,
         box_rect: Rect,
     ) -> (Option<[f32; 2]>, bool) {
         let d = self.input.doc;
@@ -3842,16 +3900,33 @@ impl Walk<'_, '_> {
         let text_col = color(d, r, "TextColor3", [0.0, 0.0, 0.0]);
         let mut col = text_col;
         let tt = num(d, r, "TextTransparency", 0.0);
-        let focused = self.gui.focus == Some(r);
+        let edit = self.gui.cache_with.focus.as_ref().filter(|f| f.r == r);
+        let focused = edit.is_some();
+        let (tb_cur, tb_sel) = edit.map_or((-1, -1), |f| (f.cursor, f.selection));
+        let blink_on = edit.is_some_and(|f| f.caret_visible);
+        let preedit = edit.map_or("", |f| f.preedit.as_str());
         let is_textbox = class == "TextBox";
-        let is_placeholder = is_textbox && raw_text.is_empty();
+        let has_preedit = !preedit.is_empty();
+        let is_placeholder = is_textbox && raw_text.is_empty() && !has_preedit;
         // Roblox shows PlaceholderText whenever Text is empty, even while focused.
         let mut text = if is_placeholder {
             col = color(d, r, "PlaceholderColor3", [0.5, 0.5, 0.5]);
             text_prop(d, r, "PlaceholderText")
+        } else if has_preedit {
+            let cur_b = if tb_cur < 1 { raw_text.len() } else { textbox::clamp_byte_pos(&raw_text, (tb_cur - 1) as usize) };
+            let mut composed = String::with_capacity(raw_text.len() + preedit.len());
+            composed.push_str(&raw_text[..cur_b]);
+            composed.push_str(preedit);
+            composed.push_str(&raw_text[cur_b..]);
+            composed
         } else {
             raw_text.clone()
         };
+        if !is_textbox || is_placeholder {
+            if let Some(loc) = crate::runtime::domains::players_chat::loc::auto_localize(d, r, &text) {
+                text = loc;
+            }
+        }
         let max_vis = num(d, r, "MaxVisibleGraphemes", -1.0) as i32;
         let font = font_of(d, r);
         let family = self.gui.family(self.ctx, self.input.store, &font);
@@ -3862,11 +3937,11 @@ impl Walk<'_, '_> {
         let line_height = num(d, r, "LineHeight", 1.0);
         let tsc = child_of_class(d, r, "UITextSizeConstraint");
         // TextTruncate: None 0, AtEnd 1, SplitWord 2.
-        let trunc_mode = enum_u32(d.prop(r, "TextTruncate")).unwrap_or(0);
+        let trunc_mode = enum_u32(eff_prop(d, r, "TextTruncate")).unwrap_or(0);
         let truncate = trunc_mode != 0;
         // TextXAlignment: Left 0, Right 1, Center 2. TextYAlignment: Top 0, Center 1, Bottom 2.
-        let xa = enum_u32(d.prop(r, "TextXAlignment")).unwrap_or(2);
-        let ya = enum_u32(d.prop(r, "TextYAlignment")).unwrap_or(1);
+        let xa = enum_u32(eff_prop(d, r, "TextXAlignment")).unwrap_or(2);
+        let ya = enum_u32(eff_prop(d, r, "TextYAlignment")).unwrap_or(1);
         let tint = me.tint;
         let alpha = me.alpha;
         let ui_scale = me.scale;
@@ -4072,14 +4147,6 @@ impl Walk<'_, '_> {
             2 => rect.bottom() - vis_h,
             _ => rect.center().y - vis_h * 0.5,
         };
-        let (tb_cur, tb_sel) = if focused {
-            let sh = super::share();
-            let c = sh.tb_cursor.get(&r).copied().unwrap_or(self.gui.tb_cursor);
-            let s = sh.tb_sel.get(&r).copied().unwrap_or(self.gui.tb_sel);
-            (c, s)
-        } else {
-            (-1, -1)
-        };
         let char_idx_for_byte = |b: i32| -> usize {
             if b < 1 || is_placeholder {
                 return 0;
@@ -4099,6 +4166,7 @@ impl Walk<'_, '_> {
             Rect::NOTHING
         };
         let mut scroll_x = 0.0f32;
+        let mut scroll_y = 0.0f32;
         let mut text_down = *me;
         if (is_textbox || focused) && !wrapped && !scaled && rect.width() > 0.0 {
             let view_w = rect.width();
@@ -4123,7 +4191,31 @@ impl Walk<'_, '_> {
                 text_down.clip = me.clip.intersect(rect);
             }
         }
-        let pos = Pos2::new(x - scroll_x, y);
+        let multi_line = boolp(d, r, "MultiLine", false);
+        if (is_textbox || focused) && (multi_line || wrapped) && !scaled && rect.height() > 0.0 {
+            let view_h = rect.height();
+            let content_h = vis_h.max(galley.rect.height());
+            if focused && !is_placeholder && content_h > view_h {
+                let mut sy = self.gui.tb_scroll_y.get(&r).copied().unwrap_or(0.0);
+                let caret_top = (y + caret_local_rect.min.y) - rect.top();
+                let caret_bot = (y + caret_local_rect.max.y) - rect.top();
+                if caret_bot - sy > view_h {
+                    sy = caret_bot - view_h;
+                } else if caret_top - sy < 0.0 {
+                    sy = caret_top;
+                }
+                let max_sy = (content_h - view_h).max(0.0);
+                sy = sy.clamp(0.0, max_sy);
+                self.gui.tb_scroll_y.insert(r, sy);
+                scroll_y = sy;
+            } else {
+                self.gui.tb_scroll_y.remove(&r);
+            }
+            if me.aff.is_id() && (focused || scroll_y > 0.0 || content_h > view_h || boolp(d, r, "ClipsDescendants", false)) {
+                text_down.clip = me.clip.intersect(rect);
+            }
+        }
+        let pos = Pos2::new(x - scroll_x, y - scroll_y);
         if is_textbox || focused {
             self.gui.tb_layouts.insert(
                 r,
@@ -4180,7 +4272,7 @@ impl Walk<'_, '_> {
         let ui = ui_stroke.and_then(|s| {
             let st = num(d, s, "Transparency", 0.0);
             let th = num(d, s, "Thickness", 1.0)
-                * if enum_u32(d.prop(s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
+                * if enum_u32(eff_prop(d, s, "StrokeSizingMode")).unwrap_or(0) == 1 { size.min(100.0) } else { me.scale };
             (th > 0.0 && st < 1.0).then_some((s, th, st))
         });
         let has_rich_stroke = rich
@@ -4191,7 +4283,7 @@ impl Walk<'_, '_> {
             });
         if ui.is_some() || has_rich_stroke {
             let (base_sc, base_th, base_st, base_join, stroke_grad) = if let Some((s, th, st)) = ui {
-                let j = match StrokeJoin::from_enum(enum_u32(d.prop(s, "LineJoinMode")).unwrap_or(0)) {
+                let j = match StrokeJoin::from_enum(enum_u32(eff_prop(d, s, "LineJoinMode")).unwrap_or(0)) {
                     StrokeJoin::Round => OutlineJoin::Round,
                     StrokeJoin::Bevel => OutlineJoin::Bevel,
                     StrokeJoin::Miter => OutlineJoin::Miter,
@@ -4254,8 +4346,8 @@ impl Walk<'_, '_> {
                 Some(ring) => {
                     let ring = match stroke_grad {
                         Some(g) => {
-                            let gl = GradLut::new(d, g, box_rect);
-                            recolor_galley(&ring, pos, None, |p, c| gl.tint(p, c))
+                            let gl = Grad::new(d, g, box_rect);
+                            recolor_galley_grad(&ring, pos, &gl)
                         }
                         None => ring,
                     };
@@ -4263,14 +4355,14 @@ impl Walk<'_, '_> {
                 }
                 None => self.gui.no_cache = Some("text deferred"),
             }
-        } else if num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
+        } else if tt < 1.0 && num(d, r, "TextStrokeTransparency", 1.0) < 1.0 {
             let stroke_t = num(d, r, "TextStrokeTransparency", 1.0);
-            let th = me.scale.max(1.0);
             let sc = color(d, r, "TextStrokeColor3", [0.0, 0.0, 0.0]);
-            // Legacy TextStrokeTransparency is independent of TextTransparency.
+            // Legacy TextStroke renders 4 diagonal 1px passes behind the text
+            // and scales with TextTransparency (hidden when TextTransparency >= 1).
             let c = rgba(
                 [sc[0] * tint[0], sc[1] * tint[1], sc[2] * tint[2]],
-                (1.0 - stroke_t) * me.alpha,
+                (1.0 - stroke_t).clamp(0.0, 1.0) * (1.0 - tt).clamp(0.0, 1.0) * me.alpha,
             );
             let skip_transparent = rich
                 && runs
@@ -4287,55 +4379,40 @@ impl Walk<'_, '_> {
             } else {
                 None
             };
-            let mut push_ring = |radius: f32, taps: usize| {
-                for k in 0..taps {
-                    let a = std::f32::consts::TAU * k as f32 / taps as f32;
-                    let at = pos + egui::vec2(a.cos(), a.sin()) * radius;
-                    let ts = match &tinted {
-                        Some(g) => TextShape::new(at, g.clone(), c),
-                        None => {
-                            let mut ts = TextShape::new(at, galley.clone(), c);
-                            ts.override_text_color = Some(c);
-                            ts
-                        }
-                    };
-                    self.push(Shape::Text(ts), &text_down);
-                }
-            };
-            if th > 1.25 {
-                push_ring(th * 0.5, 8);
-                push_ring(th, if th > 1.5 { 12 } else { 8 });
-            } else {
-                push_ring(th, 8);
+            const OFFSETS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+            for (dx, dy) in OFFSETS {
+                let at = pos + egui::vec2(dx, dy);
+                let ts = match &tinted {
+                    Some(g) => TextShape::new(at, g.clone(), c),
+                    None => {
+                        let mut ts = TextShape::new(at, galley.clone(), c);
+                        ts.override_text_color = Some(c);
+                        ts
+                    }
+                };
+                self.push(Shape::Text(ts), &text_down);
             }
         }
         let fill = match &fill_grad {
-            Some(gl) => recolor_galley(&galley, pos, None, |p, c| gl.tint(p, c)),
+            Some(gl) => recolor_galley_grad(&galley, pos, gl),
             None => galley.clone(),
         };
         self.push(Shape::Text(TextShape::new(pos, fill, rgba(col, (1.0 - tt) * me.alpha))), &text_down);
-        // Blinking caret in the focused TextBox (1 physical pixel wide, TextColor3,
-        // solid for 0.53s after any input so it stays visible while moving/typing).
-        if focused {
-            self.gui.no_cache = Some("focused textbox");
-            let now_s = ui_time(self.ctx);
-            let elapsed = (now_s - self.gui.tb_blink).max(0.0);
-            let blink_on = ((elapsed / 0.53) as u64) % 2 == 0;
-            if blink_on {
-                let ppp = self.ctx.pixels_per_point().max(1.0);
-                let caret_w = 1.0 / ppp;
-                let cx = ((pos.x + caret_local_rect.min.x) * ppp).round() / ppp;
-                let (cy0, cy1) = if caret_local_rect.height() > 1.0 {
-                    (pos.y + caret_local_rect.min.y, pos.y + caret_local_rect.max.y)
-                } else {
-                    (pos.y, pos.y + size * line_height)
-                };
-                let caret_rect = Rect::from_min_max(Pos2::new(cx, cy0), Pos2::new(cx + caret_w, cy1));
-                self.push(
-                    Shape::rect_filled(caret_rect, 0.0, rgba(text_col, (1.0 - tt) * me.alpha)),
-                    &text_down,
-                );
-            }
+        // One physical pixel wide, in the TextBox's text colour.
+        if blink_on {
+            let ppp = self.ctx.pixels_per_point().max(1.0);
+            let caret_w = 1.0 / ppp;
+            let cx = ((pos.x + caret_local_rect.min.x) * ppp).round() / ppp;
+            let (cy0, cy1) = if caret_local_rect.height() > 1.0 {
+                (pos.y + caret_local_rect.min.y, pos.y + caret_local_rect.max.y)
+            } else {
+                (pos.y, pos.y + size * line_height)
+            };
+            let caret_rect = Rect::from_min_max(Pos2::new(cx, cy0), Pos2::new(cx + caret_w, cy1));
+            self.push(
+                Shape::rect_filled(caret_rect, 0.0, rgba(text_col, (1.0 - tt) * me.alpha)),
+                &text_down,
+            );
         }
         let full_w = galley.rect.width().ceil();
         let has_custom_size = rich && runs.iter().any(|r| r.size.is_some());
@@ -4527,7 +4604,7 @@ fn resolve_run_font(base: &(String, u32, bool), run: &Run) -> (String, u32, bool
 /// None (0) -> (0, 0), Grow (1) -> (1, 0), Shrink (2) -> (0, 1),
 /// Fill (3) -> (1, 1), Custom (4) -> (GrowRatio, ShrinkRatio).
 fn flex_ratios(d: &Document, f: Ref) -> (f32, f32) {
-    match enum_u32(d.prop(f, "FlexMode")).unwrap_or(0) {
+    match enum_u32(eff_prop(d, f, "FlexMode")).unwrap_or(0) {
         1 => (1.0, 0.0),
         2 => (0.0, 1.0),
         3 => (1.0, 1.0),
@@ -6183,6 +6260,96 @@ mod layout_tests {
     }
 
     #[test]
+    fn legacy_text_stroke_emits_four_diagonal_one_px_passes() {
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let holder = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 60))),
+        );
+        doc.dom.insert(holder, InstanceBuilder::new("UIScale").with_property("Scale", 2.0f32));
+        doc.dom.insert(
+            holder,
+            InstanceBuilder::new("TextLabel")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("TextSize", 20.0f32)
+                .with_property("Text", "Prompt")
+                .with_property("TextStrokeTransparency", 0.55f32),
+        );
+        let ctx = egui::Context::default();
+        let mut gui = Gui::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+        let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+            walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+            let text_shapes: Vec<_> = walk.items.iter().filter_map(|it| match &it.shape {
+                Shape::Text(ts) => Some(ts),
+                _ => None,
+            }).collect();
+            assert_eq!(text_shapes.len(), 5, "expected 4 legacy stroke passes + 1 fill pass, got {}", text_shapes.len());
+            let fill_pos = text_shapes[4].pos;
+            let offsets: Vec<(i32, i32)> = text_shapes[..4]
+                .iter()
+                .map(|ts| ((ts.pos.x - fill_pos.x).round() as i32, (ts.pos.y - fill_pos.y).round() as i32))
+                .collect();
+            assert_eq!(offsets, vec![(-1, -1), (1, -1), (-1, 1), (1, 1)]);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn legacy_text_stroke_respects_text_transparency() {
+        let render = |tt: f32, st: f32| -> Vec<(Color32, Option<Color32>)> {
+            let (mut doc, pg) = player_gui_doc();
+            let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+            doc.dom.insert(
+                sg,
+                InstanceBuilder::new("TextLabel")
+                    .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 60)))
+                    .with_property("TextSize", 20.0f32)
+                    .with_property("Text", "You killed")
+                    .with_property("TextTransparency", tt)
+                    .with_property("TextStrokeTransparency", st),
+            );
+            let ctx = egui::Context::default();
+            let mut gui = Gui::default();
+            let cam = Camera::default();
+            let mut store = AssetStore::default();
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(500.0, 200.0));
+            let mut input = DrawIn { render_state: None, doc: &doc, cam: &cam, rect, store: &mut store, doc_dir: None, playing: false, fixed_step: true, roots: Default::default() };
+            let mut shapes = Vec::new();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                let mut walk = Walk { gui: &mut gui, ctx: ui.ctx(), input: &mut input, items: Vec::new(), hits: Vec::new(), seq: 0, boxes: Vec::new(), global_z: false, abs_offset: [0.0; 2], screen: None, fullscreen_ext: None, cur: Ref::none(), rec: Vec::new(), replaying: 0, table_cells: HashMap::new() };
+                walk.children(sg, rect, Down { clip: rect, aff: Aff::ID, scale: 1.0, z: 0, alpha: 1.0, tint: [1.0; 3], turn: 0.0 });
+                for it in &walk.items {
+                    if let Shape::Text(ts) = &it.shape {
+                        shapes.push((ts.fallback_color, ts.override_text_color));
+                    }
+                }
+            });
+            out.textures_delta.clear();
+            shapes
+        };
+
+        // Fully transparent text hides legacy TextStroke even when TextStrokeTransparency = 0.
+        let hidden = render(1.0, 0.0);
+        assert_eq!(hidden.len(), 1, "expected no legacy stroke passes when TextTransparency = 1");
+        assert_eq!(hidden[0].0.a(), 0);
+
+        // Semi-transparent text scales legacy TextStroke alpha by (1 - TextTransparency).
+        let faded = render(0.5, 0.0);
+        assert_eq!(faded.len(), 5, "expected 4 legacy stroke passes + 1 fill pass");
+        for (fallback, override_col) in &faded[..4] {
+            let a = override_col.unwrap_or(*fallback).a();
+            assert!((a as i32 - 128).abs() <= 1, "expected stroke alpha ~128, got {a}");
+        }
+    }
+
+    #[test]
     fn canvas_group_offscreen_compositing_and_memo_replay() {
         let (mut doc, pg) = player_gui_doc();
         let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
@@ -6207,6 +6374,188 @@ mod layout_tests {
         // Frame 2: replays cached memo cleanly.
         draw_once(&mut gui, &doc);
         assert!(gui.canvas_groups.contains_key(&cg));
+    }
+
+    #[test]
+    fn canvas_group_with_viewport_frame_preserves_live_texture_silhouette_and_gradient() {
+        use rbx_dom_weak::types::{Color3, NumberSequence, NumberSequenceKeypoint};
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 200), UDim::new(0.0, 200)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32),
+        );
+        doc.dom.insert(
+            cg,
+            InstanceBuilder::new("UIGradient")
+                .with_property("Rotation", 90.0f32)
+                .with_property(
+                    "Transparency",
+                    NumberSequence {
+                        keypoints: vec![
+                            NumberSequenceKeypoint::new(0.0, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(0.8, 0.0, 0.0),
+                            NumberSequenceKeypoint::new(1.0, 1.0, 0.0),
+                        ],
+                    },
+                ),
+        );
+        let vf = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("ViewportFrame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("ImageColor3", Color3::new(0.0, 0.0, 0.0)),
+        );
+        doc.dom.insert(vf, InstanceBuilder::new("WorldModel"));
+
+        let vf_tex_id = egui::TextureId::User(42);
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        gui.vf_tex.insert(vf, (vf_tex_id, [200, 200]));
+
+        let ctx = egui::Context::default();
+        let cam = Camera::default();
+        let mut store = AssetStore::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut input = DrawIn {
+            render_state: None,
+            doc: &doc,
+            cam: &cam,
+            rect,
+            store: &mut store,
+            doc_dir: None,
+            playing: false,
+            fixed_step: true,
+            roots: Default::default(),
+        };
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let mut walk = Walk {
+                gui: &mut gui,
+                ctx: ui.ctx(),
+                input: &mut input,
+                items: Vec::new(),
+                hits: Vec::new(),
+                seq: 0,
+                boxes: Vec::new(),
+                global_z: false,
+                abs_offset: [0.0; 2],
+                screen: None,
+                fullscreen_ext: None,
+                cur: Ref::none(),
+                rec: Vec::new(),
+                replaying: 0,
+                table_cells: HashMap::new(),
+            };
+            walk.children(sg, rect, Down { aff: Aff::ID, clip: rect, alpha: 1.0, tint: [1.0; 3], scale: 1.0, z: 0, turn: 0.0 });
+            // Must NOT bake the GPU ViewportFrame into a CPU CanvasGroup texture (which turned it into a solid black box).
+            assert!(!walk.gui.canvas_groups.contains_key(&cg));
+            let vf_meshes: Vec<&Mesh> = walk
+                .items
+                .iter()
+                .filter_map(|it| match &it.shape {
+                    Shape::Mesh(m) if m.texture_id == vf_tex_id => Some(m.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(vf_meshes.len(), 1, "expected live ViewportFrame mesh to pass through with User texture id");
+            let m = vf_meshes[0];
+            assert!(!m.vertices.is_empty());
+            // Black silhouette RGB must stay (0, 0, 0), never overwritten to white by the gradient.
+            for v in &m.vertices {
+                assert_eq!((v.color.r(), v.color.g(), v.color.b()), (0, 0, 0), "silhouette RGB corrupted: {:?}", v.color);
+            }
+            // Top of the portrait is opaque (alpha=255); bottom edge fades to transparent (alpha=0).
+            let top_a = m.vertices.iter().filter(|v| v.pos.y < 1.0).map(|v| v.color.a()).max().unwrap();
+            let bot_a = m.vertices.iter().filter(|v| v.pos.y > 199.0).map(|v| v.color.a()).max().unwrap();
+            assert_eq!(top_a, 255, "top should be opaque");
+            assert_eq!(bot_a, 0, "bottom edge should fade to transparent");
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn nested_canvas_group_preserves_inner_pixels() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        let outer = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.5f32),
+        );
+        let inner = doc.dom.insert(
+            outer,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 60), UDim::new(0.0, 60)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.5f32),
+        );
+        doc.dom.insert(
+            inner,
+            InstanceBuilder::new("Frame")
+                .with_property("Size", UDim2::new(UDim::new(1.0, 0), UDim::new(1.0, 0)))
+                .with_property("BackgroundColor3", Color3::new(1.0, 0.0, 0.0)),
+        );
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&inner));
+        assert!(gui.canvas_groups.contains_key(&outer));
+        let outer_id = gui.canvas_groups[&outer].id();
+        let outer_img = gui.canvas_group_cpu.get(&outer_id).expect("outer CPU mirror");
+        let px = outer_img.pixels[10 * outer_img.size[0] + 10];
+        // Red frame at 50% inner GroupTransparency should remain red (g=0, b=0) with ~50% alpha, not white.
+        assert!(px.r() > 100 && px.g() == 0 && px.b() == 0 && px.a() > 100 && px.a() < 150, "unexpected pixel: {px:?}");
+    }
+
+    #[test]
+    fn canvas_group_color_only_tinting_and_rotated_clips_descendants() {
+        use rbx_dom_weak::types::Color3;
+        let (mut doc, pg) = player_gui_doc();
+        let sg = doc.dom.insert(pg, InstanceBuilder::new("ScreenGui"));
+        // GroupColor3-only tinting (GroupTransparency=0, no UICorner, no UIGradient) must still composite offscreen.
+        let cg = doc.dom.insert(
+            sg,
+            InstanceBuilder::new("CanvasGroup")
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundTransparency", 1.0f32)
+                .with_property("GroupTransparency", 0.0f32)
+                .with_property("GroupColor3", Color3::new(0.5, 0.5, 0.5)),
+        );
+        // Rotated ClipsDescendants frame inside the CanvasGroup.
+        let clip_frame = doc.dom.insert(
+            cg,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, 30), UDim::new(0.0, 30)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 40), UDim::new(0.0, 40)))
+                .with_property("Rotation", 45.0f32)
+                .with_property("ClipsDescendants", true)
+                .with_property("BackgroundTransparency", 1.0f32),
+        );
+        doc.dom.insert(
+            clip_frame,
+            InstanceBuilder::new("Frame")
+                .with_property("Position", UDim2::new(UDim::new(0.0, -40), UDim::new(0.0, -40)))
+                .with_property("Size", UDim2::new(UDim::new(0.0, 120), UDim::new(0.0, 120)))
+                .with_property("BackgroundColor3", Color3::new(1.0, 1.0, 1.0)),
+        );
+        let mut gui = Gui::default();
+        gui.sync_roots(&mut doc);
+        draw_once(&mut gui, &doc);
+        assert!(gui.canvas_groups.contains_key(&cg), "GroupColor3-only CanvasGroup must composite offscreen");
+        let id = gui.canvas_groups[&cg].id();
+        let img = gui.canvas_group_cpu.get(&id).expect("CPU mirror");
+        let w = img.size[0];
+        // Center of the rotated 40x40 clip frame at (50, 50) is filled white.
+        assert_eq!(img.pixels[50 * w + 50].a(), 255, "center inside rotated ClipsDescendants should be opaque");
+        // Point at (5, 5) is inside the oversized child frame but outside the rotated clip frame -> must be clipped!
+        assert_eq!(img.pixels[5 * w + 5].a(), 0, "outside rotated ClipsDescendants inside CanvasGroup must be clipped");
     }
 
     #[test]

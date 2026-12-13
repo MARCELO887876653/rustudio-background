@@ -758,6 +758,7 @@ pub enum ActiveDialog {
     ImportFromRoblox {
         asset_id_text: String,
         error: Option<String>,
+        loading: bool,
     },
     PublishToRoblox(PublishToRobloxState),
     InProgress {
@@ -833,6 +834,7 @@ pub struct IkState {
     pub mode: IkMode,
     pub show_tree: bool,
     pub pinned_parts: HashSet<String>,
+    pub r6_hand_targets: bool,
     pub opened_timestamp: Option<f64>,
     pub is_selecting_target: bool,
 }
@@ -844,6 +846,7 @@ impl Default for IkState {
             mode: IkMode::FullBody,
             show_tree: false,
             pinned_parts: HashSet::new(),
+            r6_hand_targets: false,
             opened_timestamp: None,
             is_selecting_target: false,
         }
@@ -904,8 +907,18 @@ pub struct CurveEditorState {
     pub test_scroll_max: f32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PivotMode {
+    #[default]
+    Median,
+    Individual,
+    Active,
+}
+
 #[derive(Debug, Clone)]
 pub struct ViewportDraggerState {
+    /// Clip Editor+ exposes pivot choices. The stock editor keeps its active joint.
+    pub pivot_mode: Option<PivotMode>,
     pub tool: ToolMode,
     pub world_space: bool,
     pub dragging: bool,
@@ -919,6 +932,7 @@ impl Default for ViewportDraggerState {
         Self {
             tool: ToolMode::Rotate,
             world_space: false,
+            pivot_mode: None,
             dragging: false,
             drag_start_transforms: HashMap::new(),
             has_drag_waypoint: false,
@@ -1021,6 +1035,7 @@ pub struct PlaceAnimEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct RigCache {
+    pub(crate) ik: super::ik::PhysicalRig,
     pub root_ref: Option<Ref>,
     pub root_name: String,
     pub root_part_ref: Option<Ref>,
@@ -1112,6 +1127,7 @@ pub struct EditorState {
     // Event filtering & editing
     pub available_events: Vec<String>,
     pub event_filters: BTreeSet<String>,
+    pub event_preview: Option<Box<super::event_preview::Preview>>,
     pub event_editing_tick: Option<Tick>,
 
     // Clipboard, drag & context menus
@@ -1180,6 +1196,7 @@ impl Default for EditorState {
 
             available_events: Vec::new(),
             event_filters: BTreeSet::new(),
+            event_preview: None,
             event_editing_tick: None,
 
             clipboard: Clipboard::Empty,

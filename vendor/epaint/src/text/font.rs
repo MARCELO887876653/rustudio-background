@@ -305,8 +305,13 @@ impl FontCell {
             path = kurbo::stroke(path, &style, &kurbo::StrokeOpts::default(), 0.05);
         }
         let bounds = path.control_box().expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
@@ -452,8 +457,13 @@ impl FontCell {
             }
         }
         let bounds = bounds?.expand();
-        let width = bounds.width() as u16;
-        let height = bounds.height() as u16;
+        let max_w = atlas.size()[0];
+        let max_h = atlas.max_height_px();
+        let bw = bounds.width();
+        let bh = bounds.height();
+        let oversized = !bw.is_finite() || !bh.is_finite() || bw > max_w as f64 || bh > max_h as f64;
+        let width = if oversized { 0 } else { bw as u16 };
+        let height = if oversized { 0 } else { bh as u16 };
 
         let uv_rect = if width == 0 || height == 0 {
             UvRect::default()
@@ -576,8 +586,9 @@ pub struct FontFace {
     /// Variable fonts can vary advance widths per axis (HVAR table), so this
     /// must be re-keyed per resolved [`skrifa::instance::Location`].
     advance_width_cache: ahash::HashMap<(char, LocationHash), OrderedFloat<f32>>,
-
     glyph_alloc_cache: ahash::HashMap<GlyphCacheKey, GlyphAllocation>,
+    /// Atlas generation that `glyph_alloc_cache` entries belong to; cleared on overflow.
+    glyph_alloc_atlas_gen: u64,
 }
 
 impl FontFace {
@@ -673,6 +684,7 @@ impl FontFace {
             glyph_id_cache: Default::default(),
             advance_width_cache: Default::default(),
             glyph_alloc_cache: Default::default(),
+            glyph_alloc_atlas_gen: 0,
         })
     }
 
@@ -960,7 +972,11 @@ impl FontFace {
             let alloc = self.glyph_alloc_cache.get(&cache_key).copied().unwrap_or_default();
             return (alloc, h_pos_round);
         }
-
+        let cur_gen = atlas.generation();
+        if self.glyph_alloc_atlas_gen != cur_gen {
+            self.glyph_alloc_cache.clear();
+            self.glyph_alloc_atlas_gen = cur_gen;
+        }
         let hinting_target = self.tweak.hinting_target.into();
         let alloc = *self.glyph_alloc_cache.entry(cache_key).or_insert_with(|| {
             self.font
@@ -1053,8 +1069,11 @@ impl Font<'_> {
 
     /// Can we display this glyph?
     pub fn has_glyph(&mut self, c: char) -> bool {
-        // TODO(emilk): this is a false negative if the user asks about the replacement character itself 🤦‍♂️
-        self.resolve_face(c) != self.cached_family.replacement_face_key
+        // A fallback such as Twemoji can supply both the replacement square
+        // and real glyphs. Face identity alone cannot tell them apart.
+        let key = self.resolve_face(c);
+        key != self.cached_family.replacement_face_key
+            || self.fonts_by_id.get_mut(&key).is_some_and(|face| face.glyph_id_resolution(c).is_some())
     }
 
     /// Can we display all the glyphs in this text?
@@ -1079,7 +1098,14 @@ impl Font<'_> {
         let font_key = self
             .cached_family
             .find_face_for_char(c, self.fonts_by_id)
-            .unwrap_or(self.cached_family.replacement_face_key);
+            .unwrap_or_else(|| {
+                if is_cjk(c) || matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f |
+                    0xac00..=0xd7af | 0xf900..=0xfaff | 0xff66..=0xff9f | 0x20000..=0x323af)
+                {
+                    super::MISSING_CJK.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.cached_family.replacement_face_key
+            });
         self.cached_family.face_cache.insert(c, font_key);
         font_key
     }

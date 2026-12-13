@@ -20,6 +20,7 @@
 pub mod addons;
 pub mod android_bridge;
 pub mod anim_editor;
+pub mod bee_animate;
 pub mod mobile_ui;
 pub mod virtual_keyboard;
 pub mod virtual_mouse;
@@ -62,12 +63,14 @@ pub mod explorer;
 pub mod file_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
+mod beta_features;
 pub mod studio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod engine_tables;
 pub mod icons;
+mod window_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
@@ -98,6 +101,7 @@ pub mod project;
 pub mod project_config;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod project_export;
+mod asset_bundle;
 mod mesh_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod export_progress;
@@ -121,6 +125,7 @@ pub mod studio_ui;
 pub mod studio_actions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod studio_hooks;
+mod compact_layout;
 pub mod studio_ribbon;
 pub mod service_visibility;
 pub mod studio_panels;
@@ -177,6 +182,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        --shots writes one picture per time, FILE-<t>s.png, the
                        view at the window's size (no FILE-<t>s.view.png; the
                        .frames.json / .cursor.json beside it as in the editor)
+  --play-host IP:PORT --play-invite FILE
+                       host a private network Play session and create a new invite
+  --play-connect IP:PORT --play-invite FILE
+                       join a trusted Rustudio host with its private invite
   --play-only          --no-ui --play
   --overlays           with --no-ui in Edit state: keep the editor's overlays
   --headless           no window, no compositor, no display server (no gamescope
@@ -524,7 +533,17 @@ static PENDING_ANDROID_APP: std::sync::Mutex<Option<android_activity::AndroidApp
 /// Android `NativeActivity` entry point called from `crates/rustudio-android`.
 #[cfg(target_os = "android")]
 pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<()> {
-    rustudio_engine::mouse_lock::install_capture(rustudio_core::android_ffi::set_pointer_capture);
+    rustudio_engine::mouse_lock::install_capture(|want| {
+        // Only engage Android OS pointer capture (`View.requestPointerCapture`)
+        // when a physical hardware mouse is active. Driving capture for the
+        // on-screen Virtual Mouse touchpad falsely trips hardware-mouse
+        // detection, auto-hides the pad, and cancels RMB look on finger move.
+        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
+        winit::platform::android::set_pointer_capture_active(engage);
+        if engage || !want {
+            rustudio_core::android_ffi::set_pointer_capture(engage);
+        }
+    });
     rustudio_engine::mouse_lock::install_cursor_visible(|visible| {
         crate::virtual_mouse::set_cursor_hidden(!visible);
     });
@@ -593,6 +612,10 @@ pub fn run() -> eframe::Result<()> {
     // domain; see src/studio_hooks.rs). Before any command below makes a
     // runtime, so the engine's tables have the registered members.
     studio_hooks::install();
+    #[cfg(not(target_arch = "wasm32"))]
+    if std::env::args().any(|a| matches!(a.as_str(), "--play-host" | "--play-connect")) {
+        return player_app::run();
+    }
     // RUSTUDIO_CRASH_TEST=panic|segv|thread: check the reports themselves.
     match std::env::var("RUSTUDIO_CRASH_TEST").as_deref() {
         Ok("panic") => panic!("RUSTUDIO_CRASH_TEST panic"),
@@ -1355,6 +1378,9 @@ pub fn run() -> eframe::Result<()> {
     // rustudio's own options: likewise only for runs a person drives, never
     // under RUSTUDIO_DETERMINISTIC (crates/rustudio-core/src/rustudio_settings.rs).
     rustudio_core::rustudio_settings::init(layout_store::enabled(&harness));
+    if layout_store::enabled(&harness) {
+        android_bridge::set_orientation(rustudio_core::rustudio_settings::rotation_lock_mode());
+    }
     // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
@@ -1373,6 +1399,9 @@ pub fn run() -> eframe::Result<()> {
         .with_title("rustudio")
         .with_app_id("rustudio")
         .with_icon(icon);
+    if !harness.run.no_ui && window_chrome::enabled() {
+        viewport = viewport.with_decorations(false);
+    }
     // On iOS/Android, leave inner_size unset so winit uses the full native screen
     // bounds instead of a fixed desktop window size (which letterboxes the app).
     if !cfg!(any(target_os = "ios", target_os = "android")) {

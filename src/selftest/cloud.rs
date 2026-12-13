@@ -37,6 +37,7 @@ const AS_PLACE: u64 = 101;
 const AS_UNIVERSE: u64 = 102;
 /// Another account's private place.
 const NO_ACCESS: u64 = 100000005;
+const MISSING_PLACE: u64 = 100000006;
 const MOCK_COOKIE: &str = ".ROBLOSECURITY=rustudio-selftest-mock-session";
 const MOCK_CSRF: &str = "rustudio-selftest-csrf";
 const ASSETS: &str = "/apis/assets/user-auth/v1/assets";
@@ -52,6 +53,7 @@ pub(super) struct CloudTest {
     mark: usize,
     /// The version Baseplate opened at.
     version: u64,
+    submitted_revision: u64,
     mock: Option<MockServer>,
 }
 
@@ -105,13 +107,21 @@ fn operation_id(revision: u64, published: bool) -> String {
 fn mock_roblox(place: u64, version: u64) -> Option<MockServer> {
     let server = Mutex::new((version, None));
     MockServer::start(Arc::new(move |r: &MockRequest| {
+        if r.path.starts_with(&format!("/assetdelivery/v2/assetId/{NO_ACCESS}")) {
+            return MockReply::json(200, r#"{"errors":[{"code":409,"message":"User is not authorized to access Asset.","customErrorCode":1}]}"#);
+        }
         let mut state = server.lock().unwrap();
         let (revision, last_published) = &mut *state;
         if r.path.starts_with(&format!("/assetdelivery/v2/assetId/{place}")) {
             return MockReply::json(200, r#"{"locations":[{"location":"http://127.0.0.1:9/none"}]}"#)
                 .with_header("roblox-assetversionnumber", &revision.to_string());
         }
-        if r.path == format!("/apis/universes/v1/places/{AS_PLACE}/universe") {
+        if r.path == format!("/develop/v2/universes/{AS_UNIVERSE}/configuration") {
+            return MockReply::json(200, "{}");
+        }
+        if r.path == format!("/apis/universes/v1/places/{AS_PLACE}/universe")
+            || r.path == format!("/apis/universes/v1/places/{NO_ACCESS}/universe")
+        {
             return MockReply::json(200, &format!(r#"{{"universeId":{AS_UNIVERSE}}}"#));
         }
         if r.path == format!("/develop/v1/universes/{AS_UNIVERSE}") {
@@ -302,20 +312,40 @@ impl SelfTest {
                     None => self.cloud_note(false, "no Team Create status within 30 s".into()),
                 }
                 ed.cloud.open_error = None;
+                // A live numeric id may disappear or change permissions.
+                self.cloud.mock = mock_roblox(BASEPLATE, self.cloud.version);
+                let Some(mock) = &self.cloud.mock else {
+                    self.cloud_note(false, "the access-denied mock did not start".into());
+                    self.cloud_next(f, 4);
+                    return false;
+                };
+                ed.cloud.api_override = Some(mock_api(&mock.base));
                 ed.perform_open_cloud(NO_ACCESS, None, false);
                 self.cloud_next(f, 3);
             }
-            // A place this account can't read.
-            3 => {
+            // A private place resolves successfully but fails at download.
+            // A missing place fails before the download is attempted.
+            3 | 13 => {
                 if ed.cloud.open_error.is_none() && waited < 45 {
                     return false;
                 }
-                let e = ed.cloud.open_error.clone().unwrap_or_default();
+                let e = ed.cloud.open_error.take().unwrap_or_default();
                 let still = ed.game.doc.cloud.as_ref().is_some_and(|o| o.place_id == BASEPLATE);
+                if self.cloud.stage == 3 {
+                    self.cloud_note(
+                        e.contains(&format!("won't give this account place {NO_ACCESS}")) && still,
+                        format!("no access: {e:?}; the open document stays: {still}"),
+                    );
+                    ed.perform_open_cloud(MISSING_PLACE, None, false);
+                    self.cloud_next(f, 13);
+                    return false;
+                }
                 self.cloud_note(
-                    e.contains("won't give this account place 100000005") && still,
-                    format!("no access: {e:?}; the open document stays: {still}"),
+                    e.contains(&format!("has no place {MISSING_PLACE}")) && still,
+                    format!("missing place: {e:?}; the open document stays: {still}"),
                 );
+                ed.cloud.api_override = None;
+                self.cloud.mock = None;
                 self.cloud_next(f, 4);
             }
             // Play reports the ids.
@@ -371,6 +401,7 @@ impl SelfTest {
                 );
                 // "Overwrite".
                 ed.cloud.conflict = None;
+                self.cloud.submitted_revision = ed.game.doc.place_revision;
                 ed.save_cloud(VersionType::Saved, true);
                 self.cloud_next(f, 7);
             }
@@ -386,14 +417,16 @@ impl SelfTest {
                     .is_some_and(|doc| doc.dom.descendants().any(|i| i.name == "CloudIds"));
                 let ok = ed.cloud.last_saved == Some((want, VersionType::Saved))
                     && v == Some(want)
-                    && !ed.game.doc.dirty()
+                    && self.saved_revision_matches(ed)
                     && bytes_ok;
                 self.cloud_note(ok, format!(
                     "Overwrite: saved revision {:?}, document at {v:?}, dirty={}, session upload snapshot={bytes_ok}, error {:?}",
                     ed.cloud.last_saved, ed.game.doc.dirty(), ed.cloud.save_error
                 ));
-                // Exercise the upload pipeline directly: this CI scenario is
-                // intentionally signed out, so the UI action is gated.
+                // Templates route the toolbar to Publish As. Exercise the direct
+                // upload protocol only against our loopback server.
+                assert!(self.cloud.mock.is_some() && ed.cloud.api_override.is_some());
+                self.cloud.submitted_revision = ed.game.doc.place_revision;
                 ed.save_cloud(VersionType::Published, false);
                 self.cloud_next(f, 8);
             }
@@ -409,7 +442,7 @@ impl SelfTest {
                     .is_some();
                 let version = ed.game.doc.cloud.as_ref().map(|o| o.version);
                 self.cloud_note(
-                    complete && published && version == Some(want) && !ed.game.doc.dirty(),
+                    complete && published && version == Some(want) && self.saved_revision_matches(ed),
                     format!("Publish: session upload and poll={published}, result={:?}, document at {version:?}, error {:?}",
                         ed.cloud.last_saved, ed.cloud.save_error),
                 );
@@ -489,7 +522,7 @@ impl SelfTest {
                 let linked = ed.game.doc.cloud.as_ref().is_some_and(|o|
                     (o.universe_id, o.place_id, o.version) == (AS_UNIVERSE, AS_PLACE, want));
                 self.cloud_note(saved && linked && ed.cloud.last_saved == Some((want, VersionType::Saved))
-                    && !ed.game.doc.dirty(), format!("Save after relinking: saved later edit={saved}, linked={linked}, dirty={}", ed.game.doc.dirty()));
+                    && self.saved_revision_matches(ed), format!("Save after relinking: saved later edit={saved}, linked={linked}, dirty={}", ed.game.doc.dirty()));
                 self.cloud_next(f, 12);
             }
             12 => {
@@ -508,13 +541,19 @@ impl SelfTest {
         false
     }
 
+    // Background edits after submission must remain dirty, including
+    // changes made by installed plugins during the request.
+    fn saved_revision_matches(&self, ed: &Editor) -> bool {
+        ed.game.doc.dirty() == (ed.game.doc.place_revision != self.cloud.submitted_revision)
+    }
+
     fn mock_upload_requests(&self) -> Vec<MockRequest> {
         self.cloud
             .mock
             .as_ref()
             .map(|m| {
                 m.requests().into_iter().filter(|r| {
-                    r.method == "PATCH"
+                    (r.method == "PATCH" && r.path.starts_with(&format!("{ASSETS}/")))
                         || r.path.starts_with(OPERATIONS)
                         || (r.method == "POST" && r.path.contains("/versions"))
                 }).collect()

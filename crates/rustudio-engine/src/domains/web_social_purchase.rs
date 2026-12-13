@@ -3,37 +3,55 @@
 //! Bytecode: PurchasePrompt.{Thunks.completeRequest,Thunks.completePurchase,
 //! Utils.isMockingPurchases,Network.getBalanceInfo} in DataModelPatch.rbxm.
 use super::*;
-struct HandlerConnection {
-    connected: bool,
-    disconnect: Option<mlua::Function>,
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+#[derive(Clone)]
+pub(crate) struct HandlerConnection(Arc<AtomicBool>);
+
+#[derive(Default)]
+struct Disconnects(Vec<(Arc<AtomicBool>, mlua::Function)>);
+
+/// A transferred connection can request disconnection, but only its owner
+/// can call the Lua closure that removes the registration.
+pub(crate) fn drain_disconnects(lua: &Lua) -> mlua::Result<()> {
+    let callbacks: Vec<_> = match lua.app_data_mut::<Disconnects>() {
+        Some(mut d) => {
+            let mut callbacks = Vec::new();
+            d.0.retain(|(live, f)| {
+                if !live.load(Ordering::Acquire) { callbacks.push(f.clone()); false }
+                else { Arc::strong_count(live) > 1 }
+            });
+            callbacks
+        }
+        None => return Ok(()),
+    };
+    for f in callbacks { f.call::<()>(())?; }
+    Ok(())
 }
 impl mlua::UserData for HandlerConnection {
     fn add_fields<F: mlua::UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "RBXScriptConnection");
-        fields.add_field_method_get("Connected", |_, this| Ok(this.connected));
+        fields.add_field_method_get("Connected", |_, this| Ok(this.0.load(Ordering::Acquire)));
     }
     fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(mlua::MetaMethod::ToString, |_, _, ()| Ok("Connection"));
         for name in ["Disconnect", "disconnect"] {
-            methods.add_method_mut(name, |_, this, ()| {
-                this.connected = false;
-                if let Some(f) = this.disconnect.take() {
-                    f.call::<()>(())?;
-                }
-                Ok(())
+            methods.add_method(name, |lua, this, ()| {
+                this.0.store(false, Ordering::Release);
+                drain_disconnects(lua)
             });
         }
     }
 }
 pub(super) fn connection(lua: &Lua, disconnect: mlua::Function) -> mlua::Result<mlua::AnyUserData> {
-    lua.create_userdata(HandlerConnection {
-        connected: true,
-        disconnect: Some(disconnect),
-    })
+    if lua.app_data_ref::<Disconnects>().is_none() { lua.set_app_data(Disconnects::default()); }
+    let live = Arc::new(AtomicBool::new(true));
+    lua.app_data_mut::<Disconnects>().expect("disconnect queue installed").0.push((live.clone(), disconnect));
+    lua.create_userdata(HandlerConnection(live))
 }
 const MARKER: &[u8] = b"\x01rustudio.web_social";
 pub fn is_engine_msg(args: &[Xfer]) -> bool {
-    matches!(args.first(),Some(Xfer::Str(s)) if s==MARKER)
+    matches!(args.first(), Some(Xfer::Str(s)) if s.as_ref() == MARKER)
 }
 pub fn engine_message(
     rt: &Runtime,
@@ -44,10 +62,10 @@ pub fn engine_message(
 ) {
     let lua = &rt.lua;
     let run = || -> mlua::Result<()> {
-        let teleport = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__teleport");
-        let social = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__social");
-        let cancel = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__cancel");
-        let shop = matches!(args.get(1),Some(Xfer::Str(s)) if s==b"__shop");
+        let teleport = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__teleport");
+        let social = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__social");
+        let cancel = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__cancel");
+        let shop = matches!(args.get(1), Some(Xfer::Str(s)) if s.as_ref() == b"__shop");
         let module: Table = lua.named_registry_value(if shop {
             "web_social.shop"
         } else if cancel {
@@ -147,8 +165,10 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 .front()
                 .and_then(opt_inst)
                 .ok_or_else(|| rt_err("Instance expected"))?;
-            let mut xs = vec![Xfer::Str(MARKER.to_vec())];
-            xs.extend(args.iter().skip(1).map(|v| export(v, 0)));
+            let mut xs = vec![Xfer::Str(MARKER.into())];
+            for v in args.iter().skip(1) {
+                xs.push(export(v)?);
+            }
             let inst = world(lua)?.d().dom.root_ref();
             world(lua)?.outbox.push(RemoteMsg {
                 inst,
@@ -571,10 +591,7 @@ local ok,err=pcall(p.methods.BindReceiptHandler,service,'RobuxTransferSender',fu
         let f: mlua::Function = lua.load("return function()calls+=1 end").eval()?;
         lua.globals().set(
             "connection",
-            lua.create_userdata(HandlerConnection {
-                connected: true,
-                disconnect: Some(f),
-            })?,
+            connection(&lua, f)?,
         )?;
         lua.load("assert(connection.Connected);connection:Disconnect();connection:Disconnect();assert(not connection.Connected and calls==1 and tostring(connection)=='Connection')").exec()
     }

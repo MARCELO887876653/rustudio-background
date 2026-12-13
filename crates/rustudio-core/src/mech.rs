@@ -1,6 +1,26 @@
 //! Every number that shapes how the editor feels. Mirrored, with sources, in
 //! docs/MECHANICS.md and mechanics.json; keep the three in sync.
 
+// Player ping refresh in the transport statistics path, Studio 0.750.
+pub const PLAYER_PING_INTERVAL_S: f64 = 0.5;
+
+// GCJob::updateReplicationFocusTracking, Studio 0.750.
+pub const STREAM_FOCUS_LIMIT: f32 = 1_000_000.0;
+// Workspace radius validators, Studio 0.750.
+pub const STREAM_RADIUS_MIN: i32 = 64;
+pub const STREAM_RADIUS_MAX: i32 = 2_097_088;
+
+// AssetService, Studio 0.750. See checks/parity/editable-budget.md.
+pub const EDITABLE_IMAGE_MAX: u32 = 1024;
+pub const EDITABLE_IMAGE_EDIT_MAX: u32 = 2048;
+pub const EDITABLE_TRIANGLE_BYTES: u64 = 1024;
+pub const EDITABLE_TRIANGLE_BYTES_V2: u64 = 524;
+pub const EDITABLE_RESIZABLE_BYTES_V2: u64 = 10_480_000;
+// WrapTextureTransfer, Studio 0.750.
+pub const WRAP_UV_MATCH_SQUARED: f32 = 1.0 / (1 << 20) as f32;
+pub const WRAP_UV_TILE_EPSILON: f32 = 1e-6;
+pub const WRAP_RASTER_AREA_EPSILON: f32 = 1e-5;
+
 // Camera
 pub const FOV_DEG: f32 = 70.0;
 /// Studio's default R15 Play character's body part sizes (offline Studio,
@@ -26,8 +46,20 @@ pub const R15_DEFAULT_PART_SIZES: &[(&str, [f32; 3])] = &[
 pub const MATERIAL_AIR: u32 = 1792; // Enum.Material.Air (Humanoid.FloorMaterial in the air)
 pub const CORE_GUI_ALL: u32 = 4; // Enum.CoreGuiType.All: StarterGui::setCoreGuiEnabled branches on 4; the All entry key is the constant 4
 pub const CORE_GUI_TYPE_COUNT: u32 = 10; // setCoreGuiEnabled loops types 0..9
+/// Classic Play, Studio 0.750 Player creation and the
+/// stable-load radius adjustment.
+pub const INITIAL_SIMULATION_RADIUS: f32 = 10.0;
+pub const SIMULATION_RADIUS_INTERVAL_S: f64 = 1.0;
+pub const SIMULATION_RADIUS_FACTOR: f32 = 1.05;
+pub const SIMULATION_RADIUS_MIN_AREA_GROWTH: f32 = 500.0;
+pub const MAX_SIMULATION_RADIUS: f32 = 1000.0;
+/// Studio 0.750 NetworkOwnerJob, default 100 ms.
+pub const NETWORK_OWNER_BUFFER_S: f64 = 0.1;
 pub const PLACE_A_GATE_MIN_MOVE: f32 = 2.0; // self-test Place A match: studs the character must cover while the harness holds W (it walked 13 in 3 s; a downed player crawls)
 pub const MOON_PHASE: f32 = 0.75; // Lighting:GetMoonPhase: Roblox's moon has no cycle; the phase is a constant (estimated)
+/// Nominal grade of Studio's one-stud walkable climb per one-stud cell.
+/// The continuous face-angle cutoff approximates the voxel boundary.
+pub const NAV_MAX_SLOPE_DEG: f32 = 45.0;
 pub const SHAPECAST_MAX_SIZE: f32 = 512.0; // FInt ShapecastMaxSize (registered Studio, value at .data Studio): sphere diameter (radius + radius, compared at Studio), block / part side length
 pub const SHAPECAST_MAX_DISTANCE: f32 = 1024.0; // FInt ShapecastMaxDistance (registered Studio, value at .data Studio): the cast direction's length (Studio)
 pub const MOUSE_RAY_LENGTH: f32 = 10000.0; // studs: how far Mouse.Hit / Mouse.Target look for terrain in Play
@@ -90,7 +122,30 @@ pub const START_CAMERA_PITCH_DEG: f32 = -24.0;
 // Tools and snapping
 pub const MOVE_SNAP: f32 = 1.0; // studs; the Scale tool snaps to the same increment
 pub const ROTATE_SNAP_DEG: f32 = 45.0; // Studio Home toolbar rotate increment
+// Studio Primitive size storage and ScaleDragger.getMinMaxSizes.
+// The separate 0.05 physics floor never changes the reflected Size.
 pub const MIN_PART_SIZE: f32 = 0.001;
+pub const MAX_PART_SIZE: f32 = 2048.0;
+pub const TRUSS_WIDTH: f32 = 2.0;
+pub const MAX_TRUSS_SIZE: f32 = 512.0;
+
+/// Studio's Size setter for finite vectors. ExtrudedPartInstance
+/// passes through an already shaped truss, even one shorter than its width.
+/// Otherwise it picks the longest axis *after* clamping, breaking ties X, Y, Z.
+pub fn clamp_part_size(size: glam::Vec3, truss: bool) -> glam::Vec3 {
+    use glam::Vec3;
+    if truss && (size.cmpeq(Vec3::splat(TRUSS_WIDTH)).bitmask().count_ones() < 2
+        || size.max_element() > MAX_TRUSS_SIZE)
+    {
+        let bounded = size.clamp(Vec3::splat(TRUSS_WIDTH), Vec3::splat(MAX_TRUSS_SIZE));
+        let mut result = Vec3::splat(TRUSS_WIDTH);
+        let axis = if bounded.x >= bounded.y.max(bounded.z) { 0 } else if bounded.y >= bounded.z { 1 } else { 2 };
+        result[axis] = bounded[axis];
+        return result;
+    }
+    size.clamp(Vec3::splat(MIN_PART_SIZE), Vec3::splat(MAX_PART_SIZE))
+}
+
 pub const GIZMO_ARROW_PX: f32 = 180.0;
 pub const GIZMO_RING_PX: f32 = 160.0;
 pub const GIZMO_HIT_PX: f32 = 19.2;
@@ -148,12 +203,18 @@ pub const ATMOS_FOG_DENSITY_POW: f32 = 4.0;
 pub const ATMOS_FOG_MIP: f32 = 5.0; // fog colour = the sky cube along the view ray at mip max(Offset, visibility) × this (DefaultUnified*FS)
 pub const ATMOS_ENV_CUBE_LEVELS: f32 = 8.0; // mips of Studio's prefiltered sky cube the fog reads (estimated: 128 px); rustudio's skybox has more, so the fog lod is offset by the difference
 pub const ENV_PREFILTER_SIZE: u32 = 128; // the face size of that cube (2^(ATMOS_ENV_CUBE_LEVELS − 1)): render::cube_mips GGX-filters the sky's levels below it (Studio's FastConvolutionPS)
-pub const ENV_PREFILTER_SAMPLES: usize = 64; // GGX importance samples per texel of those levels (each reads the box chain at its solid angle)
 pub const ATMOS_HAZE_K: f32 = 2.65; // haze = skybox irradiance(dir) × Color² × mean irradiance × this (structure from AdvSkyFS +; this factor is Lighting's members, not yet read: measured on two Colors, day and night alike: 2.93-3.12 from the faces in Python, 2.65 once rustudio draws it (its haze read 6 % over Studio at 2.95))
 pub const TONE_CURVE: [f32; 5] = [6.0402, 0.0064675, 2.41386, 0.656391, 1.157207]; // Default tone curve a..e: y = x(ax+b)/(x(ax+c)+d)·e, fitted to 16 Studio screenshots, RMS 0.38 levels
 pub const LIGHT_INTENSITY: f32 = 1.06; // local light = Color² × Brightness × 1.06 × falloff × N·L (fit over 5 configurations)
 pub const LIGHT_MAX_RANGE: f32 = 120.0; // Range setters clamp to [0, 120]: SpotLight, PointLight/SurfaceLight
 pub const LIGHT_MAX_ANGLE: f32 = 180.0; // SpotLight.Angle and SurfaceLight.Angle clamp to [0, 180]
+pub const TONE_CURVE_DEFAULT: [f32; 5] = [0.3, 0.4, 0.38, 0.12, 1.0]; // Studio Default tone curve a..e, display-referred (no sqrt after); shared by postfx.wgsl apply_tonemap and world_gui
+/// Fixed reversed-Z depth emitted by Studio 0.750's Vulkan CloudsComp*FS variants.
+pub const CLOUD_COMPOSITE_DEPTH: f32 = 1e-7;
+/// Legacy fog uniforms in Studio 0.750, independent of the stored Lighting properties.
+pub const FOG_END_MAX: f32 = 100_000.0;
+pub const FOG_MIN_SPAN: f32 = 0.1;
+pub const SHADOW_CASTER_MIN_ALPHA: f32 = 0.252; // Sun shadow casters discard where texture alpha × part alpha < this (Transparency up to 0.748 casts)
 pub const CLOCK_TIME_MAX: f32 = 24.0; // ClockTime: clamp to [0, 24], × 3600, truncated to whole seconds, stored as µs (× 1 000 000)
 pub const SECONDS_PER_HOUR: f32 = 3600.0;
 pub const ENV_SCALE_MAX: f32 = 1.0; // EnvironmentDiffuseScale clamps to [0, 1]
@@ -186,6 +247,9 @@ pub fn setter_clamp(class: &str, prop: &str, v: f32) -> Option<f32> {
         // Explosion setter clamps (BlastRadius, DestroyJointRadiusPercent, LocalTransparencyModifier).
         ("Explosion", "BlastRadius") => v.clamp(0.0, EXPLOSION_BLAST_RADIUS_MAX),
         ("Explosion", "DestroyJointRadiusPercent") => v.clamp(0.0, 1.0),
+        // Humanoid.MaxHealth: below 0 or NaN stores 0 (Studio 0.750, measured:
+        // -1 and 0/0 both read back 0).
+        ("Humanoid", "MaxHealth") => v.max(0.0),
         ("Fire" | "Smoke" | "Sparkles" | "Explosion" | "ParticleEmitter" | "Beam" | "Trail", "LocalTransparencyModifier") => {
             v.clamp(0.0, 1.0)
         }
@@ -220,7 +284,7 @@ pub const LIGHT_CELL_MAX_ENTRIES: usize = 65536; // light listings the cell buff
 pub const SCENE_PREPASS_DEPTH_BIAS: i32 = -4; // render.rs depth prepass: its depth this many float depth units farther than the surface, so the opaque draws' Greater test passes for the nearest surface (estimate; vs_part's position is @invariant)
 pub const SHADOW_MAP_TEXELS: u32 = 2048; // the depth map the sun's cascades are drawn into one at a time: the largest tile (SUN_CASCADE_TILES)
 pub const SHADOW_LOD_SCALE: f32 = 2.0; // casters can be this much smaller on screen than drawn parts before they're skipped
-pub const ENV_SPEC_ROUGHNESS: f32 = 0.5; // the roughness of every material for the sky reflection and the sun highlight (Studio: 0.089 + 0.911 × a per-material vertex value, VARYING4.w; the table isn't read yet; estimated from Place B Newer's N1 road)
+pub const ENV_SPEC_ROUGHNESS: f32 = ENV_ROUGH_BASE + ENV_ROUGH_SCALE * 0.6; // Plastic perceptual roughness (0.6356): 0.089 + 0.911 × Plastic's 0.6 roughness parameter (matches DefaultUnifiedPlasticFS and flat decal gloss byte 16)
 pub const ENV_SPEC_LOD_SPAN: f32 = 5.0; // the sky reflection reads the skybox at mip (coarsest − this × (1 − roughness)); Studio's part FS reads its prefiltered cube at roughness × 5 (ShadowMap part FS)
 pub const ENV_DIFFUSE_GAIN: f32 = 1.0; // EnvironmentDiffuseScale × skybox irradiance × this (calibrated against Studio)
 pub const TEXTURE_ANISOTROPY: u16 = 8; // part textures: mipmapped, trilinear, 8× anisotropic, no mip bias. Studio binds material maps with filter 2 and anisotropy 0 = the device default, which a running offline Studio holds at 8; Vulkan's sampler has mipLodBias 0
@@ -275,7 +339,7 @@ pub const SCREENSHOT_FRAMES: u64 = 120;
 /// Studio.ScriptTimeoutLength, ("Lua Debugger");
 /// its GlobalSettings_13.xml holds 10. (Was an estimated 3 s.)
 pub const SCRIPT_TIMEOUT_S: f32 = 10.0;
-pub const MAX_DISPATCH_ROUNDS: usize = 64; // chained signal fires handled per frame
+pub const MAX_DISPATCH_ROUNDS: usize = 128; // chained signal fires handled per frame (> MAX_REENTRANCY = 80)
 
 // Physics
 pub const GRAVITY: f32 = 196.2; // studs/s², Workspace.Gravity default
@@ -414,6 +478,9 @@ pub const SA_WORLD_STEPS_PER_SIM_FRAME: u32 = 4; // 240 Hz world steps per 60 Hz
 pub const SA_MISPREDICT_TOLERANCE: f32 = 0.1; // 100 * 0.001f (iRam_14cafa840 * DAT_148aa58c8)
 pub const SA_MISPREDICT_STEP_WINDOW: u32 = 4; // iRam_14cafa858 (1) * 4 world steps = 1/60 s
 pub const SA_MISPREDICT_ROT_SCALE: f32 = 0.5; // DAT_148a6d730 = 0.5f in |a-b| > (|a|+1)*tol*0.5
+// Studio 0.750, AuroraServerInputBufferSize times
+// AuroraServerInputBufferMaxSizeMultiplier (compiled defaults).
+pub const SA_SERVER_INPUT_CAPACITY: usize = 4 * 2;
 pub const SA_HISTORY_FRAMES: usize = 128; // predicted state / input history ring buffer depth
 pub const SA_MAX_RESIM_FRAMES: u32 = 30; // cap on forward resimulation steps per rollback (~0.5 s)
 pub const PROJECT_DEBOUNCE_MS: u64 = 150; // a project folder's disk changes are applied once the folder has been quiet this long (well inside the 1 s promise)
@@ -442,6 +509,10 @@ pub const WATER_DENSITY: f32 = 1.0; // Terrain Water density (Wood 0.35 / Plasti
 pub const ROOT_PART_FALLBACK_R15: &str = "UpperTorso"; // Humanoid RootPart / Torso getter Studio: R15 (RigType [] ≠ 0) slot (HumanoidRootPart, index 15 of the R15 name table Studio), else (index 1, "UpperTorso" .rdata Studio)
 pub const ROOT_PART_FALLBACK_R6: &str = "Torso"; // same getter, R6: slot (HumanoidRootPart, index 0 of table Studio), else (index 6, "Torso" .rdata Studio)
 pub const ATTRIBUTE_NAME_MAX: usize = 100; // Instance:SetAttribute name check Studio: at most 0x64 bytes, [A-Za-z0-9_./-] only, not empty
+pub const GRAPH_PARAM_SEND_HZ: f64 = 15.0; // Studio 0.750 AnimationGraphParamSendRateHz
+pub const GRAPH_PARAM_LIMIT: usize = 16; // Play transport bound based on AnimGraphMaxParameterCount
+pub const GRAPH_PARAM_ASSERT: f64 = 300.0; // Studio 0.750 AnimationGraphParamRateLimiterAssertAmount
+pub const GRAPH_PARAM_MAX: f64 = 360.0; // AnimationGraphParamRateLimiterMaxAmount, one-second decay
 pub const BENCH_WARMUP_S: f32 = 3.0; // frames ignored after load / Play start before measuring
 pub const PERF_SECONDS: f32 = 10.0; // --bench default measured time
 pub const SELFTEST_PERF_SECONDS: f32 = 5.0; // the self-test's perf step (round 20: it runs after the 74 s Place A child and the run has 90 s in all)
@@ -522,15 +593,12 @@ pub const JOURNAL_READER_LAG: usize = 200_000; // journal entries a reader may f
 pub const WATER_COLOR_DEFAULT: [u8; 3] = [12, 84, 92]; // Terrain.WaterColor default
 pub const WATER_TRANSPARENCY_DEFAULT: f32 = 0.3; // Terrain.WaterTransparency default
 pub const WATER_REFLECTANCE_DEFAULT: f32 = 1.0; // Terrain.WaterReflectance default
-// Round 24 water (water.rs, after Studio's SmoothWater FS / VS HQ). The
-// shader's forms follow Studio's; these rates and scales
-// feed its CB3 constants, which the engine sets, and are estimated.
-pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15; // Terrain.WaterWaveSize default
-pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0; // Terrain.WaterWaveSpeed default
-pub const WATER_FRAMES_PER_SPEED: f32 = 0.8; // normal-map frames / s per WaterWaveSpeed (estimated: 8 / s at the default 10)
-pub const WATER_WAVE_NUMBER: f32 = 0.2; // the VS sine waves' wave number, rad / stud (CB3[0].x, estimated)
-pub const WATER_WAVE_PHASE_PER_SPEED: f32 = 0.1; // their phase, rad / s per WaterWaveSpeed (CB3[0].y, estimated)
-pub const WATER_WAVE_AMPLITUDE: f32 = 1.0; // studs per WaterWaveSize (CB3[0].z, estimated)
+// Terrain water. Studio 0.750 updateWater and normal-map binding, see MECHANICS.md.
+pub const WATER_WAVE_SIZE_DEFAULT: f32 = 0.15;
+pub const WATER_WAVE_SPEED_DEFAULT: f32 = 10.0;
+pub const WATER_NORMAL_PERIOD: f64 = 20.0; // studs of accumulated wave travel per loop
+pub const WATER_WAVELENGTH_SCALE: f32 = 85.0; // studs times sqrt(WaterWaveSize)
+pub const WATER_MIN_WAVELENGTH: f32 = 0.001;
 pub const WATER_WAVE_FADE: f32 = 1.0 / 800.0; // waves fade out by this many studs of view depth (CB0[28].y, estimated)
 pub const WATER_DEPTH_SCALE: f32 = 0.0003; // how fast the bottom fades into WaterColor per stud of water (to Studio's 500-stud depth cap), × (1 − T) / (T + WATER_DEPTH_SOFT) (CB3[2].x, fitted to place-b-water W1/W2: 0.05 → MAE 25.5 / 20.6, 0.005 → 20.5 / 17.8, this → 17.1 / 15.7; Studio shows the bottom through 50+ studs at T 0.3)
 pub const WATER_DEPTH_SOFT: f32 = 0.05;
@@ -602,6 +670,17 @@ pub const MAX_SOFT_SNAPS: usize = 32;
 /// Physical dragger IK solver (`PartMover.moveToWithIk` / `rotateToWithIk`):
 /// 16 outer iterations, move stiffness (0.85, 0.4), rotate stiffness (0.4, 0.85).
 pub const IK_STEP_ITERS: usize = 16;
+/// Studio 0.750 position solver angular scaling, verified by the clip IK probe.
+pub const CLIP_IK_ANGULAR_FACTOR: f32 = 0.1;
+/// Blender R6 control armature in studs for a two-stud leg. See checks/parity/r6-ik.md.
+pub const R6_IK_LEG_LENGTHS: [f32; 2] = [0.707054, 1.198487];
+pub const R6_IK_HIP_INSET: f32 = 0.002006;
+pub const R6_IK_FOOT_HEIGHT: f32 = 0.092733;
+pub const R6_IK_TORSO_PIVOT: f32 = -0.822560;
+pub const R6_IK_POLE: [f32; 2] = [-0.029121, -1.518288];
+/// Optional R6 hand targets, measured relative to the arm centre.
+pub const R6_IK_ARM_LENGTHS: [f32; 2] = [0.8, 0.8];
+pub const R6_IK_HAND_Y: f32 = -0.9473;
 pub const IK_MOVE_TRANSLATE_STIFFNESS: f32 = 0.85;
 pub const IK_MOVE_ROTATE_STIFFNESS: f32 = 0.4;
 pub const IK_ROTATE_TRANSLATE_STIFFNESS: f32 = 0.4;
@@ -638,6 +717,7 @@ pub const FX_MIN_PIXELS: f32 = 0.35; // a particle narrower than this on screen 
 pub const FX_PARTICLE_HALF_SIZE: f32 = 1.0; // a particle quad's half-width per stud of Size: Size is its radius (measured: effects place, a Size 4 SquareParticle is 71 px wide in Studio, 35 px with Size as the full width)
 pub const FX_BEAM_MAX_SEGMENTS: i32 = 1000; // Beam.Segments is clamped to 1..1000 (Roblox's documented range)
 pub const FX_TRAIL_MAX_POINTS: usize = 2000; // trail points kept per Trail (estimated cap; MinLength 0.1 at 60 fps needs ~60 / s of Lifetime)
+pub const FX_SORT_BIAS: f32 = -0.1; // Studio 0.750 offsets effect sort depth toward the camera, in studs
 pub const FX_DT_MAX: f32 = 0.1; // simulation step cap per frame (s): a hitch doesn't fling particles
 pub const FX_FAST_FORWARD_DT: f32 = 0.01667; // s per frame in ParticleEmitter/Fire/Smoke/Sparkles:FastForward (Studio reads = 0.0166699998)
 pub const FX_FAST_FORWARD_MAX_FRAMES: u32 = 10_000; // safety guard on FastForward(numFrames)
@@ -807,6 +887,7 @@ pub const GUI_BUTTON_PRESS_LIGHTEN: f32 = 0.3; // AutoButtonColor: background li
 pub const GUI_SELECTION_RGB: [u8; 3] = [0, 162, 255]; // GuiService.SelectedObject outline (estimated)
 pub const GUI_VIEWPORT_MAX_TRIS: usize = 3000; // ViewportFrame meshes are thinned to about this many triangles
 pub const GUI_SURFACE_LIFT: f32 = 0.01; // SurfaceGuis sit this far off the face (studs, estimated)
+pub const GUI_LIGHT_CAP: f32 = 100.0; // indirect light cap (local + ambient + sky ambient * skylight) on lit world GUIs
 pub const GUI_SURFACE_AFFINE_ERR_PX: f32 = 0.5; // AlwaysOnTop SurfaceGui triangles (world ones are projected by the GPU) whose colour / texture varies are split until screen-space (affine) interpolation is within this many pixels of perspective-correct; flat-colour ones never (projection keeps their edges exact). Round 20: the old fixed 40 px split made 2.1M triangles per Place B frame
 pub const GUI_SCROLL_PX_PER_POINT: f32 = 1.0; // ScrollingFrame: CanvasPosition pixels per pixel of the scroll event
 pub const GUI_SCROLL_EASE_PULL: f32 = 0.21; // ScrollingFrame wheel glide, per 60 Hz frame: the speed wanted is this share of the distance left …
@@ -818,6 +899,9 @@ pub const QUERY_GRID_SCAN_CELLS: usize = 4096; // queries covering more cells th
 pub const MODEL_PART_LISTS: usize = 32; // models whose BasePart lists PivotTo / GetBoundingBox keep at once (chosen: a cache bound, no behaviour)
 pub const HANDLER_SPARE_THREADS: usize = 32; // finished signal-handler threads kept for reuse (chosen: a cache bound, no behaviour)
 pub const TELEPORT_MIN_STUDS: f32 = 0.5; // a script moving the HumanoidRootPart further than this teleports the character (estimated)
+
+/// Studio 0.750 textured mesh panels ignore image alpha at 0.01, blend at 0.010001.
+pub const MESH_TEXTURE_BLEND_THRESHOLD: f32 = 0.01;
 
 /// How much each Material darkens a part's colour in Studio's Future
 /// lighting (linear, per channel), measured on white cubes in offline Studio
@@ -1321,76 +1405,73 @@ pub struct PhysicalProperties {
 /// default value, so this is an estimate.
 pub const DEFAULT_ACOUSTIC_ABSORPTION: f32 = 1.0;
 
-/// (material, density, elasticity, friction, elasticityWeight, frictionWeight)
-/// from the "Materials" page of the Roblox creator docs.
-const MATERIAL_PHYSICS: &[(&str, f32, f32, f32, f32, f32)] = &[
-    ("Asphalt", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Basalt", 2.691, 0.15, 0.7, 1.0, 0.3),
-    ("Brick", 1.922, 0.15, 0.8, 1.0, 0.3),
-    ("Cardboard", 0.7, 0.05, 0.5, 2.0, 1.0),
-    ("Carpet", 1.1, 0.25, 0.4, 2.0, 1.0),
-    ("CeramicTiles", 2.4, 0.2, 0.51, 1.0, 1.0),
-    ("ClayRoofTiles", 2.0, 0.2, 0.51, 1.0, 1.0),
-    ("Cobblestone", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("Concrete", 2.403, 0.2, 0.7, 1.0, 0.3),
-    ("CorrodedMetal", 7.85, 0.2, 0.7, 1.0, 1.0),
-    ("CrackedLava", 2.691, 0.15, 0.65, 1.0, 1.0),
-    ("DiamondPlate", 7.85, 0.25, 0.35, 1.0, 1.0),
-    ("Fabric", 0.7, 0.05, 0.35, 1.0, 1.0),
-    ("Foil", 2.7, 0.25, 0.4, 1.0, 1.0),
-    ("ForceField", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Glacier", 0.919, 0.15, 0.05, 1.0, 2.0),
-    ("Glass", 2.403, 0.2, 0.25, 1.0, 1.0),
-    ("Granite", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Grass", 0.9, 0.1, 0.4, 1.5, 1.0),
-    ("Ground", 0.9, 0.1, 0.45, 1.0, 1.0),
-    ("Ice", 0.919, 0.15, 0.02, 1.0, 3.0),
-    ("LeafyGrass", 0.9, 0.1, 0.4, 2.0, 2.0),
-    ("Leather", 0.86, 0.25, 0.35, 1.0, 1.0),
-    ("Limestone", 2.691, 0.15, 0.5, 1.0, 1.0),
-    ("Marble", 2.563, 0.17, 0.2, 1.0, 1.0),
-    ("Metal", 7.85, 0.25, 0.4, 1.0, 1.0),
-    ("Mud", 0.9, 0.07, 0.3, 4.0, 3.0),
-    ("Neon", 0.7, 0.2, 0.3, 1.0, 1.0),
-    ("Pavement", 2.691, 0.17, 0.5, 1.0, 0.3),
-    ("Pebble", 2.403, 0.17, 0.4, 1.5, 1.0),
-    ("Plaster", 0.75, 0.2, 0.6, 1.0, 0.3),
-    ("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0),
-    ("Rock", 2.691, 0.17, 0.5, 1.0, 1.0),
-    ("RoofShingles", 2.36, 0.2, 0.8, 1.0, 0.3),
-    ("Rubber", 1.3, 0.95, 1.5, 2.0, 3.0),
-    ("Salt", 2.165, 0.05, 0.5, 1.0, 1.0),
-    ("Sand", 1.602, 0.05, 0.5, 2.5, 5.0),
-    ("Sandstone", 2.691, 0.15, 0.5, 1.0, 5.0),
-    ("SmoothPlastic", 0.7, 0.5, 0.2, 1.0, 1.0),
-    ("Slate", 2.691, 0.2, 0.4, 1.0, 1.0),
-    ("Snow", 0.9, 0.03, 0.3, 4.0, 3.0),
-    ("Wood", 0.35, 0.2, 0.48, 1.0, 1.0),
-    ("WoodPlanks", 0.35, 0.2, 0.48, 1.0, 1.0),
+/// (material, density, friction, elasticity, frictionWeight, elasticityWeight, acousticAbsorption)
+/// matching Studio 0.747's PhysicalProperties.new(material) table
+/// (credit: roblox-engine-emulator / lune-roblox).
+const MATERIAL_PHYSICS: &[(&str, [f32; 6])] = &[
+    ("Plastic", [0.7, 0.3, 0.5, 1.0, 1.0, 0.3]),
+    ("SmoothPlastic", [0.7, 0.2, 0.5, 1.0, 1.0, 0.2]),
+    ("Neon", [0.7, 0.3, 0.2, 1.0, 1.0, 0.3]),
+    ("Wood", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("WoodPlanks", [0.35, 0.48, 0.2, 1.0, 1.0, 0.25]),
+    ("Marble", [2.563, 0.2, 0.17, 1.0, 1.0, 0.01]),
+    ("Basalt", [2.691, 0.7, 0.15, 0.3, 1.0, 0.2]),
+    ("Slate", [2.691, 0.4, 0.2, 1.0, 1.0, 0.03]),
+    ("CrackedLava", [2.691, 0.65, 0.15, 1.0, 1.0, 0.35]),
+    ("Concrete", [2.403, 0.7, 0.2, 0.3, 1.0, 0.05]),
+    ("Limestone", [2.691, 0.5, 0.15, 1.0, 1.0, 0.15]),
+    ("Granite", [2.691, 0.4, 0.2, 1.0, 1.0, 0.2]),
+    ("Pavement", [2.691, 0.5, 0.17, 0.3, 1.0, 0.6]),
+    ("Brick", [1.922, 0.8, 0.15, 0.3, 1.0, 0.35]),
+    ("Pebble", [2.403, 0.4, 0.17, 1.0, 1.5, 0.4]),
+    ("Cobblestone", [2.691, 0.5, 0.17, 1.0, 1.0, 0.45]),
+    ("Rock", [2.691, 0.5, 0.17, 1.0, 1.0, 0.15]),
+    ("Sandstone", [2.691, 0.5, 0.15, 5.0, 1.0, 0.2]),
+    ("CorrodedMetal", [7.85, 0.7, 0.2, 1.0, 1.0, 0.15]),
+    ("DiamondPlate", [7.85, 0.35, 0.25, 1.0, 1.0, 0.05]),
+    ("Foil", [2.7, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Metal", [7.85, 0.4, 0.25, 1.0, 1.0, 0.1]),
+    ("Grass", [0.9, 0.4, 0.1, 1.0, 1.5, 0.7]),
+    ("LeafyGrass", [0.9, 0.4, 0.1, 2.0, 2.0, 0.75]),
+    ("Sand", [1.602, 0.5, 0.05, 5.0, 2.5, 0.55]),
+    ("Fabric", [0.7, 0.35, 0.05, 1.0, 1.0, 0.65]),
+    ("Snow", [0.9, 0.3, 0.03, 3.0, 4.0, 0.8]),
+    ("Mud", [0.9, 0.3, 0.07, 3.0, 4.0, 0.65]),
+    ("Ground", [0.9, 0.45, 0.1, 1.0, 1.0, 0.6]),
+    ("Asphalt", [2.36, 0.8, 0.2, 0.3, 1.0, 0.4]),
+    ("Salt", [2.165, 0.5, 0.05, 1.0, 1.0, 0.15]),
+    ("Ice", [0.919, 0.02, 0.15, 3.0, 1.0, 0.2]),
+    ("Glacier", [0.919, 0.05, 0.15, 2.0, 1.0, 0.7]),
+    ("Glass", [2.403, 0.25, 0.2, 1.0, 1.0, 0.1]),
+    ("ForceField", [2.403, 0.25, 0.2, 1.0, 1.0, 0.0]),
+    ("Air", [0.01, 0.01, 0.01, 1.0, 1.0, 0.01]),
+    ("Water", [1.0, 0.005, 0.01, 1.0, 1.0, 0.01]),
+    ("Cardboard", [0.7, 0.5, 0.05, 1.0, 2.0, 0.55]),
+    ("Carpet", [1.1, 0.4, 0.25, 1.0, 2.0, 0.65]),
+    ("CeramicTiles", [2.4, 0.51, 0.2, 1.0, 1.0, 0.04]),
+    ("ClayRoofTiles", [2.0, 0.51, 0.2, 1.0, 1.0, 0.3]),
+    ("RoofShingles", [2.36, 0.8, 0.2, 0.3, 1.0, 0.3]),
+    ("Leather", [0.86, 0.35, 0.25, 1.0, 1.0, 0.65]),
+    ("Plaster", [0.75, 0.6, 0.2, 0.3, 1.0, 0.3]),
+    ("Rubber", [1.3, 1.5, 0.95, 3.0, 2.0, 0.5]),
 ];
 
 impl PhysicalProperties {
     /// Default physical properties of a material (by Enum.Material name).
-    /// Materials missing from the docs table (e.g. Air, Water, newer
-    /// materials) fall back to Plastic — an estimate.
+    /// Materials missing from the table fall back to Plastic.
     pub fn for_material(name: &str) -> Self {
-        let row = MATERIAL_PHYSICS
-            .iter()
-            .find(|r| r.0 == name)
-            .or_else(|| MATERIAL_PHYSICS.iter().find(|r| r.0 == "Plastic"))
-            .copied();
-        let (_, density, elasticity, friction, ew, fw) =
-            row.unwrap_or(("Plastic", 0.7, 0.5, 0.3, 1.0, 1.0));
-        let acoustic_absorption = match name {
-            "Plastic" => 0.3,
-            _ => DEFAULT_ACOUSTIC_ABSORPTION,
-        };
+        let [density, friction, elasticity, friction_weight, elasticity_weight, acoustic_absorption] =
+            MATERIAL_PHYSICS
+                .iter()
+                .find(|(n, _)| *n == name)
+                .unwrap_or(&MATERIAL_PHYSICS[0])
+                .1;
         PhysicalProperties {
             density,
             friction,
             elasticity,
-            friction_weight: fw,
-            elasticity_weight: ew,
+            friction_weight,
+            elasticity_weight,
             acoustic_absorption,
             default: false,
         }
@@ -1409,6 +1490,70 @@ impl PhysicalProperties {
             default: self.default,
         }
     }
+}
+
+/// Default `Workspace.AirDensity` (kg/m³ equivalent in Roblox units).
+pub const AIR_DENSITY_DEFAULT: f32 = 0.0012;
+
+/// Altitude-dependent wind multiplier fitted to Studio's AtmosphereSensor.
+#[inline]
+pub fn wind_scale_at(y: f32) -> f32 {
+    if y < 0.0 {
+        return 0.0;
+    }
+    (y.max(7.68e-5) / 5.0).powf(0.20735).min(3.0)
+}
+
+/// Altitude-dependent air density fitted to Studio's AtmosphereSensor.
+#[inline]
+pub fn air_density_at(base: f32, y: f32) -> f32 {
+    base.max(0.0) * (-y.max(0.0) / 33381.0).exp()
+}
+
+/// Aerodynamic 6-face pressure force & torque (world space, around the part's center)
+/// for a box of `size` and orientation `rot` moving at `v_rel = v_body - v_wind` with
+/// angular velocity `w` in a fluid of density `rho`.
+#[inline]
+pub fn fluid_box_force(size: glam::Vec3, rot: glam::Mat3, v_rel: glam::Vec3, w: glam::Vec3, rho: f32) -> (glam::Vec3, glam::Vec3) {
+    if rho <= 0.0 {
+        return (glam::Vec3::ZERO, glam::Vec3::ZERO);
+    }
+    let h = size * 0.5;
+    let faces = [
+        (rot.x_axis, h.x, size.y * size.z),
+        (rot.y_axis, h.y, size.x * size.z),
+        (rot.z_axis, h.z, size.x * size.y),
+    ];
+    let mut f = glam::Vec3::ZERO;
+    let mut t = glam::Vec3::ZERO;
+    for (axis, half, area) in faces {
+        for n in [axis, -axis] {
+            let c = n * half;
+            let vn = (v_rel + w.cross(c)).dot(n);
+            if vn > 0.0 {
+                let ff = -n * (1.2 * rho * vn * vn * area);
+                f += ff;
+                t += c.cross(ff);
+            }
+        }
+    }
+    (f, t)
+}
+
+/// Cached O(1) lookup of `(friction, elasticity, friction_weight, elasticity_weight)`
+/// for a Terrain voxel material ID (`0..32`, `crate::terrain::material_name`).
+#[inline]
+pub fn terrain_material_phys(mat: u8) -> (f32, f32, f32, f32) {
+    static TABLE: std::sync::OnceLock<[(f32, f32, f32, f32); 32]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut out = [(0.3, 0.5, 1.0, 1.0); 32];
+        for m in 0u8..32 {
+            let pp = PhysicalProperties::for_material(crate::terrain::material_name(m));
+            out[m as usize] = (pp.friction, pp.elasticity, pp.friction_weight, pp.elasticity_weight);
+        }
+        out
+    });
+    table[(mat as usize).min(31)]
 }
 
 #[cfg(test)]
@@ -1433,3 +1578,10 @@ mod tests {
         assert_eq!(service_class_for_name("NotAService"), None);
     }
 }
+
+// Studio 0.750 UIBackdropEffect and UIBlur presets (BETA-FEATURES-RE §3.3).
+pub const UI_BLUR_LIMIT: usize = 10;
+pub const UI_BLUR_AREA: f32 = 1.5;
+pub const UI_BLUR_SIGMA: [f32; 3] = [5., 10., 20.];
+pub const UI_BLUR_DOWN: f32 = 0.25;
+pub const UI_BLUR_UP: [[f32; 3]; 2] = [[0.15, 0.10, 0.10], [0.20; 3]];

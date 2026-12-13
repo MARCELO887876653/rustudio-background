@@ -568,7 +568,7 @@ pub(crate) fn snap_gui_rotation(
         } else if near_90 {
             nearest_90
         } else if rotate_inc > 0.0 {
-            (raw_deg / rotate_inc).round() * rotate_inc
+            rustudio_core::math::snap(raw_deg, rotate_inc)
         } else {
             (raw_deg * 10.0).round() / 10.0
         }
@@ -651,19 +651,30 @@ pub(crate) fn compute_gui_resize_ext(
     let actual_dw = new_w - start_box.size[0];
     let actual_dh = new_h - start_box.size[1];
 
+    let new_size = UDim2::new(
+        apply_udim_delta_scaled(start_size.x, actual_dw, parent_size.x, ui_scale),
+        apply_udim_delta_scaled(start_size.y, actual_dh, parent_size.y, ui_scale),
+    );
+    // Derive position compensation from the quantized size delta so odd-pixel
+    // Offset resizes don't double-round independently from `new_size`.
+    let q_dw = (new_size.x.scale - start_size.x.scale) * parent_size.x
+        + (new_size.x.offset - start_size.x.offset) as f32 * ui_scale;
+    let q_dh = (new_size.y.scale - start_size.y.scale) * parent_size.y
+        + (new_size.y.offset - start_size.y.offset) as f32 * ui_scale;
+
     let sx = if symmetric || hx == 0 {
         0.0
     } else if hx > 0 {
-        anchor[0] * actual_dw
+        anchor[0] * q_dw
     } else {
-        -(1.0 - anchor[0]) * actual_dw
+        -(1.0 - anchor[0]) * q_dw
     };
     let sy = if symmetric || hy == 0 {
         0.0
     } else if hy > 0 {
-        anchor[1] * actual_dh
+        anchor[1] * q_dh
     } else {
-        -(1.0 - anchor[1]) * actual_dh
+        -(1.0 - anchor[1]) * q_dh
     };
 
     let pos_delta_parent = rotate_vec2(Vec2::new(sx, sy), obj_local_rot_deg.to_radians());
@@ -672,11 +683,7 @@ pub(crate) fn compute_gui_resize_ext(
         apply_udim_delta_scaled(start_pos.x, pos_delta_parent.x, parent_size.x, ui_scale),
         apply_udim_delta_scaled(start_pos.y, pos_delta_parent.y, parent_size.y, ui_scale),
     );
-    let new_size = UDim2::new(
-        apply_udim_delta_scaled(start_size.x, actual_dw, parent_size.x, ui_scale),
-        apply_udim_delta_scaled(start_size.y, actual_dh, parent_size.y, ui_scale),
-    );
-    (new_pos, new_size, Vec2::new(new_w, new_h))
+    (new_pos, new_size, Vec2::new(start_box.size[0] + q_dw, start_box.size[1] + q_dh))
 }
 
 #[cfg(test)]
@@ -1421,9 +1428,25 @@ impl Editor {
             }
             let Some(t) = self.make_gui_drag_target(r) else { continue };
             let dp = rotate_vec2(delta, (-t.parent_rot).to_radians());
+            let nudge_axis = |start: UDim, d: f32, parent_dim: f32, ui_scale: f32| -> UDim {
+                if start.scale.abs() > 1e-6 && start.offset == 0 && parent_dim.abs() > 1e-3 {
+                    apply_udim_delta_scaled(start, d, parent_dim, ui_scale)
+                } else if d.abs() > 1e-4 {
+                    // Guarantee >= 1 offset unit per arrow tap even under UIScale > 2.0.
+                    let raw = d / ui_scale.max(0.01);
+                    let off = if raw.round() == 0.0 {
+                        d.signum() as i32
+                    } else {
+                        raw.round() as i32
+                    };
+                    UDim::new(start.scale, start.offset.saturating_add(off))
+                } else {
+                    start
+                }
+            };
             let new_pos = UDim2::new(
-                apply_udim_delta_scaled(t.start_pos.x, dp.x, t.parent_size.x, t.ui_scale),
-                apply_udim_delta_scaled(t.start_pos.y, dp.y, t.parent_size.y, t.ui_scale),
+                nudge_axis(t.start_pos.x, dp.x, t.parent_size.x, t.ui_scale),
+                nudge_axis(t.start_pos.y, dp.y, t.parent_size.y, t.ui_scale),
             );
             let new_v = Variant::UDim2(new_pos);
             if t.orig_pos.as_ref() != Some(&new_v) {

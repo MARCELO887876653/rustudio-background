@@ -60,6 +60,7 @@ pub enum DomEvent {
 pub struct DomDiag {
     pub line: usize,
     pub severity: &'static str,
+    pub message: String,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,67 @@ pub struct WebDomFrame {
     pub set_cursor: Option<(usize, usize)>,
     pub open_find: bool,
     pub request_focus: bool,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn smart_edit(text: &mut String, a: usize, b: usize, key: &str) -> Option<(usize, usize)> {
+    use super::{edit_ops, indent, pairs};
+    let (a, b) = (a.min(b), a.max(b));
+    let mut cfg = indent::Cfg::from_settings();
+    let file = edit_ops::detect_file_indent(text, &cfg);
+    cfg.spaces = file.spaces;
+    cfg.width = file.width;
+    let pos = match key {
+        "Enter" => {
+            // The auto-paired ')' in pcall(function()|) belongs after the new end.
+            if cfg.auto_close_blocks && text[b..].starts_with(')')
+                && text[..a].trim_end().ends_with(')')
+                && edit_ops::auto_close_block_keyword(text, a) == Some("end")
+            {
+                text.insert_str(b, "end");
+            }
+            indent::enter(text, a, b, &cfg)
+        }
+        "Tab" if a == b => {
+            let unit = if file.spaces {
+                let column = text[..a].rsplit('\n').next()?.rsplit('\t').next()?.chars().count();
+                " ".repeat(file.width - column % file.width)
+            } else {
+                file.unit()
+            };
+            text.insert_str(a, &unit);
+            a + unit.len()
+        }
+        "Tab" | "ShiftTab" => {
+            let (start, end, _) = edit_ops::indent_lines(text, a, b, &file.unit(), file.width, key == "ShiftTab");
+            return Some((start, end));
+        }
+        "Backspace" if a == b => {
+            if let Some(pair) = pairs::on_backspace(text, a, b, &pairs::Cfg::from_settings()) {
+                return Some((pair.secondary, pair.primary));
+            }
+            let prefix = text[..a].rsplit('\n').next()?;
+            if !prefix.ends_with(' ') || !prefix.trim_matches([' ', '\t']).is_empty() {
+                return None;
+            }
+            let spaces = prefix.rsplit('\t').next()?.len();
+            let count = (spaces - 1) % file.width.max(1) + 1;
+            text.replace_range(a - count..a, "");
+            a - count
+        }
+        _ if key.len() == 1 && key.is_ascii() => {
+            if let Some(pair) = pairs::on_text(text, a, b, key, &pairs::Cfg::from_settings()) {
+                return Some((pair.secondary, pair.primary));
+            }
+            // Let the browser perform ordinary typing unless a closer changes indentation.
+            text.replace_range(a..b, key);
+            let pos = indent::after_typing(text, a + 1, key, &cfg);
+            if pos == a + 1 { return None; }
+            pos
+        }
+        _ => return None,
+    };
+    Some((pos, pos))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -221,6 +283,23 @@ mod imp {
             if st.wakeup_registered {
                 return;
             }
+            // Resolve the edit synchronously so the browser can keep its own undo stack
+            // and process a second keystroke before the next animation frame.
+            let edit = Closure::<dyn Fn(String, usize, usize, String) -> JsValue>::new(
+                |mut text: String, start: usize, end: usize, key: String| {
+                    let a = super::super::byte_of_char(&text, start);
+                    let b = super::super::byte_of_char(&text, end);
+                    let Some((left, right)) = super::smart_edit(&mut text, a, b, &key) else {
+                        return JsValue::NULL;
+                    };
+                    let result = js_sys::Array::new();
+                    result.push(&JsValue::from_str(&text));
+                    result.push(&JsValue::from_f64(text[..left].encode_utf16().count() as f64));
+                    result.push(&JsValue::from_f64(text[..right].encode_utf16().count() as f64));
+                    result.into()
+                },
+            );
+            let _ = js_sys::Reflect::set(&obj, &"smartEdit".into(), &edit.into_js_value());
             let ctx_clone = ctx.clone();
             let cb = Closure::<dyn FnMut()>::new(move || {
                 ctx_clone.request_repaint();
@@ -421,17 +500,23 @@ mod imp {
         }
     }
 
-    fn is_rect_occluded_by_egui(
+    enum Overlay {
+        Clear,
+        Hidden,
+        ColorDialog { bounds: Rect, modern: bool },
+    }
+
+    fn editor_overlay(
         ctx: &egui::Context,
         rect: Rect,
         host_layer_id: egui::LayerId,
-    ) -> bool {
+    ) -> Overlay {
         if egui::Popup::is_any_open(ctx) {
-            return true;
+            return Overlay::Hidden;
         }
         if let Some(modal) = ctx.memory(|m| m.top_modal_layer()) {
             if modal != host_layer_id {
-                return true;
+                return Overlay::Hidden;
             }
         }
         let ignore_ids = [
@@ -447,7 +532,7 @@ mod imp {
             egui::Id::new("color_dialog_modern"),
             egui::Id::new("brickcolor_popup"),
         ];
-        let overlays: Vec<Rect> = ctx.memory(|m| {
+        let overlays = ctx.memory(|m| {
             let vis = m.areas().visible_layer_ids();
             let mut seen_host = false;
             m.layer_ids()
@@ -482,13 +567,28 @@ mod imp {
                 })
                 .filter_map(|l| m.area_rect(l.id).map(|r| (l, r)))
                 .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .map(|(l, r)| ctx.layer_transform_to_global(l).map_or(r, |t| t.mul_rect(r)))
-        .filter(|r| r.is_positive())
-        .collect();
-
-        overlays.into_iter().any(|r| r.intersects(rect))
+        });
+        // The full-screen color picker backdrop only intercepts input. Keep the
+        // DOM editor's typography and scroll offsets around the actual dialog.
+        let mut result = Overlay::Clear;
+        for (layer, bounds) in overlays {
+            let bounds = ctx.layer_transform_to_global(layer)
+                .map_or(bounds, |t| t.mul_rect(bounds));
+            if !bounds.is_positive() || layer.id == egui::Id::new("color_dialog_block") {
+                continue;
+            }
+            let modern = layer.id == egui::Id::new("color_dialog_modern");
+            if modern || layer.id == egui::Id::new("color_dialog") {
+                // egui keeps closed areas visible for one extra pass. Only
+                // cut out a dialog when the canvas actually paints its layer.
+                if ctx.graphics(|g| g.get(layer).is_some_and(|list| !list.is_empty())) {
+                    result = Overlay::ColorDialog { bounds, modern };
+                }
+            } else if bounds.intersects(rect) {
+                return Overlay::Hidden;
+            }
+        }
+        result
     }
 
     pub fn end_frame(ctx: &egui::Context, force_hide: bool) {
@@ -515,11 +615,16 @@ mod imp {
             return;
         };
 
-        let occluded = force_hide
+        let overlay = if force_hide
             || !frame.code_rect.is_positive()
             || frame.code_rect.width() < 24.0
             || frame.code_rect.height() < 24.0
-            || is_rect_occluded_by_egui(ctx, frame.code_rect, frame.host_layer_id);
+        {
+            Overlay::Hidden
+        } else {
+            editor_overlay(ctx, frame.code_rect, frame.host_layer_id)
+        };
+        let occluded = matches!(overlay, Overlay::Hidden);
 
         let flipped_occlusion = STATE.with(|s| {
             let mut st = s.borrow_mut();
@@ -540,6 +645,26 @@ mod imp {
 
         set(&cfg, "visible", JsValue::TRUE);
         set(&cfg, "occluded", JsValue::from_bool(occluded));
+        if let Overlay::ColorDialog { bounds, modern } = overlay {
+            let dialog = js_sys::Object::new();
+            let bounds = bounds.translate(-frame.code_rect.min.to_vec2());
+            for (key, value) in [
+                ("left", bounds.left()), ("top", bounds.top()),
+                ("right", bounds.right()), ("bottom", bounds.bottom()),
+                ("radius", if modern { 10.0 } else { 0.0 }),
+            ] {
+                set(&dialog, key, JsValue::from_f64((value * zoom) as f64));
+            }
+            if modern {
+                let scrim = if rustudio_engine::theme::is_dark() {
+                    "rgba(0,0,0,0.412)"
+                } else {
+                    "rgba(15,20,32,0.235)"
+                };
+                set(&dialog, "scrim", JsValue::from_str(scrim));
+            }
+            set(&cfg, "colorDialog", dialog.into());
+        }
         set(&cfg, "scriptId", JsValue::from_str(&frame.script_id));
         set(&cfg, "x", JsValue::from_f64((frame.code_rect.min.x * zoom) as f64));
         set(&cfg, "y", JsValue::from_f64((frame.code_rect.min.y * zoom) as f64));
@@ -598,8 +723,9 @@ mod imp {
             let dobj = js_sys::Object::new();
             set(&dobj, "line", JsValue::from_f64(d.line as f64));
             set(&dobj, "severity", JsValue::from_str(d.severity));
+            set(&dobj, "message", JsValue::from_str(&d.message));
             diags_arr.set(i as u32, dobj.into());
-            diag_sig.push_str(&format!("{}:{},", d.line, d.severity));
+            diag_sig.push_str(&format!("{}:{}:{:?},", d.line, d.severity, d.message));
         }
         set(&cfg, "diagSig", JsValue::from_str(&diag_sig));
         set(&cfg, "diags", diags_arr.into());
@@ -681,3 +807,37 @@ mod imp {
 }
 
 pub use imp::*;
+
+
+#[cfg(test)]
+mod web_edit_tests {
+    use super::smart_edit;
+
+    fn press(input: &str, key: &str) -> String {
+        let at = input.find('|').unwrap();
+        let mut text = input.replacen('|', "", 1);
+        let (left, right) = smart_edit(&mut text, at, at, key).unwrap();
+        assert_eq!(left, right);
+        text.insert(left, '|');
+        text
+    }
+
+    #[test]
+    fn enter_closes_functions_and_preserves_outer_call() {
+        assert_eq!(press("local function moveto(target)|", "Enter"),
+            "local function moveto(target)\n\t|\nend");
+        assert_eq!(press("local a, b = pcall(function()|)", "Enter"),
+            "local a, b = pcall(function()\n\t|\nend)");
+        assert_eq!(press("if ok then|\nend", "Enter"), "if ok then\n\t|\nend");
+    }
+
+    #[test]
+    fn pairs_and_indentation_respect_the_caret() {
+        assert_eq!(press("print|", "("), "print(|)");
+        assert_eq!(press("print(|)", "\""), "print(\"|\")");
+        assert_eq!(press("print(\"é\"|)", ")"), "print(\"é\")|");
+        assert_eq!(press("print(|)", "Backspace"), "print|");
+        assert_eq!(press("if ok then\n    x()\n        |", "Backspace"), "if ok then\n    x()\n    |");
+        assert_eq!(press("if ok then\n    x()\n    |", "ShiftTab"), "if ok then\n    x()\n|");
+    }
+}

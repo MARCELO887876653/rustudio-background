@@ -107,14 +107,82 @@ fn plugin_runs_in_the_edit_document() {
 }
 
 #[test]
+fn temporary_camera_preview_does_not_dirty_baseplate() {
+    temp_data();
+    let mut doc = crate::start_page::templates::baseplate();
+    let mut h = PluginHost::default();
+    h.load(source("CameraPreview", r#"
+        local preview = Instance.new("Folder")
+        preview.Archivable = false
+        preview.Parent = workspace.CurrentCamera
+        Instance.new("Part", preview)
+        task.wait()
+        preview:Destroy()
+        print("removed")
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 6);
+    let out = lines(&mut h);
+    assert!(has(&out, "removed"), "{out:?}");
+    assert!(!doc.dirty());
+}
+
+#[test]
+fn destroying_plugin_ui_keeps_the_place_saved() {
+    temp_data();
+    let mut doc = Document::new_place();
+    let mut h = PluginHost::default();
+    h.load(source("TransientUI", r#"
+        local info = DockWidgetPluginGuiInfo.new(Enum.InitialDockState.Left, true, true, 200, 200, 100, 100)
+        local widget = plugin:CreateDockWidgetPluginGui("Transient", info)
+        local frame = Instance.new("Frame", widget)
+        Instance.new("TextLabel", frame)
+        task.wait()
+        frame:Destroy()
+        print("removed")
+    "#)).unwrap();
+    frames(&mut h, &mut doc, 6);
+    let out = lines(&mut h);
+    assert!(has(&out, "removed"), "{out:?}");
+    assert!(!doc.dirty());
+}
+
+#[test]
 fn own_bookkeeping_keeps_the_place_saved() {
     temp_data();
     let mut doc = Document::new_place();
     let mut h = PluginHost::default();
+    let base_place_rev = doc.place_revision;
     h.load(source("Quiet", "local f = Instance.new('Folder') f.Parent = plugin print('ok')")).unwrap();
     frames(&mut h, &mut doc, 3);
     assert!(has(&lines(&mut h), "ok"));
     assert!(!doc.dirty(), "a plugin working on its own instances must not dirty the place");
+    assert_eq!(doc.place_revision, base_place_rev, "plugin bookkeeping must not bump place_revision");
+
+    // Even on an already-dirty document (such as a Team Create session after
+    // earlier synced edits), plugin ticks that only create/update/destroy
+    // orphan or plugin-owned instances must NOT bump `place_revision`.
+    let ws = doc.workspace().unwrap();
+    let _p = doc.insert(ws, InstanceBuilder::new("Part").with_name("SyncedEdit"));
+    assert!(doc.dirty());
+    let post_disconnect_rev = doc.place_revision;
+    h.load(source(
+        "OrphanBookkeeping",
+        r#"
+        local RS = game:GetService("RunService")
+        RS.Heartbeat:Connect(function()
+            local tmp = Instance.new("Folder")
+            tmp.Name = "Scratch"
+            tmp.Parent = nil
+            tmp:Destroy()
+        end)
+        "#,
+    ))
+    .unwrap();
+    frames(&mut h, &mut doc, 4);
+    assert_eq!(
+        doc.place_revision, post_disconnect_rev,
+        "orphan plugin bookkeeping on a dirty document must not bump place_revision"
+    );
 }
 
 #[test]
@@ -169,6 +237,9 @@ fn editor_edits_reach_plugins_as_signals() {
 fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
     temp_data();
     let mut doc = Document::new_place();
+    doc.insert(doc.workspace().unwrap(), InstanceBuilder::new("ModuleScript")
+        .with_name("PlaceModule")
+        .with_property("Source", "return _G.pluginInit == nil and shared.pluginInit == nil"));
     let mut h = PluginHost::default();
     let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
     let root = dom.root_ref();
@@ -176,9 +247,19 @@ fn modules_have_no_plugin_global_and_scripts_run_as_studio_picks() {
         root,
         InstanceBuilder::new("Script")
             .with_name("Main")
-            .with_property("Source", "print('main', typeof(require(script.Mod)))".to_string()),
+            .with_property("Source", r#"
+                _G.pluginInit = { value = 42 }
+                shared.pluginInit = true
+                assert(require(workspace.PlaceModule))
+                print('main', typeof(require(script.Mod)))
+            "#),
     );
-    dom.insert(main, InstanceBuilder::new("ModuleScript").with_name("Mod").with_property("Source", "print('mod plugin', plugin) printidentity('mod') return 1".to_string()));
+    dom.insert(main, InstanceBuilder::new("ModuleScript").with_name("Mod").with_property("Source", r#"
+        assert(shared.pluginInit and _G.pluginInit.value == 42)
+        print('mod plugin', plugin)
+        printidentity('mod')
+        return 1
+    "#));
     dom.insert(main, InstanceBuilder::new("Script").with_name("Nested").with_property("Source", "print('nested', typeof(plugin))".to_string()));
     dom.insert(main, InstanceBuilder::new("LocalScript").with_name("Loc").with_property("Source", "print('local')".to_string()));
     dom.insert(main, InstanceBuilder::new("Script").with_name("Off").with_property("Source", "print('off')".to_string()).with_property("Disabled", true));
@@ -1722,6 +1803,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
 
     let expected = [
         crate::anim_editor::host::PLUGIN_ID,
+        crate::bee_animate::host::PLUGIN_ID,
         crate::command_bar::PLUGIN_ID,
         builtin_suite::TOOLBOX_ID,
         builtin_suite::TERRAIN_EDITOR_ID,
@@ -1733,7 +1815,7 @@ fn all_nine_rust_builtin_suite_plugins_register_toggle_and_coordinate_with_choic
         builtin_suite::UI_EDITOR_ID,
     ];
     let registered: Vec<&str> = host.native().registered().map(|m| m.id).collect();
-    assert_eq!(registered.len(), expected.len(), "expected all 10 native Rust suite plugins");
+    assert_eq!(registered.len(), expected.len(), "expected all 11 native Rust suite plugins");
     for id in expected {
         assert!(host.native().has_factory(id), "missing factory for {id}");
     }
@@ -2453,4 +2535,119 @@ fn local_signed_rbxm_plugin_strips_hash_sign_and_loads_toolbar() {
     assert_eq!(group.buttons.len(), 1);
     assert_eq!(group.buttons[0].id, "OPEN");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn plugin_get_keyframe_sequence_and_save_selected_to_roblox_preserves_clip_bytes() {
+    use rustudio_core::assets::AssetRef;
+
+    let mut src = Document::new_place();
+    let root = src.dom.root_ref();
+    let kfs_ref = src.dom.insert(
+        root,
+        InstanceBuilder::new("KeyframeSequence")
+            .with_name("Runni")
+            .with_property("Loop", Variant::Bool(true))
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("KF0")
+                    .with_property("Time", Variant::Float32(0.0))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    ),
+            )
+            .with_child(
+                InstanceBuilder::new("Keyframe")
+                    .with_name("KF1")
+                    .with_property("Time", Variant::Float32(0.4))
+                    .with_child(
+                        InstanceBuilder::new("Pose")
+                            .with_name("Head")
+                            .with_property("Weight", Variant::Float32(1.0)),
+                    ),
+            ),
+    );
+    let encoded = src.encode(&[kfs_ref], false).expect("encode test kfs");
+
+    // Parallel test binaries must not remove each other's fixture.
+    let test_anim_id = 9_876_543_210_988 + u64::from(std::process::id());
+    let cache_file = rustudio_core::assets::cache_path(AssetRef {
+        id: test_anim_id,
+        version: None,
+    });
+    if let Some(parent) = cache_file.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&cache_file, &encoded).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(cache_file);
+
+    temp_data();
+    let _ = prompts::take_new();
+    let mut doc = Document::new_place();
+    let mut host = PluginHost::default();
+    let code = format!(
+        r#"
+local KSP = game:GetService("KeyframeSequenceProvider")
+local Selection = game:GetService("Selection")
+local kfs = KSP:GetKeyframeSequenceAsync("rbxassetid://{test_anim_id}")
+assert(kfs:IsA("KeyframeSequence") and #kfs:GetKeyframes() == 2, "expected 2 keyframes")
+kfs.Parent = workspace
+Selection:Set({{ kfs }})
+plugin:SaveSelectedToRoblox()
+-- Typical spoofer cleanup right after SaveSelectedToRoblox
+Selection:Set({{}})
+kfs:Destroy()
+"#
+    );
+    let id = host.load(source("AnimSpoofTest", &code)).unwrap();
+
+    // GetKeyframeSequenceAsync yields while the background asset worker decodes
+    // the fixture; advancing simulated frames without wall-clock waiting can
+    // outrun the worker on slower CI runners.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut save = None;
+    loop {
+        host.tick(&mut doc, 1.0 / 60.0, true, false);
+        let opened = prompts::take_new();
+        if let Some(found) = opened.into_iter().find_map(|(_pid, k)| match k {
+            prompts::PromptKind::SaveToRoblox { name, kind, bytes } => Some((name, kind, bytes)),
+            _ => None,
+        }) {
+            save = Some(found);
+            break;
+        }
+        let has_errors = host
+            .loaded()
+            .into_iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| !p.errors.is_empty());
+        if has_errors || std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let p = host.loaded().into_iter().find(|p| p.id == id).unwrap();
+    assert!(p.errors.is_empty(), "plugin errors: {:?}", p.errors);
+
+    let save = save.expect("expected SaveToRoblox prompt");
+    assert_eq!(save.0, "Runni");
+    assert_eq!(save.1, crate::save_to_roblox::SaveAssetKind::Animation);
+    assert!(!save.2.is_empty(), "snapshotted animation bytes must be non-empty");
+
+    let decoded = Document::decode(&save.2).expect("decode snapshotted animation rbxm");
+    let root_kids = decoded.root().children();
+    assert_eq!(root_kids.len(), 1);
+    let seq = decoded.get_by_ref(root_kids[0]).unwrap();
+    assert_eq!(seq.class.as_str(), "KeyframeSequence");
+    assert_eq!(seq.name, "Runni");
+    assert_eq!(seq.children().len(), 2, "both keyframes must survive upload snapshot");
 }

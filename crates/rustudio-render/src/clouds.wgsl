@@ -28,9 +28,6 @@ struct CloudsU {
 @group(3) @binding(7) var cl_dist_s: sampler;           // linear, repeat in x / z, clamped in height
 @group(3) @binding(8) var cl_in: texture_2d<f32>;       // the previous step's clouds
 @group(3) @binding(9) var cl_clamp: sampler;            // linear, clamped
-@group(3) @binding(10) var cl_scene: texture_2d<f32>;   // the scene before the clouds (CompFS blends over it)
-@group(3) @binding(11) var cl_depth: texture_depth_multisampled_2d;
-
 // CloudsWindFS's phase table (48 entries over (0.5 + 0.5 cos θ) × 46.5).
 const CL_PHASE = array<f32, 48>(15.717910, 12.894090, 7.719984, 5.107763, 3.957092, 3.128542, 2.467976, 1.940606, 1.519268, 1.172060, 0.906811, 0.696639, 0.530980, 0.403742, 0.304674, 0.230043, 0.172465, 0.128985, 0.096062, 0.072035, 0.054671, 0.041893, 0.032902, 0.026549, 0.022501, 0.020169, 0.018803, 0.018286, 0.018086, 0.022949, 0.028057, 0.033098, 0.033073, 0.036000, 0.051087, 0.108068, 0.172808, 0.207800, 0.132369, 0.111766, 0.110401, 0.105231, 0.104189, 0.108498, 0.127474, 0.207567, 0.319779, 0.467940);
 
@@ -51,7 +48,10 @@ struct ClOut {
 fn vs_clouds(@builtin(vertex_index) i: u32) -> ClOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     var o: ClOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    // Studio 0.750 CloudsComp*FS outputs this fixed reversed-Z depth.
+    // Set it on the fullscreen triangle so the hardware can test it early.
+    // The other cloud passes have no depth attachment.
+    o.pos = vec4<f32>(p * 2.0 - 1.0, CLOUD_COMPOSITE_DEPTH, 1.0);
     return o;
 }
 
@@ -65,13 +65,13 @@ fn cl_ray(px: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
 }
 
 /// Distances (km) along `dir` from the camera to the spheres of radius² `r2`
-/// about the planet's centre (971 km below y = 0): the far roots.
+/// about the planet's centre (971 km below y = 0, centered horizontally beneath
+/// the camera so clouds never hit the sphere horizon or NaN far from origin).
 fn cl_shell(dir: vec3<f32>, cam: vec3<f32>, r2: vec2<f32>) -> vec2<f32> {
-    var o = cam;
-    o.y = cam.y + 971.0;
+    let o = vec3<f32>(0.0, cam.y + 971.0, 0.0);
     let b = dot(dir, o);
     let b2 = 2.0 * b;
-    return (vec2<f32>(b * -2.0) + sqrt(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0)) * 0.5;
+    return (vec2<f32>(b * -2.0) + sqrt(max(vec2<f32>(b2 * b2) - (vec2<f32>(dot(o, o)) - r2) * 4.0, vec2<f32>(0.0)))) * 0.5;
 }
 
 const CL_LAYER: vec2<f32> = vec2<f32>(946729.0, 951600.25); // 973², 975.5²
@@ -307,13 +307,13 @@ fn fs_clouds_up(in: ClOut) -> @location(0) vec4<f32> {
     return c;
 }
 
-/// CloudsCompFS over the sky inside the main scene pass (before opaque,
-/// terrain, water, glass and transparent parts): alpha w², blended over the
-/// sky in Studio's stored form sqrt(c × Exposure), skipped below w 0.12.
+/// CloudsCompFS after sky and opaque geometry, before cutouts, water, glass
+/// and transparent parts. Alpha w², hardware
+/// alpha-blended in Studio's stored form sqrt(c × Exposure) over the already-drawn
+/// sky + stars + sun + moon, skipped below w 0.12.
 @fragment
 fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     let dir = cl_ray(in.pos.xy, cu.full.xy);
-    let px_ang = max(length(dpdx(dir)), length(dpdy(dir)));
     if (under_water()) {
         discard;
     }
@@ -325,12 +325,8 @@ fn fs_clouds_sky(in: ClOut) -> @location(0) vec4<f32> {
     if (!(c.w > 0.12)) {
         discard;
     }
-    var dst = sky_color_lod_k(dir, 0.0, sky_level(dir));
-    dst += night_stars(dir, px_ang);
     let e = g.params.y * 0.25;
     let ec = sqrt(clamp(c.rgb * e, vec3<f32>(0.0), vec3<f32>(1.0)));
     let a = c.w * c.w;
-    let ed = sqrt(clamp(dst * e, vec3<f32>(0.0), vec3<f32>(1.0)));
-    let o = ec * a + ed * (1.0 - a);
-    return vec4<f32>(o, 1.0);
+    return vec4<f32>(ec, a);
 }

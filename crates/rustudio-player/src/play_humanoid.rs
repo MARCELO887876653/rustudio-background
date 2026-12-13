@@ -70,6 +70,11 @@ pub(crate) struct HumDyn {
     roots_seen: Option<(Option<Xform>, Option<Xform>)>,
     /// Where a script put the root while the batch ran (`hum_script_moves`).
     script_root: Option<Xform>,
+    /// Whether a Neck joint connecting Torso/UpperTorso and Head was present
+    /// while `RequiresNeck` was true (for `Ev::NoNeck` death parity).
+    pub had_neck: bool,
+    /// Cached `(torso, head, joint)` for O(1) per-frame `RequiresNeck` check.
+    pub neck_joint: Option<(Ref, Ref, Ref)>,
 }
 
 /// Frames from a character part entering a Seat to the Humanoid being
@@ -84,7 +89,19 @@ impl Default for HumDyn {
     /// A new character is in the air (it spawns above its SpawnLocation).
     fn default() -> Self {
         let hum = Humanoid { state: State::Freefall, bal_p: rustudio_physics::humanoid::BAL_P_FREEFALL, ..Default::default() };
-        HumDyn { hum, had_floor: false, floor_part: None, transforms: HashMap::new(), seat_wait: None, seat_left: None, seat_by_weld: false, roots_seen: None, script_root: None }
+        HumDyn {
+            hum,
+            had_floor: false,
+            floor_part: None,
+            transforms: HashMap::new(),
+            seat_wait: None,
+            seat_left: None,
+            seat_by_weld: false,
+            roots_seen: None,
+            script_root: None,
+            had_neck: false,
+            neck_joint: None,
+        }
     }
 }
 
@@ -156,6 +173,144 @@ fn senses_ladder(s: State) -> bool {
     matches!(s, State::Running | State::Freefall | State::Climbing)
 }
 
+impl HumDyn {
+    /// The per-frame sensors, state machine and force controller shared by
+    /// live Play and Aurora prediction. No replication or gameplay events.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn drive(
+        &mut self,
+        physics: &mut Physics,
+        doc: &Document,
+        model: Ref,
+        root: Ref,
+        shape: rustudio_physics::physics::HumShape,
+        own: &HashSet<Ref>,
+        states_off: &HashSet<String>,
+        forced_req: Option<String>,
+        requires_neck: bool,
+        ladder_hit: &mut Option<Vec3>,
+        ladder_wait: &mut u8,
+        mut inp: FrameIn,
+    ) -> Option<(State, State)> {
+        let root_xf = Xform { pos: inp.root_pos, rot: inp.root_rot };
+        let rot = glam::Quat::from_mat3(&root_xf.rot);
+        let head_y = inp.scale;
+        let found_neck = if requires_neck {
+            rustudio_engine::runtime::domains::anim::find_neck_joint(doc, model, !shape.r6, self.neck_joint)
+        } else {
+            None
+        };
+        let has_neck = found_neck.is_some();
+        let no_neck = requires_neck && self.had_neck && !has_neck;
+        self.had_neck = has_neck;
+        self.neck_joint = found_neck;
+        // Sensors (Studio, per frame): the floor rays, the ladder.
+        let state = self.hum.state;
+        let sensors = rustudio_core::bench::scope("hum_sensors");
+        let floor: Option<(Floor, Option<Ref>)> = if senses_floor(state) {
+            physics.humanoid_floor(doc, model, root_xf.pos, rot, &shape, self.had_floor, own)
+        } else {
+            None
+        };
+        self.had_floor = floor.is_some();
+        self.floor_part = floor.and_then(|f| f.1);
+        if rustudio_physics::physics::hum_debug() {
+            eprintln!("HUMFRAME root={:.4},{:.4},{:.4} floor={:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, floor.map(|f| (f.0.y, f.0.normal, f.0.point)));
+        }
+        let facing = -root_xf.rot.z_axis;
+        let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
+        if !senses_ladder(state) {
+            *ladder_wait = 0;
+        } else if *ladder_wait > 0 {
+            *ladder_wait -= 1;
+        } else {
+            *ladder_hit = physics.ladder_normal_scaled(
+                doc,
+                root_xf.pos,
+                facing,
+                shape.hip + shape.root_size.y * 0.5,
+                (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y,
+                own,
+            );
+            *ladder_wait = ladder_interval(state);
+            if rustudio_physics::physics::hum_debug() && ladder_hit.is_some() {
+                eprintln!("HUMLADDER root={:.3},{:.3},{:.3} facing={:?} height={:.3} reach={:.3} -> {:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, facing, shape.hip + shape.root_size.y * 0.5, (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y, *ladder_hit);
+            }
+        }
+        let ladder = senses_ladder(state) && ladder_hit.is_some() && !states_off.contains("Climbing");
+        let (in_water, submerged) = if states_off.contains("Swimming") {
+            (false, false)
+        } else {
+            physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
+        };
+        drop(sensors);
+        inp.floor = floor.map(|f| f.0);
+        inp.ladder = ladder;
+        inp.in_water = in_water;
+        inp.submerged = submerged;
+        inp.no_neck = no_neck;
+        let controller = rustudio_core::bench::scope("hum_controller");
+        // A forced state (ChangeState) replaces this frame's transition.
+        // Dead too: Roblox queues any state for the state machine, whose
+        // next step enters it, and entering Dead is where the owner resets
+        // the character [verified: matches Roblox]. A game's reset button
+        // calls ChangeState(Dead).
+        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
+        let change = match forced {
+            Some(State::Dead) => Some((self.hum.state, State::Dead)),
+            Some(st) => {
+                // ChangeState swaps the state when it is called; the frame's
+                // step then runs on the new state (its update, Studio).
+                let forced = self.hum.force_state(st, &inp);
+                let o = self.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name()));
+                match (forced, o.changed) {
+                    (Some((from, _)), Some((_, to))) => Some((from, to)),
+                    (f, c) => f.or(c),
+                }
+            }
+            None => self.hum.frame_enabled(&inp, |s| !states_off.contains(s.enum_name())).changed,
+        };
+        drop(controller);
+        // The timestep arbiter answers for the state this
+        // frame ends up in and for this frame's targets (H..0x3c0,
+        // written by Studio before the state step). Measured in Studio:
+        // the frame PlatformStand begins falls 10·g·h² in 4 ticks (a level-2
+        // pair: 12·g·h²), a take-off frame's ticks are single ones, and a
+        // 180° turn (target 8π > 17 rad/s) is at level 1 from its first tick
+        // (probe T3_turn180_cap10: yaw −1.5283 after 16 ticks; level 2 for
+        // that frame gives −1.5675).
+        let level = match physics.humanoid_body(model) {
+            Some(b) => self.hum.level(
+                &b,
+                physics.floor_static(self.floor_part),
+                physics.humanoid_touching_moving(model),
+                inp.camera_relative.is_some() && inp.auto_rotate,
+            ),
+            None => 1,
+        };
+        let ceiling = self.hum.state == State::Jumping && {
+            let head = doc.find_named(model, "Head").and_then(|h| rustudio_render::scene::vec3_of(doc.prop(h, "Size"))).map(|v| v.y);
+            physics.jump_ceiling(root_xf.pos, rot, shape.root_size, head, own)
+        };
+        let step = StepIn {
+            floor: floor.map(|f| f.0),
+            full_hip: inp.full_hip,
+            cos_max_slope: inp.cos_max_slope,
+            ladder,
+            jump_velocity: inp.jump_velocity,
+            accel_scale: 1.0,
+            ceiling,
+        };
+        let state_after = self.hum.state;
+        let ctl = HumCtl { hum: self.hum.clone(), step, floor_part: self.floor_part, hrp: root, last: Default::default(), level };
+        physics.set_humanoid_ctl(model, Some(ctl));
+        // Freefall's contact friction rule: Head and RootPart.
+        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
+        physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
+        change
+    }
+}
+
 impl Game {
     /// The Lua side of the frame before the world steps (Studio's order):
     /// PreAnimation, then (after stepHumanoid, `hum_pre`) the Animator,
@@ -177,8 +332,10 @@ impl Game {
             } else {
                 if !fixed {
                     rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                    rt.dispatch();
                 }
                 rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                rt.dispatch();
                 rt.fire(rs, "PreSimulation", vec![d.clone()]);
             }
             rt.dispatch();
@@ -203,8 +360,10 @@ impl Game {
                 } else {
                     if !fixed {
                         rt.queue_frame_hook(rs, "PreAnimation", dt as f64);
+                        rt.dispatch();
                     }
                     rt.fire(rs, "Stepped", vec![Value::Number(time), d.clone()]);
+                    rt.dispatch();
                     rt.fire(rs, "PreSimulation", vec![d.clone()]);
                 }
                 rt.dispatch();
@@ -266,10 +425,12 @@ impl Game {
         // values). Callers clear movers once per frame
         // (`clear_client_movers`) when stepping multiple clients.
         if let (Some(cd), Some(mc)) = (s.other_doc.as_ref(), model_c) {
-            let mut owned = rustudio_engine::runtime::domains::world::part::player_owned_roots_of(self.doc.id, s.player);
+            let grouped = s.server.as_mut().and_then(|x| x.world.as_mut())
+                .map(|w| w.network_owners.mover_roots(s.player, cd, &s.map)).unwrap_or_default();
+            let mut owned = Vec::new();
             owned.extend(s.character.as_ref().and_then(|c| c.seat));
             owned.extend(s.physics.owned().iter().copied());
-            s.physics.add_owned_movers(cd, &s.map.s2c, &s.map.c2s, &owned);
+            s.physics.add_grouped_movers(cd, &s.map.s2c, &s.map.c2s, &grouped, &owned);
             s.physics.owned_joint_edits(&self.doc, cd, &s.map.s2c, &s.map.c2s);
             s.physics.set_client_movers(cd, &s.map.c2s, mc);
         }
@@ -688,7 +849,13 @@ impl Game {
         // The client's Humanoid values (it owns the character).
         let speed = self.owned_humanoid_f32(humanoid, "WalkSpeed", mech::WALK_SPEED);
         let use_power = matches!(self.owned_humanoid_prop(humanoid, "UseJumpPower"), Some(Variant::Bool(true)));
-        let gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
+        let server_gravity = self.play.as_ref().map(|s| s.physics.gravity).unwrap_or(mech::GRAVITY);
+        let client_gravity = self.play.as_ref()
+            .filter(|s| !s.authority.server)
+            .and_then(|s| s.other_doc.as_ref())
+            .and_then(|cd| cd.workspace().and_then(|w| rustudio_render::scene::f32_of(cd.prop(w, "Gravity"))))
+            .filter(|g| g.is_finite());
+        let gravity = client_gravity.unwrap_or(server_gravity);
         // GetJumpVelocity.
         let jump_velocity = if use_power {
             self.owned_humanoid_f32(humanoid, "JumpPower", mech::JUMP_POWER)
@@ -699,7 +866,7 @@ impl Game {
         };
         let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
         let (move_dir, auto_rotate) = self.client_move_request(humanoid);
-        let (target, jump_req, at) = self
+        let (target, mut jump_req, at) = self
             .play
             .as_mut()
             .map(|s| {
@@ -710,6 +877,18 @@ impl Game {
                 )
             })
             .unwrap_or((None, false, Vec3::ZERO));
+        // Under Server Authority, `Humanoid.Jump` is a boolean property driven
+        // on the server (Studio 0.750: `RBX::Humanoid::setJumpInternal` at
+        //; PlayerModule's `ControlModule:ProcessInputs` runs in
+        // `BindToAnimation` before `stepHumanoid` and writes
+        // `humanoid.Jump = jumpTrigger or false`). If `Humanoid.Jump` on the
+        // authoritative server Document was overwritten to `false` before
+        // `hum_pre`, clear the latched jump request.
+        if self.play.as_ref().is_some_and(|s| s.authority.server)
+            && matches!(self.doc.prop(humanoid, "Jump"), Some(Variant::Bool(false)))
+        {
+            jump_req = false;
+        }
         // The client's Humanoid Jump goes to the server (JumpReplicate) with
         // each set: this step's request stands for it (`replicate_owner_props`).
         if let Some(ch) = self.play.as_mut().and_then(|s| s.character.as_mut()) {
@@ -796,13 +975,23 @@ impl Game {
                 .unwrap_or_else(|| rustudio_core::collision_groups::DEFAULT.to_string());
             s.physics.char_group = g;
         }
-        let own: HashSet<Ref> = self
+        let mut own: HashSet<Ref> = self
             .doc
             .dom
             .descendants_of(model)
             .filter(|i| doc::is_a(&i.class, "BasePart"))
             .map(|i| i.referent())
             .collect();
+        if let Some(s) = self.play.as_ref().filter(|s| !s.authority.server) {
+            if let (Some(cd), Some(&cm)) = (s.other_doc.as_ref(), s.map.s2c.get(&model)) {
+                for i in cd.dom.descendants_of(cm) {
+                    let cr = i.referent();
+                    if doc::is_a(&i.class, "BasePart") && !s.map.c2s.contains_key(&cr) {
+                        own.insert(cr);
+                    }
+                }
+            }
+        }
         // The ladder reach scales with the character Model's scale
         // (Studio: Humanoid = its parent, a Model:), not
         // with the head. Studio 0.747, default R15 (Head.Size.Y 1.182): a
@@ -819,6 +1008,8 @@ impl Game {
         let (root_xf, root_v, root_w, shape) = {
             let s = self.play.as_mut().expect("playing");
             s.physics.sync_gravity(&self.doc);
+            let grav_override = client_gravity.filter(|&g| (g - s.physics.gravity).abs() > 1e-4);
+            s.physics.set_humanoid_gravity(model, grav_override);
             let ch = s.character.as_mut().expect("character");
             let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return out };
             (root_xf, root_v, root_w, ch.shape)
@@ -899,12 +1090,17 @@ impl Game {
                 let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
                 s.physics.humanoid_air_friction(model, &air_parts, false);
             }
+            self.sync_client_controller_manager(model);
             if out.limbs_off {
                 self.hum_state_collide(model, state_after);
             }
             self.hum_sync_collide(model);
             return out;
         }
+        let requires_neck = !matches!(
+            self.owned_humanoid_prop(humanoid, "RequiresNeck"),
+            Some(Variant::Bool(false))
+        );
         let s = self.play.as_mut().expect("playing");
         let doc = &self.doc;
         let ch = s.character.as_mut().expect("character");
@@ -912,46 +1108,6 @@ impl Game {
         if let Some(c) = s.physics.humanoid_ctl(model) {
             hd.hum = c.hum.clone();
         }
-        // Sensors (Studio, per frame): the floor rays, the ladder.
-        let state = hd.hum.state;
-        let sensors = rustudio_core::bench::scope("hum_sensors");
-        let floor: Option<(Floor, Option<Ref>)> = if senses_floor(state) {
-            s.physics.humanoid_floor(doc, model, root_xf.pos, rot, &shape, hd.had_floor, &own)
-        } else {
-            None
-        };
-        hd.had_floor = floor.is_some();
-        hd.floor_part = floor.and_then(|f| f.1);
-        if rustudio_physics::physics::hum_debug() {
-            eprintln!("HUMFRAME root={:.4},{:.4},{:.4} floor={:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, floor.map(|f| (f.0.y, f.0.normal, f.0.point)));
-        }
-        let facing = -root_xf.rot.z_axis;
-        let facing = Vec3::new(facing.x, 0.0, facing.z).normalize_or(Vec3::NEG_Z);
-        if !senses_ladder(state) {
-            ch.ladder_wait = 0;
-        } else if ch.ladder_wait > 0 {
-            ch.ladder_wait -= 1;
-        } else {
-            ch.ladder = s.physics.ladder_normal_scaled(
-                doc,
-                root_xf.pos,
-                facing,
-                shape.hip + shape.root_size.y * 0.5,
-                (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y,
-                &own,
-            );
-            ch.ladder_wait = ladder_interval(state);
-            if rustudio_physics::physics::hum_debug() && ch.ladder.is_some() {
-                eprintln!("HUMLADDER root={:.3},{:.3},{:.3} facing={:?} height={:.3} reach={:.3} -> {:?}", root_xf.pos.x, root_xf.pos.y, root_xf.pos.z, facing, shape.hip + shape.root_size.y * 0.5, (if shape.r6 { mech::CLIMB_REACH } else { mech::CLIMB_REACH_R15 }) * head_y, ch.ladder);
-            }
-        }
-        let ladder = senses_ladder(state) && ch.ladder.is_some() && !states_off.contains("Climbing");
-        let (in_water, submerged) = if states_off.contains("Swimming") {
-            (false, false)
-        } else {
-            s.physics.humanoid_water_state(root_xf.pos, root_xf.rot, shape.root_size)
-        };
-        drop(sensors);
         // The full hip: ½ root.Size.Y, R6's longer leg, HipHeight.
         let full_hip = shape.root_size.y * 0.5 + legs + hip_height;
         let inp = FrameIn {
@@ -968,76 +1124,29 @@ impl Game {
             platform_stand: platform,
             dead: health <= 0.0,
             anchored,
-            floor: floor.map(|f| f.0),
+            floor: None,
             full_hip,
             cos_max_slope: max_slope.to_radians().cos(),
-            ladder,
-            in_water,
-            submerged,
+            ladder: false,
+            in_water: false,
+            submerged: false,
             scale: head_y,
             root_rot: root_xf.rot,
             root_pos: root_xf.pos,
             root_v,
             root_w,
             torso_up: Some(root_xf.rot.y_axis),
+            no_neck: false,
         };
         out.active_input = !anchored && health > 0.0 && (mag > 0.0 || jump_req);
-        let controller = rustudio_core::bench::scope("hum_controller");
-        // A forced state (ChangeState) replaces this frame's transition.
-        // Dead too: Roblox queues any state for the state machine, whose
-        // next step enters it, and entering Dead is where the owner resets
-        // the character [verified: matches Roblox]. A game's reset button
-        // calls ChangeState(Dead).
-        let forced = forced_req.filter(|n| !states_off.contains(n)).and_then(|n| State::from_name(&n));
-        let change = match forced {
-            Some(State::Dead) => Some((hd.hum.state, State::Dead)),
-            Some(st) => {
-                // ChangeState swaps the state when it is called; the frame's
-                // step then runs on the new state (its update, Studio).
-                let forced = hd.hum.force_state(st, &inp);
-                let o = hd.hum.frame(&inp);
-                match (forced, o.changed) {
-                    (Some((from, _)), Some((_, to))) => Some((from, to)),
-                    (f, c) => f.or(c),
-                }
-            }
-            None => {
-                // A state a script disabled (SetStateEnabled false) is never entered.
-                let before = hd.hum.clone();
-                let o = hd.hum.frame(&inp);
-                match o.changed {
-                    Some((_, to)) if states_off.contains(to.enum_name()) => {
-                        hd.hum = before;
-                        hd.hum.timer -= dt;
-                        hd.hum.air += dt;
-                        None
-                    }
-                    c => c,
-                }
-            }
-        };
-        drop(controller);
+        let change = hd.drive(
+            &mut s.physics, doc, model, root, shape, &own, &states_off, forced_req,
+            requires_neck, &mut ch.ladder, &mut ch.ladder_wait, inp,
+        );
         out.state_change = change;
         if change.is_some() {
             out.limbs_off = true;
         }
-        // The timestep arbiter answers for the state this
-        // frame ends up in and for this frame's targets (H..0x3c0,
-        // written by Studio before the state step). Measured in Studio:
-        // the frame PlatformStand begins falls 10·g·h² in 4 ticks (a level-2
-        // pair: 12·g·h²), a take-off frame's ticks are single ones, and a
-        // 180° turn (target 8π > 17 rad/s) is at level 1 from its first tick
-        // (probe T3_turn180_cap10: yaw −1.5283 after 16 ticks; level 2 for
-        // that frame gives −1.5675).
-        let level = match s.physics.humanoid_body(model) {
-            Some(b) => hd.hum.level(
-                &b,
-                s.physics.floor_static(hd.floor_part),
-                s.physics.humanoid_touching_moving(model),
-                camera_relative.is_some() && auto_rotate,
-            ),
-            None => 1,
-        };
         if let Some((_, to)) = change {
             ch.state = to;
             ch.ladder_wait = 0;
@@ -1074,25 +1183,7 @@ impl Game {
                 }
             }
         }
-        let ceiling = hd.hum.state == State::Jumping && {
-            let head = doc.find_named(model, "Head").and_then(|h| rustudio_render::scene::vec3_of(doc.prop(h, "Size"))).map(|v| v.y);
-            s.physics.jump_ceiling(root_xf.pos, rot, shape.root_size, head, &own)
-        };
-        let step = StepIn {
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: inp.cos_max_slope,
-            ladder,
-            jump_velocity,
-            accel_scale: 1.0,
-            ceiling,
-        };
         let state_after = hd.hum.state;
-        let ctl = HumCtl { hum: hd.hum.clone(), step, floor_part: hd.floor_part, hrp: root, last: Default::default(), level };
-        s.physics.set_humanoid_ctl(model, Some(ctl));
-        // Freefall's contact friction rule: Head and RootPart.
-        let air_parts: Vec<Ref> = [doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        s.physics.humanoid_air_friction(model, &air_parts, state_after == State::Freefall);
         // Sitting is a weld into the seat's assembly; so is a weld to a loose
         // part whose assembly the character joins (`weld_hold`).
         s.physics.seat_humanoid(model, hold);
@@ -1122,6 +1213,36 @@ impl Game {
         }
         if out.limbs_off {
             self.hum_state_collide(model, state_after);
+        }
+        // Live Ragdoll / Physics limb articulation: split the character into
+        // articulated dynamic limb bodies (with synthetic spherical joints for
+        // Ragdoll on Motor6D rigs) and re-couple on exit.
+        let want_art = matches!(state_after, State::Ragdoll | State::Physics);
+        let is_art = self.play.as_ref().is_some_and(|s| s.physics.is_humanoid_articulated(model));
+        if want_art {
+            let ragdoll_synth = state_after == State::Ragdoll;
+            if let Some(s) = self.play.as_mut() {
+                let _ = s.physics.set_humanoid_articulated(&mut self.doc, model, root, true, ragdoll_synth);
+            }
+        } else if is_art {
+            if let Some(s) = self.play.as_mut() {
+                let recoupled = s.physics.set_humanoid_articulated(&mut self.doc, model, root, false, false);
+                if let Some((rxf, v_avg)) = recoupled {
+                    let parts: Vec<(Ref, Xform)> = self
+                        .doc
+                        .dom
+                        .descendants_of(model)
+                        .filter(|i| doc::is_a(&i.class, "BasePart"))
+                        .filter_map(|i| {
+                            let r = i.referent();
+                            rustudio_render::scene::xform_of(&self.doc, r).map(|x| (r, x))
+                        })
+                        .collect();
+                    s.physics.add_humanoid(&self.doc, model, root, &parts);
+                    s.physics.teleport_humanoid(model, &rxf);
+                    s.physics.set_velocity(root, v_avg);
+                }
+            }
         }
         self.hum_sync_collide(model);
         out
@@ -1293,270 +1414,65 @@ impl Game {
         }
     }
 
-    /// Applies `ControllerManager` + `ActiveController` (`GroundController`,
-    /// `AirController`, `ClimbController`, `SwimController`) to the character's
-    /// physics body when `Humanoid.EvaluateStateMachine == false`. Called in
-    /// `hum_pre` and again right after `BindToSimulation` in fixed simulation.
-    pub(super) fn hum_apply_controller_manager(&mut self, dt: f32) {
-        let Some((humanoid, model, root)) = self
-            .play
-            .as_ref()
-            .and_then(|s| s.character.as_ref())
-            .map(|c| (c.humanoid, c.model, c.rig.root))
-        else {
-            return;
-        };
-        if [model, root, humanoid].iter().any(|r| self.doc.dom.get_by_ref(*r).is_none()) {
+    /// Mirrors client-authored `ControllerManager` and active controller properties
+    /// onto the physics document when the owning client drives the character
+    /// (`!server_auth`), so `Physics::controller_forces()` is the single 240 Hz
+    /// source of truth with zero double-simulation.
+    fn sync_client_controller_manager(&mut self, model: Ref) {
+        if self.server_authority() {
             return;
         }
-        if !self.owner_has_character(model) || self.evaluate_state_machine(humanoid) {
-            return;
-        }
-        let server_auth = self.server_authority();
-        let seated = self.play.as_ref().and_then(|s| s.character.as_ref()).is_some_and(|c| c.seat.is_some());
-        let anchored = self
-            .play
-            .as_ref()
-            .is_some_and(|s| Self::root_anchored(&self.doc, s, root, !seated));
-        if anchored || seated {
-            if let Some(s) = self.play.as_mut() {
-                s.physics.set_humanoid_ctl(model, None);
-            }
-            return;
-        }
-        // Resolve the authoritative ControllerManager (server doc in Server
-        // Authority, else owning client doc falling back to server doc).
-        struct CmSnap {
-            ctrl_class: String,
-            base_move: f32,
-            base_turn: f32,
-            moving_dir: Vec3,
-            facing_dir: Vec3,
-            move_factor: f32,
-            turn_factor: f32,
-            ground_offset: f32,
-            ground_search_dist: f32,
-            air_impulse: Vec3,
-            ctrl_ref_server: Option<Ref>,
-            ctrl_ref_client: Option<Ref>,
-        }
-        let read_cm = |d: &Document, m: Ref, hip_fallback: f32| -> Option<(CmSnap, Ref)> {
-            let cm = d.dom.descendants_of(m).find(|i| i.class == "ControllerManager")?.referent();
-            let root_part = match d.prop(cm, "RootPart") {
-                Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => r,
-                _ => return None,
-            };
-            if !d.is_ancestor(m, root_part) && root_part != m {
-                return None;
-            }
-            let ctrl = match d.prop(cm, "ActiveController") {
-                Some(Variant::Ref(r)) if r.is_some() && d.exists(r) => r,
-                _ => return None,
-            };
-            let ctrl_class = d.class_of(ctrl)?.to_string();
-            let base_move = rustudio_render::scene::f32_of(d.prop(cm, "BaseMoveSpeed")).unwrap_or(mech::WALK_SPEED);
-            let base_turn = rustudio_render::scene::f32_of(d.prop(cm, "BaseTurnSpeed")).unwrap_or(8.0);
-            let moving_dir = rustudio_render::scene::vec3_of(d.prop(cm, "MovingDirection")).unwrap_or(Vec3::ZERO);
-            let facing_dir = rustudio_render::scene::vec3_of(d.prop(cm, "FacingDirection")).unwrap_or(Vec3::ZERO);
-            let move_factor = rustudio_render::scene::f32_of(d.prop(ctrl, "MoveSpeedFactor")).unwrap_or(1.0);
-            let turn_factor = rustudio_render::scene::f32_of(d.prop(ctrl, "TurnSpeedFactor")).unwrap_or(1.0);
-            let ground_offset = rustudio_render::scene::f32_of(d.prop(ctrl, "GroundOffset")).unwrap_or(hip_fallback);
-            let ground_search_dist = match d.prop(cm, "GroundSensor") {
-                Some(Variant::Ref(sr)) if sr.is_some() => {
-                    rustudio_render::scene::f32_of(d.prop(sr, "SearchDistance")).unwrap_or(0.0)
-                }
-                _ => 0.0,
-            };
-            let air_impulse = if ctrl_class == "AirController" {
-                rustudio_render::scene::vec3_of(d.prop(ctrl, "LinearImpulse")).unwrap_or(Vec3::ZERO)
-            } else {
-                Vec3::ZERO
-            };
-            Some((
-                CmSnap {
-                    ctrl_class,
-                    base_move,
-                    base_turn,
-                    moving_dir,
-                    facing_dir,
-                    move_factor,
-                    turn_factor,
-                    ground_offset,
-                    ground_search_dist,
-                    air_impulse,
-                    ctrl_ref_server: None,
-                    ctrl_ref_client: None,
-                },
-                ctrl,
-            ))
-        };
-        let hip_height = self.owned_humanoid_f32(humanoid, "HipHeight", 0.0);
-        let max_slope = self.owned_humanoid_f32(humanoid, "MaxSlopeAngle", mech::MAX_SLOPE_DEG);
-        let scale = rustudio_render::scene::f32_of(self.doc.prop(model, "Scale")).unwrap_or(1.0);
-        let cm_snap = if !server_auth {
-            let client_cm = self.play.as_ref().and_then(|s| {
-                let cd = s.other_doc.as_ref()?;
-                let cm_model = *s.map.s2c.get(&model)?;
-                let (mut snap, ctrl_c) = read_cm(cd, cm_model, hip_height)?;
-                snap.ctrl_ref_client = Some(ctrl_c);
-                snap.ctrl_ref_server = s.map.c2s.get(&ctrl_c).copied();
-                Some(snap)
-            });
-            client_cm.or_else(|| {
-                let (mut snap, ctrl_s) = read_cm(&self.doc, model, hip_height)?;
-                snap.ctrl_ref_server = Some(ctrl_s);
-                Some(snap)
-            })
-        } else {
-            read_cm(&self.doc, model, hip_height).map(|(mut snap, ctrl_s)| {
-                snap.ctrl_ref_server = Some(ctrl_s);
-                snap
-            })
-        };
-        let Some(snap) = cm_snap else {
-            if let Some(s) = self.play.as_mut() {
-                s.physics.set_humanoid_ctl(model, None);
-            }
-            return;
-        };
-        let own: HashSet<Ref> = self
-            .doc
-            .dom
-            .descendants_of(model)
-            .filter(|i| doc::is_a(&i.class, "BasePart"))
-            .map(|i| i.referent())
-            .collect();
-        let air_parts: Vec<Ref> = [self.doc.find_named(model, "Head"), Some(root)].into_iter().flatten().collect();
-        let zero_v3 = Variant::Vector3(rbx_dom_weak::types::Vector3::new(0.0, 0.0, 0.0));
-        if snap.air_impulse.length_squared() > 1e-8 {
-            if let Some(cr) = snap.ctrl_ref_server {
-                if let Some(inst) = self.doc.dom.get_by_ref_mut(cr) {
-                    inst.properties.insert(ustr("LinearImpulse"), zero_v3.clone());
-                }
-                self.doc.mark_prop(cr, ustr("LinearImpulse"));
-            }
-            if let Some(s) = self.play.as_mut() {
-                if let (Some(cr), Some(cd)) = (snap.ctrl_ref_client, s.other_doc.as_mut()) {
-                    if let Some(inst) = cd.dom.get_by_ref_mut(cr) {
-                        inst.properties.insert(ustr("LinearImpulse"), zero_v3);
-                    }
-                    cd.mark_prop(cr, ustr("LinearImpulse"));
-                }
-            }
-        }
-        let s = self.play.as_mut().expect("playing");
-        let Some((root_xf, root_v, root_w)) = s.physics.humanoid_root(model) else { return };
-        if snap.air_impulse.length_squared() > 1e-8 {
-            if let Some(mass) = s.physics.humanoid_mass(model).filter(|m| *m > 1e-6) {
-                s.physics.set_velocity(root, root_v + snap.air_impulse / mass);
-            }
-        }
-        let ch = s.character.as_mut().expect("character");
-        let shape = ch.shape;
-        let rot = glam::Quat::from_mat3(&root_xf.rot);
-        let mut hd = std::mem::take(&mut ch.dynamic);
-        if let Some(c) = s.physics.humanoid_ctl(model) {
-            hd.hum = c.hum.clone();
-        }
-        let state = match snap.ctrl_class.as_str() {
-            "GroundController" => State::Running,
-            "AirController" => State::Freefall,
-            "ClimbController" => State::Climbing,
-            "SwimController" => State::Swimming,
-            _ => {
-                ch.dynamic = hd;
-                s.physics.set_humanoid_ctl(model, None);
+        let updates: Vec<(Ref, &'static str, Variant)> = {
+            let Some(s) = self.play.as_ref() else { return };
+            let Some(cd) = s.other_doc.as_ref() else { return };
+            let Some(&cm_model) = s.map.s2c.get(&model) else { return };
+            let Some(cm_c) = cd.dom.descendants_of(cm_model).find(|i| i.class == "ControllerManager").map(|i| i.referent()) else {
                 return;
+            };
+            let Some(&cm_s) = s.map.c2s.get(&cm_c) else { return };
+            let mut ops: Vec<(Ref, &'static str, Variant)> = Vec::new();
+            for prop in ["BaseMoveSpeed", "BaseTurnSpeed", "MovingDirection", "FacingDirection", "UpDirection"] {
+                if let Some(v) = cd.prop(cm_c, prop) {
+                    ops.push((cm_s, prop, v));
+                }
             }
-        };
-        let floor: Option<(Floor, Option<Ref>)> = if state == State::Running {
-            if snap.ground_search_dist > 0.0 {
-                s.physics.humanoid_floor_with_len(
-                    &self.doc,
-                    model,
-                    root_xf.pos,
-                    rot,
-                    &shape,
-                    snap.ground_search_dist,
-                    hd.had_floor,
-                    &own,
-                )
-            } else {
-                s.physics.humanoid_floor(&self.doc, model, root_xf.pos, rot, &shape, hd.had_floor, &own)
+            for ref_prop in ["ActiveController", "RootPart", "GroundSensor", "ClimbSensor"] {
+                if let Some(Variant::Ref(cr)) = cd.prop(cm_c, ref_prop) {
+                    if let Some(&sr) = s.map.c2s.get(&cr) {
+                        ops.push((cm_s, ref_prop, Variant::Ref(sr)));
+                    } else if cr.is_none() {
+                        ops.push((cm_s, ref_prop, Variant::Ref(Ref::none())));
+                    }
+                }
             }
-        } else {
-            None
+            if let Some(Variant::Ref(ac_c)) = cd.prop(cm_c, "ActiveController") {
+                if let Some(&ac_s) = s.map.c2s.get(&ac_c) {
+                    for prop in [
+                        "GroundOffset", "AccelerationTime", "DecelerationTime", "BalanceMaxTorque",
+                        "BalanceSpeed", "Friction", "FrictionWeight", "MoveSpeedFactor", "TurnSpeedFactor",
+                        "StandForce", "StandSpeed", "RigidityEnabled", "BalanceRigidityEnabled",
+                        "LinearImpulse", "VectorForce", "MaintainAngularMomentum", "MaintainLinearMomentum",
+                        "MoveMaxForce", "TurnMaxTorque", "PitchMaxTorque", "PitchSpeedFactor",
+                        "RollMaxTorque", "RollSpeedFactor",
+                    ] {
+                        if let Some(v) = cd.prop(ac_c, prop) {
+                            ops.push((ac_s, prop, v));
+                        }
+                    }
+                }
+            }
+            ops
         };
-        hd.had_floor = floor.is_some();
-        hd.floor_part = floor.and_then(|f| f.1);
-        let full_hip = shape.root_size.y * 0.5 + snap.ground_offset;
-        let max_turn = (snap.base_turn * snap.turn_factor).max(0.0);
-        let facing_flat = Vec3::new(snap.facing_dir.x, 0.0, snap.facing_dir.z);
-        let w_target_y = if facing_flat.length_squared() > 1e-6 && max_turn > 0.0 {
-            let want = rustudio_physics::humanoid::yaw_of_look(facing_flat);
-            let root_yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
-            let err = rustudio_physics::humanoid::wrap(want - root_yaw);
-            (err * rustudio_physics::humanoid::TURN_GAIN).clamp(-max_turn, max_turn)
-        } else {
-            0.0
-        };
-        let speed = (snap.base_move * snap.move_factor).max(0.0);
-        let v_target = if state == State::Swimming {
-            let mag = snap.moving_dir.length().min(1.0);
-            if mag > 1e-6 { snap.moving_dir.normalize() * (speed * mag) } else { Vec3::ZERO }
-        } else {
-            let mv = Vec3::new(snap.moving_dir.x, 0.0, snap.moving_dir.z);
-            let mag = mv.length().min(1.0);
-            if mag > 1e-6 { mv.normalize() * (speed * mag) } else { Vec3::ZERO }
-        };
-        let inp = FrameIn {
-            dt,
-            move_dir: snap.moving_dir,
-            move_mag: snap.moving_dir.length().min(1.0),
-            walk_speed: speed,
-            auto_rotate: false,
-            camera_relative: None,
-            jump: false,
-            jump_velocity: 0.0,
-            sit: false,
-            has_seat: false,
-            platform_stand: false,
-            dead: false,
-            anchored: false,
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: max_slope.to_radians().cos(),
-            ladder: state == State::Climbing,
-            in_water: state == State::Swimming,
-            submerged: false,
-            scale,
-            root_rot: root_xf.rot,
-            root_pos: root_xf.pos,
-            root_v,
-            root_w,
-            torso_up: Some(root_xf.rot.y_axis),
-        };
-        hd.hum.configure_controller(state, v_target, w_target_y, &inp);
-        let step = StepIn {
-            floor: floor.map(|f| f.0),
-            full_hip,
-            cos_max_slope: inp.cos_max_slope,
-            ladder: state == State::Climbing,
-            jump_velocity: 0.0,
-            accel_scale: 1.0,
-            ceiling: false,
-        };
-        let ctl = HumCtl {
-            hum: hd.hum.clone(),
-            step,
-            floor_part: hd.floor_part,
-            hrp: root,
-            last: Default::default(),
-            level: 1,
-        };
-        s.physics.set_humanoid_ctl(model, Some(ctl));
-        s.physics.humanoid_air_friction(model, &air_parts, state == State::Freefall);
-        ch.dynamic = hd;
+        for (r, prop, val) in updates {
+            let key = ustr(prop);
+            let same = self.doc.prop_key(r, key).as_ref() == Some(&val);
+            if !same {
+                if let Some(inst) = self.doc.dom.get_by_ref_mut(r) {
+                    inst.properties.insert(key, val);
+                }
+                self.doc.mark_prop(r, key);
+            }
+        }
     }
 
     /// On a state change the Humanoid sets its limbs' CanCollide according to
@@ -1618,6 +1534,21 @@ impl Game {
                 Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
                 _ => rustudio_core::collision_groups::DEFAULT,
             }));
+        }
+        if let (Some(cd), Some(&cm)) = (client, s.map.s2c.get(&model)) {
+            let key = ustr("CollisionGroup");
+            for i in cd.dom.descendants_of(cm) {
+                let cr = i.referent();
+                if !doc::is_a(&i.class, "BasePart") || s.map.c2s.contains_key(&cr) {
+                    continue;
+                }
+                collide.insert(cr, !matches!(cd.prop(cr, "CanCollide"), Some(Variant::Bool(false))));
+                let g = i.properties.get(&key);
+                groups.push((cr, match g {
+                    Some(Variant::String(g)) if !g.is_empty() => g.as_str(),
+                    _ => rustudio_core::collision_groups::DEFAULT,
+                }));
+            }
         }
         s.physics.sync_humanoid_collide(model, &collide);
         s.physics.sync_humanoid_groups(model, groups);
@@ -1730,6 +1661,109 @@ impl Game {
         Some((other, cf_mul(&cf_mul(&at, &frame), &to_root)))
     }
 
+    /// Client-only `BasePart`s under the owning client's character model that
+    /// are rigidly welded to the character (e.g. a custom gravity sphere collider
+    /// welded to `HumanoidRootPart`), returned as `(client_ref, local_xform_from_root)`.
+    fn client_extra_parts(
+        s: &PlaySession,
+        model: Ref,
+        root: Ref,
+        base_local: &HashMap<Ref, Xform>,
+    ) -> Vec<(Ref, Xform)> {
+        use rustudio_engine::ltypes::{cf_inv, cf_mul};
+        if s.authority.server {
+            return Vec::new();
+        }
+        let Some(cd) = s.other_doc.as_ref() else { return Vec::new() };
+        let (Some(&cm), Some(&croot)) = (s.map.s2c.get(&model), s.map.s2c.get(&root)) else {
+            return Vec::new();
+        };
+        if !cd.exists(cm) || !cd.exists(croot) {
+            return Vec::new();
+        }
+        let mut client_parts_order: Vec<Ref> = Vec::new();
+        let mut client_parts: HashSet<Ref> = HashSet::new();
+        let mut joints: Vec<(Ref, bool)> = Vec::new();
+        for i in cd.dom.descendants_of(cm) {
+            let r = i.referent();
+            if doc::is_a(&i.class, "BasePart") {
+                if !s.map.c2s.contains_key(&r) && client_parts.insert(r) {
+                    client_parts_order.push(r);
+                }
+            } else if matches!(i.class.as_str(), "Weld" | "Snap" | "ManualWeld" | "Motor6D") {
+                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                    joints.push((r, false));
+                }
+            } else if i.class.as_str() == "WeldConstraint" {
+                if !matches!(cd.prop(r, "Enabled"), Some(Variant::Bool(false))) {
+                    joints.push((r, true));
+                }
+            }
+        }
+        if client_parts.is_empty() || joints.is_empty() {
+            return Vec::new();
+        }
+        let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
+        let mut placed: HashMap<Ref, Xform> = HashMap::with_capacity(base_local.len() + client_parts.len() + 1);
+        placed.insert(croot, ident);
+        for (&sr, &xf) in base_local {
+            if let Some(&cr) = s.map.s2c.get(&sr) {
+                placed.insert(cr, xf);
+            }
+        }
+        let ref_of = |r: Ref, k: &str| match cd.prop(r, k) {
+            Some(Variant::Ref(p)) if p.is_some() => Some(p),
+            _ => None,
+        };
+        let cf_of = |r: Ref, k: &str| match cd.prop(r, k) {
+            Some(Variant::CFrame(c)) => Xform::from_cframe(&c),
+            _ => ident,
+        };
+        loop {
+            let mut progress = false;
+            for &(j, is_constraint) in &joints {
+                let (Some(p0), Some(p1)) = (ref_of(j, "Part0"), ref_of(j, "Part1")) else { continue };
+                let has0 = placed.contains_key(&p0);
+                let has1 = placed.contains_key(&p1);
+                if has0 == has1 {
+                    continue;
+                }
+                let target = if has0 { p1 } else { p0 };
+                if !client_parts.contains(&target) {
+                    continue;
+                }
+                let rel = if is_constraint {
+                    let (Some(x0), Some(x1)) = (
+                        rustudio_render::scene::xform_of(cd, p0),
+                        rustudio_render::scene::xform_of(cd, p1),
+                    ) else {
+                        continue;
+                    };
+                    cf_mul(&cf_inv(&x0), &x1)
+                } else {
+                    let c0 = cf_of(j, "C0");
+                    let c1 = cf_of(j, "C1");
+                    let tr = if cd.class_of(j).as_deref() == Some("Motor6D") { cf_of(j, "Transform") } else { ident };
+                    cf_mul(&cf_mul(&c0, &tr), &cf_inv(&c1))
+                };
+                let xf = if has0 {
+                    cf_mul(&placed[&p0], &rel)
+                } else {
+                    cf_mul(&placed[&p1], &cf_inv(&rel))
+                };
+                placed.insert(target, xf);
+                progress = true;
+            }
+            if !progress {
+                break;
+            }
+        }
+        client_parts_order
+            .into_iter()
+            .filter_map(|cr| placed.get(&cr).map(|&xf| (cr, xf)))
+            .collect()
+    }
+
     /// Builds the character's body when it has none (spawn, a rebuilt world).
     fn ensure_hum_body(&mut self, model: Ref, root: Ref) {
         let mut seen = 0usize;
@@ -1820,11 +1854,26 @@ impl Game {
                 }
             }
         }
+        let base_local: HashMap<Ref, Xform> = {
+            use rustudio_engine::ltypes::{cf_inv, cf_mul};
+            let inv = parts.iter().find(|(r, _)| *r == root).map(|(_, x)| cf_inv(x));
+            match inv {
+                Some(inv) => parts.iter().map(|&(r, x)| (r, cf_mul(&inv, &x))).collect(),
+                None => HashMap::new(),
+            }
+        };
+        let extra_parts = Self::client_extra_parts(s, model, root, &base_local);
+        let client_doc_ref = s.other_doc.as_ref().filter(|_| !s.authority.server);
+        let overlay = client_doc_ref.map(|cd| rustudio_physics::physics::hum_body::ClientHumOverlay {
+            doc: cd,
+            s2c: &s.map.s2c,
+            extra_parts: &extra_parts,
+        });
         if s.physics.has_humanoid(model) {
-            s.physics.refresh_humanoid(&self.doc, model, root, &parts);
+            s.physics.refresh_humanoid_with_client(&self.doc, model, root, &parts, overlay.as_ref());
             return;
         }
-        s.physics.add_humanoid(&self.doc, model, root, &parts);
+        s.physics.add_humanoid_with_client(&self.doc, model, root, &parts, overlay.as_ref());
         if let Some(ch) = s.character.as_mut() {
             ch.last_root = rustudio_render::scene::xform_of(&self.doc, root);
         }
@@ -1897,6 +1946,13 @@ impl Game {
     /// After the Animator and Stepped: the colliders follow the animated
     /// pose (no sweep, no velocity: SPEC §1.4).
     pub(super) fn hum_pose(&mut self) {
+        if let Some(s) = self.play.as_ref() {
+            if let Some(ch) = s.character.as_ref() {
+                if s.physics.is_humanoid_articulated(ch.model) {
+                    return;
+                }
+            }
+        }
         let transforms = self.joint_transforms();
         let ident = Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY };
         // The equipped tool's parts ride the hand (the RightGrip weld): their
@@ -1911,7 +1967,15 @@ impl Game {
             rest.extend(self.tool_pose(&rest));
             (local.into_iter().collect::<HashMap<Ref, Xform>>(), rest.into_iter().collect::<HashMap<Ref, Xform>>())
         };
+        let (mut local, mut rest) = (local, rest);
         let Some(s) = self.play.as_mut() else { return };
+        let Some((model, root)) = s.character.as_ref().map(|c| (c.model, c.rig.root)) else { return };
+        let extra_local = Self::client_extra_parts(s, model, root, &local);
+        if !extra_local.is_empty() {
+            local.extend(extra_local);
+            let extra_rest = Self::client_extra_parts(s, model, root, &rest);
+            rest.extend(extra_rest);
+        }
         let Some(ch) = s.character.as_mut() else { return };
         s.physics.set_humanoid_pose(ch.model, &local, &rest);
         ch.dynamic.transforms = transforms;
@@ -1942,7 +2006,8 @@ impl Game {
             s.physics.teleport_humanoid(model, &xf);
             root_xf = xf;
         }
-        let pose = ch.rig.solve(root_xf, &ch.dynamic.transforms);
+        let articulated = s.physics.is_humanoid_articulated(model);
+        let pose = if articulated { Vec::new() } else { ch.rig.solve(root_xf, &ch.dynamic.transforms) };
         ch.last_root = Some(root_xf);
         ch.body.pos = root_xf.pos - Vec3::Y * ch.root_lift;
         ch.yaw = rustudio_physics::humanoid::yaw_of_look(-root_xf.rot.z_axis);
@@ -1970,17 +2035,19 @@ impl Game {
         }
         out.touches = Some(s.physics.humanoid_touching(model));
         let fell = root_xf.pos.y < s.physics.fallen_height;
-        let mut pose = pose;
-        pose.extend(self.tool_pose(&pose));
-        let client_tool = self.client_tool_pose(&pose);
-        if let Some(s) = self.play.as_mut() {
-            s.write_client_pose(&pose);
-            s.write_pose_to_other_clients(&pose);
-            if let Some(cdoc) = s.other_doc.as_mut() {
-                rig::write_pose(cdoc, &client_tool, None);
+        if !articulated {
+            let mut pose = pose;
+            pose.extend(self.tool_pose(&pose));
+            let client_tool = self.client_tool_pose(&pose);
+            if let Some(s) = self.play.as_mut() {
+                s.write_client_pose(&pose);
+                s.write_pose_to_other_clients(&pose);
+                if let Some(cdoc) = s.other_doc.as_mut() {
+                    rig::write_pose(cdoc, &client_tool, None);
+                }
             }
+            rig::write_pose(&mut self.doc, &pose, None);
         }
-        rig::write_pose(&mut self.doc, &pose, None);
         let humanoid = out.humanoid;
         if let Some(m) = out.floor_changed {
             let v = Variant::Enum(rbx_dom_weak::types::Enum::from_u32(m));
@@ -2808,6 +2875,25 @@ mod script_moves_player_character_tests {
             None
         );
         tick(&mut game, &ctx, 120);
+        // Both sides display the owner's pose, but the idle animation can
+        // be at different times in their Animators. Hold just the shoulder
+        // at the same angle after animation so this tests the joint edit.
+        for side in [Side::Client, Side::Server] {
+            assert_eq!(
+                game.run_luau(side, r#"
+                    local players = game:GetService("Players")
+                    local ch = (players.LocalPlayer or players:GetPlayers()[1]).Character
+                    local j = ch:FindFirstChild("RightShoulder", true)
+                    assert(j, "no RightShoulder")
+                    local frame = j:IsA("Motor6D") and j.C0 or j.Attachment0.CFrame
+                    j:SetAttribute("BeforeShift", frame.Position)
+                    game:GetService("RunService").PreSimulation:Connect(function()
+                        j.Transform = CFrame.Angles(0.25, 0, 0)
+                    end)
+                "#),
+                None
+            );
+        }
         assert_eq!(
             game.run_luau(Side::Server, r#"
                 local ch = game:GetService("Players"):GetPlayers()[1].Character
@@ -2831,6 +2917,8 @@ mod script_moves_player_character_tests {
             else
                 p0, p1, f0, f1 = j.Attachment0.Parent, j.Attachment1.Parent, j.Attachment0.CFrame, j.Attachment1.CFrame
             end
+            local shift = f0.Position - j:GetAttribute("BeforeShift")
+            assert((shift - Vector3.yAxis).Magnitude < 0.001, "shoulder did not move one stud up")
             local want = p0.CFrame * f0 * j.Transform * f1:Inverse()
             local off = (want.Position - p1.Position).Magnitude
             assert(off < 0.15, string.format("RightUpperArm %.3f studs off its moved shoulder", off))
@@ -3283,6 +3371,128 @@ mod script_moves_player_character_tests {
                 assert(ch.HumanoidRootPart.CFrame.UpVector.Y > 0.95, "should be upright on shore")
                 local arm = ch:FindFirstChild("LeftUpperArm") or ch:FindFirstChild("Left Arm")
                 assert(arm and not arm.CanCollide, "limbs should return to CanCollide=false after leaving Swimming")
+            "#),
+            None
+        );
+    }
+
+    /// A client-created `Massless` sphere welded below `HumanoidRootPart` (used by
+    /// custom gravity controllers while `Humanoid.PlatformStand = true`) must
+    /// participate in the local character's physics body so the character stands
+    /// at its full hip+sphere height instead of sinking its torso into the floor.
+    #[test]
+    fn client_welded_sphere_supports_platform_stand_character() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 40);
+
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local floor = Instance.new("Part")
+                floor.Anchored = true
+                floor.Size = Vector3.new(30, 2, 30)
+                floor.CFrame = CFrame.new(500, 100, 0)
+                floor.Parent = workspace
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 2);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                hum.PlatformStand = true
+                hum.AutoRotate = false
+
+                local model = Instance.new("Model")
+                model.Name = "GravityCollider"
+                local sphere = Instance.new("Part")
+                sphere.Name = "Sphere"
+                sphere.Shape = Enum.PartType.Ball
+                sphere.Size = Vector3.new(2, 2, 2)
+                sphere.Massless = true
+                sphere.CanCollide = true
+                sphere.CustomPhysicalProperties = PhysicalProperties.new(0.7, 0, 0, 100, 100)
+                sphere.CFrame = hrp.CFrame * CFrame.new(0, -2.05, 0)
+                sphere.Parent = model
+
+                local weld = Instance.new("Weld")
+                weld.C0 = CFrame.new(0, -2.05, 0)
+                weld.Part0 = hrp
+                weld.Part1 = sphere
+                weld.Parent = sphere
+                model.Parent = ch
+
+                local att = Instance.new("Attachment")
+                att.Parent = hrp
+                local ao = Instance.new("AlignOrientation")
+                ao.Attachment0 = att
+                ao.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                ao.MaxTorque = math.huge
+                ao.MaxAngularVelocity = math.huge
+                ao.Responsiveness = 200
+                ao.CFrame = CFrame.identity
+                ao.Parent = hrp
+
+                hrp.CFrame = CFrame.new(500, 107, 0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            "#),
+            None
+        );
+        tick(&mut game, &ctx, 60);
+
+        // Floor top is at Y = 101.0; sphere bottom is 3.05 studs below HRP (offset -2.05 - radius 1.0).
+        // Without the client-created sphere collider, HRP sinks down to Y ~ 102.0..102.4.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                local hum = ch:FindFirstChildOfClass("Humanoid")
+                local sph = ch.GravityCollider.Sphere
+                assert(hrp.Position.Y > 103.7 and hrp.Position.Y < 104.4,
+                    string.format("expected HRP supported by client welded sphere near Y=104.05, got y=%.3f vy=%.2f st=%s anchored=%s sph_y=%.3f",
+                        hrp.Position.Y, hrp.AssemblyLinearVelocity.Y, hum:GetState().Name, tostring(hrp.Anchored), sph.Position.Y))
+            "#),
+            None
+        );
+    }
+
+    /// A client LocalScript writing `workspace.Gravity` (e.g. client-side SpaceZone
+    /// / low-gravity managers) must govern the local character's fall acceleration
+    /// even while the server's `workspace.Gravity` stays at 196.2.
+    #[test]
+    fn client_workspace_gravity_governs_local_character() {
+        let mut game = Game::new(None);
+        game.start_play_joined();
+        assert!(game.is_playing());
+        let ctx = egui::Context::default();
+        tick(&mut game, &ctx, 30);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                workspace.Gravity = 20
+                local ch = game.Players.LocalPlayer.Character
+                local hrp = ch.HumanoidRootPart
+                hrp.CFrame = CFrame.new(0, 200, 0)
+                hrp.AssemblyLinearVelocity = Vector3.zero
+            "#),
+            None
+        );
+        // After 0.5 s (30 frames at 60 Hz):
+        // - Under client gravity 20: vy ~ -10 studs/s, drop ~ 2.5 studs (Y ~ 197.5).
+        // - Under server gravity 196.2: vy ~ -98 studs/s, drop ~ 24.5 studs (Y ~ 175.5).
+        tick(&mut game, &ctx, 30);
+
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local hrp = game.Players.LocalPlayer.Character.HumanoidRootPart
+                local vy = hrp.AssemblyLinearVelocity.Y
+                assert(vy > -20 and vy < -4, string.format("expected low-gravity vy near -10, got %.2f", vy))
+                assert(hrp.Position.Y > 192, string.format("expected low-gravity drop near 2.5 studs, got Y=%.2f", hrp.Position.Y))
             "#),
             None
         );
