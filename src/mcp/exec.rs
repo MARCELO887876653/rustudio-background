@@ -1200,22 +1200,13 @@ impl Editor {
         let dom = rustudio_core::asset_import::import_local_bytes(
             &verified.filename, &bytes, verified.path.parent(), target
         )?;
-        let count = dom.descendants().count();
-        let scripts = dom.descendants().filter(|i|
-            rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).count();
+        let (count, scripts) = super::staged_import::instance_counts(&dom);
         if count == 0 {
             return Err("O arquivo não contém instâncias importáveis.".into());
         }
         #[cfg(target_os = "android")]
         if self.app_suspended {
-            if count > super::staged_import::MAX_INSTANCES {
-                return Err("A importação em segundo plano permite no máximo 2.048 instâncias.".into());
-            }
-            if scripts > 0 || dom.descendants().any(|i|
-                !super::staged_import::visual_class_allowed(i.class.as_str()))
-            {
-                return Err("Importação em segundo plano aceita somente classes visuais/áudio aprovadas, sem scripts.".into());
-            }
+            super::staged_import::validate_visual_dom(&dom)?;
         }
         if scripts > 0 && !self.app_suspended && !flag(a, "allow_scripts", false) {
             return Err(format!("O arquivo contém {scripts} scripts. Revise e use allow_scripts=true somente se confiar no arquivo."));
@@ -1286,16 +1277,9 @@ impl Editor {
         };
         let dom = rustudio_core::doc::Document::decode(&bytes)
             .map_err(|e| format!("{}: {e}", file.display()))?;
-        let count = dom.descendants().count();
-        let scripts = dom.descendants().filter(|i|
-            rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).count();
+        let (count, scripts) = super::staged_import::instance_counts(&dom);
         if staged_background {
-            if count == 0 || count > super::staged_import::MAX_INSTANCES {
-                return Err("Invalid staged model: instance count is outside the allowed range.".into());
-            }
-            if scripts > 0 || dom.descendants().any(|i| !super::staged_import::visual_class_allowed(i.class.as_str())) {
-                return Err("Invalid staged model: only approved visual instances are permitted.".into());
-            }
+            super::staged_import::validate_visual_dom(&dom)?;
         }
         if flag(a, "dry_run", false) {
             return Ok(ToolResult::json(&json!({"dry_run":true,"instances":count,
