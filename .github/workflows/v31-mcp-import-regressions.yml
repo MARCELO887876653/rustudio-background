@@ -1,0 +1,54 @@
+name: RuStudio V31 focused MCP import regressions
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [v23-play-control]
+    paths:
+      - '.github/workflows/v31-mcp-import-regressions.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/mcp/file_transfer.rs'
+      - 'src/mcp/staged_import.rs'
+      - 'src/mcp/server.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustudio-v31-mcp-import-regressions
+  cancel-in-progress: false
+
+jobs:
+  focused-mcp-import-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: v23-play-control
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Run real MCP chunk transfer unit tests
+        run: cargo test --locked --lib mcp::file_transfer::tests -- --nocapture
+
+      - name: Run staged RBXMX import tests, including 8 MiB fixture
+        run: cargo test --locked --lib mcp::staged_import::tests -- --nocapture
+
+      - name: Run MCP HTTP transport tests, including 256 KiB base64 request
+        run: cargo test --locked --lib mcp::server::tests -- --nocapture
