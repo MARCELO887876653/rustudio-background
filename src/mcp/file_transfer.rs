@@ -482,7 +482,7 @@ mod tests {
             .windows(closing.len())
             .position(|w| w == closing)
             .unwrap();
-        let target = 2 * 1024 * 1024;
+        let target: usize = 2 * 1024 * 1024;
         let padding = target.saturating_sub(original.len() + 7);
         let mut bytes = Vec::with_capacity(original.len() + padding + 7);
         bytes.extend_from_slice(&original[..at]);
@@ -514,7 +514,7 @@ mod tests {
             rustudio_core::asset_import::TargetKind::Workspace,
         )
         .expect("transferred RBXMX imports");
-        assert!(!imported.descendants().is_empty());
+        assert!(imported.descendants().next().is_some());
         mark_imported(&root, &started.id).unwrap();
         assert!(complete_info(&root, &started.id)
             .unwrap_err()
