@@ -92,7 +92,6 @@ impl SessionGrant {
             && ctx.play_document_id.is_none();
 
         if self.revoked
-            || (require_background_environment && !ctx.eligible())
             || self.document_id != ctx.document_id
             || self.team_create_ids != ctx.team_create_ids
             || (self.play_document_id != ctx.play_document_id
@@ -102,6 +101,13 @@ impl SessionGrant {
             || self.permissions != ctx.permissions
         {
             self.revoke();
+            return false;
+        }
+        // A lock/unlock or foreground-service startup race is temporary.
+        // Deny this background call, but keep the grant so it can recover when
+        // Android reports the environment ready again. Identity changes above
+        // still revoke immediately.
+        if require_background_environment && !ctx.eligible() {
             return false;
         }
         if starting_authorized_play {
@@ -465,6 +471,20 @@ mod tests {
             ctx.play_document_id = None;
             assert!(grant.validate(&ctx));
         }
+    }
+
+    #[test]
+    fn transient_background_readiness_loss_does_not_revoke_runtime_grant() {
+        let mut ctx = context();
+        let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
+
+        // Android can briefly report the service/screen readiness as absent.
+        ctx.unlocked = false;
+        assert!(!grant.validate_if_suspended(&ctx, true));
+
+        // Once the same approved project is ready again, the same grant works.
+        ctx.unlocked = true;
+        assert!(grant.validate_if_suspended(&ctx, true));
     }
 
     #[test]
