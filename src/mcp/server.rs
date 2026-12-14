@@ -469,7 +469,7 @@ mod tests {
         let list = rpc(json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" })).response.unwrap();
         assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "run_luau"));
         for name in ["file_transfer_begin", "file_transfer_chunk", "file_transfer_finish", "import_uploaded_file"] {
-            assert!(super::tools::find(name).is_some(), "missing {name}");
+            assert!(crate::mcp::tools::find(name).is_some(), "missing {name}");
         }
         let call = rpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_tree", "arguments": { "path": "Workspace" } } })).response.unwrap();
         assert_eq!(call["id"], 3);
