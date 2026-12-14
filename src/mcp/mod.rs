@@ -343,6 +343,10 @@ pub struct Mcp {
     #[cfg(target_os = "android")]
     background_grant: Option<background_session::SessionGrant>,
     #[cfg(target_os = "android")]
+    background_approval: Option<background_session::PersistentApproval>,
+    #[cfg(target_os = "android")]
+    background_approval_error: Option<String>,
+    #[cfg(target_os = "android")]
     background_permissions: background_session::BackgroundPermissions,
     #[cfg(target_os = "android")]
     remote_view: Option<remote_view::Frame>,
@@ -393,6 +397,10 @@ impl Default for Mcp {
             #[cfg(target_os = "android")]
             background_grant: None,
             #[cfg(target_os = "android")]
+            background_approval: None,
+            #[cfg(target_os = "android")]
+            background_approval_error: None,
+            #[cfg(target_os = "android")]
             background_permissions: background_session::BackgroundPermissions::default(),
             #[cfg(target_os = "android")]
             remote_view: None,
@@ -434,7 +442,7 @@ impl Mcp {
         self.started = true;
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let file = if keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
+            let file = if cfg!(target_os = "android") || keep || std::env::var_os("RUSTUDIO_MCP_SETTINGS").is_some() { settings::path() } else { None };
             self.settings = McpSettings::load(file.as_deref());
             // A token made now is kept, so the snippet stays valid.
             if let Some(f) = &file {
@@ -472,6 +480,8 @@ impl Mcp {
                     self.settings.token = t;
                 }
             }
+            #[cfg(target_os = "android")]
+            self.load_background_approval();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -548,6 +558,36 @@ impl Mcp {
             return true;
         }
         false
+    }
+
+    #[cfg(target_os = "android")]
+    fn background_approval_path(&self) -> Option<PathBuf> {
+        self.settings_file.as_ref().map(|p| p.with_extension("background.json"))
+    }
+
+    #[cfg(target_os = "android")]
+    fn load_background_approval(&mut self) {
+        use sha2::{Digest, Sha256};
+        let Some(path) = self.background_approval_path() else { return };
+        match background_session::PersistentApproval::load(&path) {
+            Ok(Some(approval)) if approval.token_matches(Sha256::digest(self.settings.token.as_bytes()).into())
+                && self.settings.require_token && self.settings.token.len() >= 16 => {
+                self.background_permissions = approval.permissions();
+                self.background_approval = Some(approval);
+            }
+            Ok(Some(_)) => {
+                // Rotated credential: do not restore the old approval.
+                self.background_approval_error = background_session::PersistentApproval::store(&path, None).err();
+            }
+            Ok(None) => {}
+            Err(e) => self.background_approval_error = Some(format!("Autorização não carregada: {e}")),
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn persist_background_approval(&mut self, approval: Option<&background_session::PersistentApproval>) -> Result<(), String> {
+        let path = self.background_approval_path().ok_or("Armazenamento privado da autorização indisponível")?;
+        background_session::PersistentApproval::store(&path, approval)
     }
 
     /// Saves the settings (when this run keeps them).
@@ -714,7 +754,7 @@ impl Mcp {
 
     fn stop_server(&mut self) {
         #[cfg(target_os = "android")]
-        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.cached_preview = None; }
+        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.background_play_active = false; self.cached_preview = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
@@ -827,38 +867,112 @@ impl crate::app::Editor {
             service_available: self.mcp.settings.enabled
                 && rustudio_core::rustudio_settings::performance_value("background") != "pause",
             // The transport independently authenticates each request.
-            authenticated: self.mcp.settings.require_token && !self.mcp.settings.token.is_empty(),
+            authenticated: self.mcp.settings.require_token && self.mcp.settings.token.len() >= 16,
             permissions: self.mcp.background_permissions,
         }
     }
 
     #[cfg(target_os = "android")]
-    fn background_grant_valid(&mut self) -> bool {
-        if self.mcp.background_grant.is_none() { return false; }
-        let context = self.background_context();
-        let valid = self.mcp.background_grant.as_mut().is_some_and(|g| g.validate_if_suspended(&context, self.app_suspended));
-        if !valid {
-            self.mcp.background_grant = None;
-            self.mcp.remote_view = None;
-            self.mcp.background_play_keys.clear();
-            self.mcp.background_play_active = false;
-            if let Some(play) = self.game.play.as_mut() {
-                play.game.input.chat.clear();
+    fn background_project_scope(&self, context: &background_session::LocalContext) -> Option<background_session::ProjectScope> {
+        use background_session::ProjectScope;
+        if self.start.visible || self.place_loading() { return None; }
+        if let Some((universe, place)) = context.team_create_ids {
+            if universe != 0 && place != 0 {
+                return Some(ProjectScope::TeamCreate { universe, place });
             }
-            self.mcp.cached_preview = None;
-            if self.app_suspended {
-                self.harness.run.input.actions.clear();
+            return None;
+        }
+        if !context.local_document { return None; }
+        let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+        let path = std::fs::canonicalize(edit_doc.path.as_ref()?).ok()?;
+        if !path.is_file() { return None; }
+        Some(ProjectScope::LocalFile(path))
+    }
+
+    #[cfg(target_os = "android")]
+    fn clear_background_runtime(&mut self) {
+        self.mcp.background_grant = None;
+        self.mcp.remote_view = None;
+        self.mcp.background_play_keys.clear();
+        self.mcp.background_play_active = false;
+        if let Some(play) = self.game.play.as_mut() {
+            play.game.input.chat.clear();
+        }
+        self.mcp.cached_preview = None;
+        self.harness.run.input.actions.clear();
+    }
+
+    #[cfg(target_os = "android")]
+    fn revoke_background_session(&mut self) {
+        self.mcp.background_approval = None;
+        self.clear_background_runtime();
+        if let Err(e) = self.mcp.persist_background_approval(None) {
+            // Try removing the record if atomic replacement failed. If neither
+            // succeeds, explicitly report that durable revocation is not verified.
+            let removed = self.mcp.background_approval_path().is_some_and(|p| {
+                match std::fs::remove_file(p) {
+                    Ok(()) => true,
+                    Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+                }
+            });
+            if !removed {
+                self.mcp.background_approval_error = Some(format!("Revogada nesta sessão, mas não foi possível apagar a autorização salva: {e}"));
+                self.warn("Falha ao persistir revogação. Não reinicie o app até resolver o armazenamento.".to_string());
+                return;
             }
         }
-        valid
+        self.mcp.background_approval_error = None;
+    }
+
+    #[cfg(target_os = "android")]
+    fn background_grant_valid(&mut self) -> bool {
+        let context = self.background_context();
+        let Some(approval) = self.mcp.background_approval.as_ref() else {
+            if self.mcp.background_grant.is_some() { self.clear_background_runtime(); }
+            return false;
+        };
+        if !context.authenticated || !approval.token_matches(context.token_digest) {
+            self.revoke_background_session();
+            return false;
+        }
+        let scope = self.background_project_scope(&context);
+        if !approval.matches(scope.as_ref(), &context) || !context.service_available {
+            if self.mcp.background_grant.is_some() { self.clear_background_runtime(); }
+            return false;
+        }
+        if let Some(g) = self.mcp.background_grant.as_mut() {
+            if g.validate_if_suspended(&context, self.app_suspended) {
+                return true;
+            }
+            // Reject this call, release transient input; the saved approval
+            // can restore only when the exact project and environment are ready.
+            self.clear_background_runtime();
+            return false;
+        }
+        self.mcp.background_grant = self.mcp.background_approval.as_ref()
+            .and_then(|a| a.restore(scope.as_ref(), &context));
+        self.mcp.background_grant.is_some()
     }
 
     #[cfg(target_os = "android")]
     fn approve_background_session(&mut self) {
-        if !self.app_suspended {
-            self.mcp.background_grant =
-                background_session::SessionGrant::authorize_local(&self.background_context());
+        if self.app_suspended { return; }
+        let context = self.background_context();
+        let Some(scope) = self.background_project_scope(&context) else {
+            self.warn("Salve o projeto local antes de autorizar permanentemente, ou entre no Team Create autorizado.".to_string());
+            return;
+        };
+        let Some(approval) = background_session::PersistentApproval::authorize_local(scope, &context) else {
+            self.warn("Ative MCP com token, Keep-Alive e as permissões do projeto antes de autorizar.".to_string());
+            return;
+        };
+        if let Err(e) = self.mcp.persist_background_approval(Some(&approval)) {
+            self.mcp.background_approval_error = Some(format!("Não foi possível salvar a autorização: {e}"));
+            return;
         }
+        self.mcp.background_approval_error = None;
+        self.mcp.background_grant = background_session::SessionGrant::authorize_local(&context);
+        self.mcp.background_approval = Some(approval);
     }
 
     /// The MCP server's frame: settings, listening, calls, pending work.

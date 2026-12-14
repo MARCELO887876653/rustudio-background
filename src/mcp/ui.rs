@@ -917,75 +917,77 @@ impl Editor {
 
         #[cfg(target_os = "android")]
         {
-            section_heading(ui, "Background Session");
-            ui.label("Approve a local place or a currently joined Team Create place. Team Create approval is separate and bound to the exact universe/place; shared edits still require the Live tool group. Joining/leaving places, recovery/checkpoints and draft discard remain foreground-only. Playtest start, movement, pointer/tap/drag, GUI/chat, Explorer selection/Move tool, client/server Luau and 3D preview keep separate opt-ins. Changing any option revokes approval. No automatic expiry; stops on lock, place/session change, Play Stop, service stop or revocation.");
-            let mut permission_changed = false;
-            permission_changed |= ui.checkbox(
+            section_heading(ui, "Background Session — permanente");
+            ui.label("Autorize uma vez para o projeto salvo ou Team Create atual. A aprovação permanece após Play/Stop, suspensão e reinício. O acesso pausa com aparelho bloqueado, serviço indisponível ou outro projeto aberto; volta apenas no projeto autorizado com o mesmo token. Para alterar as opções abaixo, revogue e autorize novamente. As permissões dos grupos MCP continuam independentes.");
+            let approved = self.mcp.background_approval.is_some();
+            ui.add_enabled_ui(!approved, |ui| {
+            ui.checkbox(
                 &mut self.mcp.background_permissions.private_checkpoint,
                 "Private checkpoints (create/list; SHA-256 verified)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.staged_visual_import,
                 "MCP file transfer/import (MCP-Imports; up to 32 MiB in background; visual-only)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.experimental_remote_preview,
                 "Experimental remote preview / Explorer row selection (30-second frame)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_input_authorized,
                 "Local Playtest movement keys (WASD / arrows / Space)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_pointer_authorized,
                 "Local Playtest viewport pointer, wheel, normalized clicks/taps and drags",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_gui_authorized,
                 "Local Playtest GUI, tool, hotbar and chat interaction (targeted clicks/text/chat)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_editor_authorized,
                 "Local Playtest Explorer selection and Move tool (Play session only; discarded on Stop)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_start_authorized,
                 "Local Playtest start in background (one client; mode Play only)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.local_play_luau_authorized,
                 "Local Playtest client/server Luau execution (16 KiB per call; max 30 seconds)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.live_team_create_authorized,
                 "Team Create background access (current joined place only; shared writes still require Live group)",
-            ).changed();
-            permission_changed |= ui.checkbox(
+            );
+            ui.checkbox(
                 &mut self.mcp.background_permissions.private_recovery_export,
                 "Private recovery export (MCP-Recovered; dead local Place files only)",
-            ).changed();
+            );
+            });
             ui.label(format!("Import folder: {}", rustudio_core::paths::home().join("MCP-Imports").display()));
-            if permission_changed {
-                self.mcp.background_grant = None;
-                self.mcp.remote_view = None;
-                self.mcp.background_play_keys.clear();
-                self.mcp.background_play_active = false;
-                self.mcp.cached_preview = None;
-                self.harness.run.input.actions.clear();
-            }
-            if self.mcp.background_grant.is_some() {
-                if secondary_small_btn(ui, "Revoke Background Session", touch_sized).clicked() {
-                    self.mcp.background_grant = None;
-                    self.mcp.remote_view = None;
-                    self.mcp.background_play_keys.clear();
-                    self.mcp.background_play_active = false;
-                    self.mcp.cached_preview = None;
-                    self.harness.run.input.actions.clear();
+            if let Some(approval) = self.mcp.background_approval.as_ref() {
+                let label = approval.label();
+                ui.label(format!("LIGADA — projeto: {label}"));
+                ui.label(if self.mcp.background_grant.is_some() {
+                    "Acesso ativo"
+                } else {
+                    "Acesso pausado — aguardando o projeto e as condições autorizadas"
+                });
+                if secondary_small_btn(ui, "Desligar / revogar autorização permanente", touch_sized).clicked() {
+                    self.revoke_background_session();
                 }
-            } else if secondary_small_btn(ui, "Approve Local Background Session", touch_sized).clicked() {
-                self.approve_background_session();
-                if self.mcp.background_grant.is_none() {
-                    self.warn("Open a local place / local Playtest, or join the intended Team Create place and enable its separate opt-in; also enable authenticated MCP and Keep-Alive.".to_string());
+            } else {
+                ui.label("DESLIGADA — acesso em segundo plano não autorizado");
+                if secondary_small_btn(ui, "Ligar autorização permanente", touch_sized).clicked() {
+                    self.approve_background_session();
+                }
+            }
+            if let Some(error) = &self.mcp.background_approval_error {
+                warning_banner(ui, error);
+                if secondary_small_btn(ui, "Tentar apagar autorização salva", touch_sized).clicked() {
+                    self.revoke_background_session();
                 }
             }
             ui.add_space(12.0);

@@ -1,7 +1,11 @@
-//! In-memory, explicitly approved Android local-project session.
+//! Explicitly approved Android background session, with a durable project-bound approval.
 //! Request authentication and tool permissions remain independent.
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BackgroundPermissions {
     pub private_checkpoint: bool,
     pub staged_visual_import: bool,
@@ -56,10 +60,6 @@ impl LocalContext {
 pub struct SessionGrant {
     document_id: u64,
     play_document_id: Option<u64>,
-    /// The one explicitly authorized background Play session has been consumed.
-    /// Returning to the same Edit document keeps the grant; another Play needs
-    /// a fresh foreground approval.
-    play_session_consumed: bool,
     team_create_ids: Option<(u64, u64)>,
     token_digest: [u8; 32],
     permissions: BackgroundPermissions,
@@ -67,13 +67,12 @@ pub struct SessionGrant {
 }
 
 impl SessionGrant {
-    /// Call ONLY on explicit approval in the local foreground permission UI.
-    /// Never call from MCP requests, persisted settings or relay reconnects.
+    /// Create a runtime grant from a locally approved context. Durable restore
+    /// must first verify the saved project, credential and exact permissions.
     pub fn authorize_local(ctx: &LocalContext) -> Option<Self> {
         ctx.eligible().then_some(Self {
             document_id: ctx.document_id,
             play_document_id: ctx.play_document_id,
-            play_session_consumed: ctx.play_document_id.is_some(),
             team_create_ids: ctx.team_create_ids,
             token_digest: ctx.token_digest,
             permissions: ctx.permissions,
@@ -82,16 +81,14 @@ impl SessionGrant {
     }
 
     /// Validate the exact document, Team Create identity, token and permissions.
-    /// A grant can enter one separately authorized Play session and return to
-    /// the same Edit document without losing its background scope.
+    /// A grant can enter successive separately authorized Play sessions and
+    /// return to the same Edit document without consuming its approval.
     fn validate_bindings(&mut self, ctx: &LocalContext, require_background_environment: bool) -> bool {
-        let starting_authorized_play = !self.play_session_consumed
-            && self.play_document_id.is_none()
+        let starting_authorized_play = self.play_document_id.is_none()
             && ctx.play_document_id.is_some()
             && self.permissions.local_play_start_authorized
             && ctx.permissions.local_play_start_authorized;
-        let ending_authorized_play = self.play_session_consumed
-            && self.play_document_id.is_some()
+        let ending_authorized_play = self.play_document_id.is_some()
             && ctx.play_document_id.is_none();
 
         if self.revoked
@@ -109,7 +106,6 @@ impl SessionGrant {
         }
         if starting_authorized_play {
             self.play_document_id = ctx.play_document_id;
-            self.play_session_consumed = true;
         }
         if ending_authorized_play {
             self.play_document_id = None;
@@ -134,8 +130,116 @@ impl SessionGrant {
     }
 }
 
+/// Stable identity, unlike the runtime Document.id which is recreated on restart.
+/// Local approval is for a canonical saved file, never an unnamed/recovery document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProjectScope {
+    LocalFile(PathBuf),
+    TeamCreate { universe: u64, place: u64 },
+}
+
+impl ProjectScope {
+    fn matches_context(&self, ctx: &LocalContext) -> bool {
+        match self {
+            Self::LocalFile(path) => path.is_absolute() && ctx.local_document && ctx.team_create_ids.is_none(),
+            Self::TeamCreate { universe, place } => *universe != 0 && *place != 0
+                && ctx.team_create_ids == Some((*universe, *place))
+                && ctx.permissions.live_team_create_authorized,
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::LocalFile(path) => path.display().to_string(),
+            Self::TeamCreate { universe, place } => format!("Team Create: universo {universe}, place {place}"),
+        }
+    }
+}
+
+/// Stored only after a local foreground UI approval. Contains a digest, not
+/// the bearer token. A persisted record never grants another project access.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistentApproval {
+    scope: ProjectScope,
+    token_digest: [u8; 32],
+    permissions: BackgroundPermissions,
+}
+
+impl PersistentApproval {
+    pub fn authorize_local(scope: ProjectScope, ctx: &LocalContext) -> Option<Self> {
+        (ctx.eligible() && scope.matches_context(ctx)).then_some(Self {
+            scope,
+            token_digest: ctx.token_digest,
+            permissions: ctx.permissions,
+        })
+    }
+
+    pub fn permissions(&self) -> BackgroundPermissions { self.permissions }
+
+    pub fn label(&self) -> String { self.scope.label() }
+
+    pub fn token_matches(&self, digest: [u8; 32]) -> bool {
+        self.token_digest == digest
+    }
+
+    pub fn matches(&self, scope: Option<&ProjectScope>, ctx: &LocalContext) -> bool {
+        scope == Some(&self.scope)
+            && self.scope.matches_context(ctx)
+            && self.token_matches(ctx.token_digest)
+            && self.permissions == ctx.permissions
+            && ctx.authenticated
+    }
+
+    /// A fresh runtime grant is reconstructed only for the same explicit
+    /// durable approval, after Android and the current project are ready.
+    pub fn restore(&self, scope: Option<&ProjectScope>, ctx: &LocalContext) -> Option<SessionGrant> {
+        if !self.matches(scope, ctx)
+            || (ctx.play_document_id.is_some() && !ctx.permissions.local_play_start_authorized)
+        {
+            return None;
+        }
+        SessionGrant::authorize_local(ctx)
+    }
+
+    pub fn load(path: &Path) -> Result<Option<Self>, String> {
+        match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Option<Self>>(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Atomic replacement in app-private storage. None is a durable revocation.
+    /// Never write a credential or a session ID into this separate file.
+    pub fn store(path: &Path, approval: Option<&Self>) -> Result<(), String> {
+        use std::io::Write;
+        let parent = path.parent().ok_or("Pasta de autorização indisponível")?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("approval.tmp");
+        let bytes = serde_json::to_vec(&approval).map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(), String> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
+            file.write_all(&bytes).map_err(|e| e.to_string())?;
+            file.sync_all().map_err(|e| e.to_string())?;
+            drop(file);
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    }
+}
+
 // Keep background scope explicit. Experimental flows require separate,
-// in-memory opt-ins in the local permission panel.
+// local opt-ins captured in the saved approval.
 pub fn allows_tool(name: &str, playing: bool, permissions: BackgroundPermissions) -> bool {
     allows_tool_in_context(name, playing, false, permissions)
 }
@@ -336,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn authorized_background_play_start_binds_one_session() {
+    fn authorized_background_play_start_survives_multiple_sessions() {
         let mut ctx = context();
         assert!(!allows_tool("play", false, ctx.permissions));
         ctx.permissions.local_play_start_authorized = true;
@@ -353,9 +457,14 @@ mod tests {
         ctx.play_document_id = None;
         assert!(grant.validate(&ctx));
 
-        // A second Play session is outside this one-session approval.
-        ctx.play_document_id = Some(ctx.document_id + 1);
-        assert!(!grant.validate(&ctx));
+        // A new Play session of the same Edit document retains approval.
+        for id in [10, 11, 12] {
+            ctx.play_document_id = Some(id);
+            assert!(grant.validate(&ctx));
+            assert!(allows_tool("stop", true, ctx.permissions));
+            ctx.play_document_id = None;
+            assert!(grant.validate(&ctx));
+        }
     }
 
     #[test]
@@ -381,9 +490,9 @@ mod tests {
         ctx.service_available = true;
         assert!(grant.validate_if_suspended(&ctx, true));
 
-        // The consumed one-session grant cannot silently authorize another Play.
+        // Subsequent authorized Play sessions remain in the same Edit scope.
         ctx.play_document_id = Some(ctx.document_id + 1);
-        assert!(!grant.validate_if_suspended(&ctx, true));
+        assert!(grant.validate_if_suspended(&ctx, true));
         assert!(!grant.validate_if_suspended(&LocalContext { document_id: 10, ..ctx }, true));
     }
 
@@ -672,6 +781,71 @@ mod tests {
             assert!(!grant.validate(&changed));
             assert!(!grant.validate(&ctx));
         }
+    }
+
+    #[test]
+    fn durable_approval_survives_disk_round_trip_and_new_runtime_document() {
+        let mut ctx = context();
+        ctx.local_document = false;
+        ctx.team_create_ids = Some((100, 200));
+        ctx.permissions.live_team_create_authorized = true;
+        ctx.permissions.local_play_start_authorized = true;
+        let scope = ProjectScope::TeamCreate { universe: 100, place: 200 };
+        let approval = PersistentApproval::authorize_local(scope.clone(), &ctx).unwrap();
+        let dir = std::env::temp_dir().join(format!("rustudio-v32-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let file = dir.join("background.json");
+        PersistentApproval::store(&file, Some(&approval)).unwrap();
+        // New process: runtime ID changes, durable place and token do not.
+        drop(approval);
+        ctx.document_id = 128;
+        let loaded = PersistentApproval::load(&file).unwrap().unwrap();
+        let mut grant = loaded.restore(Some(&scope), &ctx).unwrap();
+        for id in [128, 129, 130] {
+            ctx.play_document_id = Some(id);
+            assert!(grant.validate(&ctx));
+            assert!(allows_tool_in_context("stop", true, true, loaded.permissions()));
+            ctx.play_document_id = None;
+            assert!(grant.validate(&ctx));
+        }
+        // Explicit revoke persists across another load, not just in RAM.
+        PersistentApproval::store(&file, None).unwrap();
+        assert!(PersistentApproval::load(&file).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn durable_scope_never_restores_for_another_project_token_or_permission() {
+        let ctx = context();
+        let scope = ProjectScope::LocalFile(PathBuf::from("/private/approved.rbxl"));
+        let approval = PersistentApproval::authorize_local(scope.clone(), &ctx).unwrap();
+        let other = ProjectScope::LocalFile(PathBuf::from("/private/other.rbxl"));
+        assert!(approval.restore(Some(&other), &ctx).is_none());
+        assert!(approval.restore(None, &ctx).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { token_digest: [8; 32], ..ctx }).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { authenticated: false, ..ctx }).is_none());
+        let mut changed = ctx;
+        changed.permissions.local_play_luau_authorized = true;
+        assert!(approval.restore(Some(&scope), &changed).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { document_id: 99, ..ctx }).is_some());
+    }
+
+    #[test]
+    fn durable_approval_pauses_during_lock_service_loss_and_team_disconnect() {
+        let mut ctx = context();
+        ctx.local_document = false;
+        ctx.team_create_ids = Some((100, 200));
+        ctx.permissions.live_team_create_authorized = true;
+        let scope = ProjectScope::TeamCreate { universe: 100, place: 200 };
+        let approval = PersistentApproval::authorize_local(scope.clone(), &ctx).unwrap();
+        assert!(approval.restore(Some(&scope), &LocalContext { unlocked: false, ..ctx }).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { service_available: false, ..ctx }).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { team_create_ids: None, ..ctx }).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { team_create_ids: Some((100, 201)), ..ctx }).is_none());
+        assert!(approval.restore(Some(&scope), &ctx).is_some());
+        // Background Play opt-in still required.
+        ctx.play_document_id = Some(9);
+        assert!(approval.restore(Some(&scope), &ctx).is_none());
     }
 
     #[test]
