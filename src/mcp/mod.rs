@@ -940,10 +940,14 @@ impl crate::app::Editor {
         // the Android keep-alive environment is unavailable. Preserve the
         // durable approval and runtime grant while foregrounded; enforce the
         // environment strictly again as soon as the app is suspended.
-        if !approval.matches(scope.as_ref(), &context)
-            || (self.app_suspended && (!context.service_available || !context.unlocked))
-        {
+        if !approval.matches(scope.as_ref(), &context) {
             if self.mcp.background_grant.is_some() { self.clear_background_runtime(); }
+            return false;
+        }
+        // Temporary Android lock/foreground-service readiness gaps must deny
+        // background calls without discarding the in-memory grant. The same
+        // approved scope can resume automatically when the environment returns.
+        if self.app_suspended && (!context.service_available || !context.unlocked) {
             return false;
         }
         if let Some(g) = self.mcp.background_grant.as_mut() {
