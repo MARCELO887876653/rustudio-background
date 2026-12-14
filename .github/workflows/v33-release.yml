@@ -1,0 +1,295 @@
+name: RuStudio V33 visual imports and landscape signed ARM64 release
+# This workflow builds V33 visual-import and landscape fixes, signed with the existing V19 certificate.
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Tested source branch or commit to build
+        required: true
+        default: v33-background-import
+        type: string
+  push:
+    branches: [v33-background-import]
+    paths:
+      - '.github/workflows/v33-background-imports-release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tools/android/**'
+      - 'crates/rustudio-android/**'
+      - 'crates/rustudio-player/**'
+      - 'crates/rustudio-engine/**'
+      - 'crates/rustudio-core/**'
+      - 'src/**'
+      - 'assets/**'
+      - 'api-dump.json'
+      - 'plugins/**'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rustudio-v33-permanent-background-0.11.1-1004031
+  cancel-in-progress: true
+
+env:
+  ANDROID_VERSION_CODE: "1004031"
+  CARGO_INCREMENTAL: 0
+  # Keep the filtered regression builds quick; Android release settings below are unchanged.
+  CARGO_PROFILE_TEST_OPT_LEVEL: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+jobs:
+  android-arm64-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_ref || github.sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Fast MCP Play source smoke checks
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          checks = {
+              "background MCP import limit is 32 MiB": ('src/mcp/staged_import.rs', 'pub const MAX_BYTES: u64 = 32 * 1024 * 1024;'),
+              "background MCP import streams in 64 KiB chunks": ('src/mcp/staged_import.rs', 'let mut chunk = [0u8; 64 * 1024];'),
+              "background MCP import memory guard": ('src/mcp/exec.rs', 'available >= 1024'),
+              "Android import progress dialog": ('tools/android/java/io/github/rippelz/rustudio/StorageImport.java', 'ProgressDialog.STYLE_HORIZONTAL'),
+              "Android import byte progress": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'n-lastReport>=256L*1024'),
+              "Android import Portuguese size errors": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'O arquivo ZIP excede o limite de 128 MiB.'),
+              "Android ZIP traversal protection": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'part.equals("..")'),
+              "official 0.11.1 base": ('Cargo.toml', 'version = "0.11.1"'),
+              "upload_asset schema": ('src/mcp/tools.rs', 'tool!("upload_asset"'),
+              "upload_assets schema": ('src/mcp/tools.rs', 'tool!("upload_assets"'),
+              "upload_asset dispatch": ('src/mcp/exec.rs', '"upload_asset" => self.mcp_upload_asset(a)'),
+              "upload_assets dispatch": ('src/mcp/exec.rs', '"upload_assets" => self.mcp_upload_assets(a)'),
+              "Android bulk upload concurrency cap": ('src/mcp/exec.rs', 'num(a, "concurrency").unwrap_or(2.0).clamp(1.0, 4.0)'),
+              "play_select schema": ('src/mcp/tools.rs', 'tool!("play_select"'),
+              "play_move_tool schema": ('src/mcp/tools.rs', 'tool!("play_move_tool"'),
+              "play_test_report schema": ('src/mcp/tools.rs', 'tool!("play_test_report"'),
+              "play_select dispatcher": ('src/mcp/exec.rs', '"play_select" => self.mcp_play_select(a)'),
+              "play_move_tool dispatcher": ('src/mcp/exec.rs', '"play_move_tool" => self.mcp_play_move_tool()'),
+              "play_test_report dispatcher": ('src/mcp/exec.rs', '"play_test_report" => self.mcp_play_test_report()'),
+              "separate editor permission": ('src/mcp/background_session.rs', '"play_select" | "play_move_tool" => permissions.local_play_editor_authorized'),
+              "separate Play-start permission": ('src/mcp/background_session.rs', '"play" => permissions.local_play_start_authorized'),
+              "reusable Play grant": ('src/mcp/background_session.rs', 'fn authorized_background_play_start_survives_multiple_sessions()'),
+              "durable approval persistence": ('src/mcp/background_session.rs', 'fn durable_approval_survives_disk_round_trip_and_new_runtime_document()'),
+              "explicit local revoke": ('src/mcp/ui.rs', 'Desligar / revogar autorização permanente'),
+              "same project restoration": ('src/mcp/mod.rs', 'a.restore(scope.as_ref(), &context)'),
+              "separate Luau permission": ('src/mcp/background_session.rs', '"run_luau" => permissions.local_play_luau_authorized'),
+              "Team Create place-bound identity": ('src/mcp/background_session.rs', 'self.team_create_ids != ctx.team_create_ids'),
+              "Team Create separate permission": ('src/mcp/background_session.rs', 'permissions.live_team_create_authorized'),
+              "Team Create saved Edit lookup": ('src/mcp/mod.rs', 'self.live_team_create_ids_for_document(id)'),
+              "Team Create stable background dispatch": ('src/mcp/mod.rs', 'let team_create = self.background_context().team_create_ids.is_some();'),
+              "Team Create Play regression": ('src/mcp/background_session.rs', 'fn team_create_background_scope_uses_saved_edit_identity_during_play()'),
+              "Team Create context gate": ('src/mcp/mod.rs', 'allows_tool_in_context('),
+              "Team Create explicit UI opt-in": ('src/mcp/ui.rs', 'Team Create background access (current joined place only; shared writes still require Live group)'),
+              "hidden Play-start handoff": ('src/app.rs', 'self.ed.start_pending_play(true);'),
+              "background grant revalidation is suspension-aware": ('src/mcp/mod.rs', 'g.validate_if_suspended(&context, self.app_suspended)'),
+              "foreground resume preserves background grant": ('src/mcp/background_session.rs', 'pub fn validate_if_suspended('),
+              "Play return preserves background grant": ('src/mcp/background_session.rs', 'fn foreground_resume_and_play_return_preserve_approved_background_scope()'),
+              "one-client background cap": ('src/app.rs', 'self.ui.server_client_count = 1;'),
+              "retained GPU preview": ('src/mcp/exec.rs', 'Background capture used direct readback of the retained GPU 3D viewport target.'),
+              "preview permission recheck": ('src/mcp/exec.rs', 'self.mcp.background_permissions.experimental_remote_preview'),
+              "screenshot no-cache path": ('src/mcp/exec.rs', 'preview_doc: Some(self.game.doc.id)'),
+              "tap and drag parser": ('src/mcp/exec.rs', 'get("tap")'),
+              "drag parser": ('src/mcp/exec.rs', 'get("drag")'),
+              "touch regression test": ('crates/rustudio-player/src/run_harness.rs', 'fn normalized_world_touch_emits_one_finger_start_and_end()'),
+              "drag regression test": ('crates/rustudio-player/src/run_harness.rs', 'fn normalized_world_drag_dispatches_press_move_and_release()'),
+          }
+          failed = []
+          for label, (path, needle) in checks.items():
+              ok = needle in Path(path).read_text()
+              print(f'{"PASS" if ok else "FAIL"} {label}')
+              if not ok: failed.append(label)
+          if failed:
+              raise SystemExit(f'{len(failed)} source smoke checks failed: {failed}')
+          print(f'PASS {len(checks)}/{len(checks)} fast source smoke checks')
+          PY
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: V33 import and landscape source regressions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          ns = '{http://schemas.android.com/apk/res/android}'
+          manifest = ET.parse('tools/android/AndroidManifest.xml').getroot()
+          activity = manifest.find('application/activity')
+          assert activity is not None
+          assert activity.get(ns+'screenOrientation') == 'landscape'
+          java = Path('tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java').read_text()
+          assert 'SCREEN_ORIENTATION_LANDSCAPE' in java
+          assert 'SCREEN_ORIENTATION_SENSOR_PORTRAIT' not in java
+          staged = Path('src/mcp/staged_import.rs').read_text()
+          for cls in ['ScreenGui','BillboardGui','SurfaceGui','Frame','TextLabel','ImageLabel','Sound']:
+              assert f'"{cls}"' in staged, f'missing allowlist class: {cls}'
+          assert 'inst.referent() != root' in staged
+          assert 'scripts executáveis' in staged
+          assert 'pub fn validate_visual_dom' in staged
+          print('PASS V33 landscape manifest + Java enforcement')
+          print('PASS V33 root-aware visual/UI/audio import allowlist + script rejection')
+          PY
+          rustc --edition=2021 --test src/mcp/play_lifecycle.rs -o "$RUNNER_TEMP/play-lifecycle-tests"
+          "$RUNNER_TEMP/play-lifecycle-tests" --quiet
+
+      - name: Focused Play lifecycle regression tests
+        run: |
+          rustc --edition=2021 --test src/mcp/play_lifecycle.rs -o "$RUNNER_TEMP/play-lifecycle-tests"
+          "$RUNNER_TEMP/play-lifecycle-tests" --quiet
+          python3 tools/migration/test-v30-play-ack.py
+
+      - name: Install native audio headers for the focused Rust test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Focused durable background authorization and V32 import regressions
+        run: |
+          set -euo pipefail
+          for filter in mcp::background_session::tests mcp::file_transfer::tests mcp::staged_import::tests mcp::server::tests; do
+            CARGO_BUILD_JOBS=2 cargo test --locked --lib "$filter" -- --nocapture 2>&1 | tee "$RUNNER_TEMP/$(echo "$filter" | tr ':' '_').log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/$(echo "$filter" | tr ':' '_').log"
+          done
+
+      - name: Focused Android storage ZIP tests
+        run: |
+          mkdir -p "$RUNNER_TEMP/import-test"
+          javac --release 11 -d "$RUNNER_TEMP/import-test" tools/android/java/io/github/rippelz/rustudio/ImportArchive.java tools/android/tests/ImportArchiveTest.java
+          java -cp "$RUNNER_TEMP/import-test" io.github.rippelz.rustudio.ImportArchiveTest
+          python3 - <<'PYTEST'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          ns = '{http://schemas.android.com/apk/res/android}'
+          perms = ET.parse('tools/android/AndroidManifest.xml').getroot().findall('uses-permission')
+          assert any(p.get(ns+'name') == 'android.permission.MANAGE_EXTERNAL_STORAGE' for p in perms)
+          ui = Path('tools/android/java/io/github/rippelz/rustudio/StorageImport.java').read_text()
+          for token in ['ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION','isExternalStorageManager','ACTION_OPEN_DOCUMENT']:
+              assert token in ui
+          print('PASS manifest and settings-flow source checks')
+          PYTEST
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Restore and validate the existing V19 release keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_KEYSTORE_BASE64"
+          test -n "$RELEASE_STORE_PASSWORD"
+          test -n "$RELEASE_KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
+          python3 - "$keystore" <<'PY'
+          import base64, os, pathlib, sys
+          compact = ''.join(os.environ['RELEASE_KEYSTORE_BASE64'].split())
+          decoded = base64.b64decode(compact, validate=True)
+          pathlib.Path(sys.argv[1]).write_bytes(decoded)
+          PY
+          chmod 600 "$keystore"
+          ANDROID_KEYSTORE_PASS="$(printf '%s' "$RELEASE_STORE_PASSWORD" | tr -d '\r\n')"
+          ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
+          test -n "$ANDROID_KEYSTORE_PASS"
+          test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
+          printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
+          keytool -list -keystore "$keystore" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS \
+            -alias rustudio-v19-release >/dev/null
+          echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build V33 visual import and landscape ARM64 release APK
+        env:
+          ANDROID_KEY_ALIAS: rustudio-v19-release
+        run: |
+          set -euo pipefail
+          bash tools/android/build-apk.sh --arm64
+
+      - name: Verify package, version, signing certificate and alignment
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="target/android/rustudio-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)-arm64-v8a.apk"
+          test -s "$apk"
+          "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
+          version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
+          test "$version_code" = "1004031"
+          grep -F "versionName='0.11.1'" "$RUNNER_TEMP/badging.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'lib/arm64-v8a/librustudio_android.so' "$RUNNER_TEMP/apk-entries.txt"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signature.txt"
+          "$sdk/zipalign" -c -P 16 4 "$apk"
+          expected=$(keytool -list -v -keystore "$ANDROID_KEYSTORE" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release 2>/dev/null \
+            | awk '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')
+          actual=$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")
+          test -n "$expected"
+          test "$expected" = "$actual"
+          test "$actual" = c327ff88f970b311d25d41feedef1ef43ae471fef0467533bf33210ad0e40eff
+          mkdir -p release-dist
+          cp "$apk" release-dist/RuStudio-V33-0.11.1-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V33-0.11.1-arm64.apk > SHA256SUMS)
+          printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
+            "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V33-0.11.1-arm64.apk
+          cat release-dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v33-permanent-background-0.11.1-arm64
+          path: release-dist/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish V33 release asset for Samsung download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rustudio-v33-1004031
+          name: RuStudio V33 — permanent background on upstream 0.11.1
+          body: |
+            ARM64 Android release based on official v0.11.1 for updating RuStudio V32. Returns Play acceptance promptly and exposes startup readiness via play_status; polls async startup in hidden frames. Retains explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
+            versionCode: 1004031 (V33: 1004031).
+            Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. Explicit durable approval is bound to a saved local place or exact joined universe/place, token digest and separate options. Multiple Play sessions, suspension and app restarts retain approval. Lock, unavailable service and a different project block access without discarding it; explicit revocation deletes the approval. Token rotation requires new approval.
+            Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
+            Android import limits: 64 MiB per selected file, 128 MiB per ZIP, 256 MiB total staged content; streaming copies use 32 KiB buffers and show byte progress. Background MCP visual-only RBXMX staging is raised from 4 MiB to 32 MiB, read in 64 KiB chunks, guarded by at least 1 GiB available memory and still limited to 2,048 approved visual instances. ZIP path traversal protections remain enabled.
+            The workflow runs durable grant disk/restart and multi-Play tests, V32 file transfer, staged 8 MiB RBXMX, local HTTP transport, ZIP and focused Play regressions. Native tests use the correct lib target and reject zero-test runs. It verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
+          files: |
+            release-dist/RuStudio-V33-0.11.1-arm64.apk
+            release-dist/SHA256SUMS
+            release-dist/RELEASE-INFO.txt
+          draft: false
+          prerelease: true
+          fail_on_unmatched_files: true
