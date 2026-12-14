@@ -1,0 +1,35 @@
+name: Pin V33 release tag to verified build commit
+
+on:
+  push:
+    branches:
+      - v33-background-import
+    paths:
+      - ".github/workflows/pin-v33-release-tag.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  pin-release-tag:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Pin release tag and metadata to the verified V33 source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: 80eb7fe1d4ee0b7f449186430efd1f90b1c907ab
+          TAG_NAME: rustudio-v33-1004031
+          RELEASE_ID: "481941123"
+        run: |
+          set -euo pipefail
+          git cat-file -e "${TARGET_SHA}^{commit}"
+          git tag -f "$TAG_NAME" "$TARGET_SHA"
+          git push --force origin "refs/tags/$TAG_NAME"
+          gh api --method PATCH "/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -f target_commitish="$TARGET_SHA"
+          remote_sha="$(git ls-remote origin "refs/tags/$TAG_NAME" | awk '{print $1}')"
+          test "$remote_sha" = "$TARGET_SHA"
