@@ -213,7 +213,7 @@ mod tests {
             .windows(closing.len())
             .position(|w| w == closing)
             .expect("encoded place has a roblox root");
-        let target = 8 * 1024 * 1024;
+        let target: usize = 8 * 1024 * 1024;
         let padding = target.saturating_sub(original.len() + 7);
         let mut large = Vec::with_capacity(original.len() + padding + 7);
         large.extend_from_slice(&original[..at]);
@@ -231,7 +231,7 @@ mod tests {
         );
         assert_eq!(bytes.len(), large.len());
         let decoded = Document::decode(&bytes).expect("large staged RBXMX decodes");
-        assert!(!decoded.descendants().is_empty());
+        assert!(decoded.descendants().next().is_some());
 
         fs::remove_dir_all(root).unwrap();
     }
