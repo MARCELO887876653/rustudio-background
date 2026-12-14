@@ -91,6 +91,10 @@ impl SessionGrant {
         let ending_authorized_play = self.play_document_id.is_some()
             && ctx.play_document_id.is_none();
 
+        let project_context_valid = ctx.local_document
+            || (self.team_create_ids.is_some()
+                && ctx.team_create_ids == self.team_create_ids
+                && ctx.permissions.live_team_create_authorized);
         if self.revoked
             || self.document_id != ctx.document_id
             || self.team_create_ids != ctx.team_create_ids
@@ -99,15 +103,15 @@ impl SessionGrant {
                 && !ending_authorized_play)
             || self.token_digest != ctx.token_digest
             || self.permissions != ctx.permissions
+            || !ctx.authenticated
+            || !project_context_valid
         {
             self.revoke();
             return false;
         }
-        // A lock/unlock or foreground-service startup race is temporary.
-        // Deny this background call, but keep the grant so it can recover when
-        // Android reports the environment ready again. Identity changes above
-        // still revoke immediately.
-        if require_background_environment && !ctx.eligible() {
+        // Only Android readiness signals are transient. A missing/changed
+        // project or lost authentication permanently revokes the grant above.
+        if require_background_environment && (!ctx.unlocked || !ctx.service_available) {
             return false;
         }
         if starting_authorized_play {
@@ -478,12 +482,15 @@ mod tests {
         let mut ctx = context();
         let mut grant = SessionGrant::authorize_local(&ctx).unwrap();
 
-        // Android can briefly report the service/screen readiness as absent.
+        // Android can briefly report the screen or service readiness as absent.
         ctx.unlocked = false;
         assert!(!grant.validate_if_suspended(&ctx, true));
-
-        // Once the same approved project is ready again, the same grant works.
         ctx.unlocked = true;
+        ctx.service_available = false;
+        assert!(!grant.validate_if_suspended(&ctx, true));
+
+        // Once the same approved project and service are ready again, the grant works.
+        ctx.service_available = true;
         assert!(grant.validate_if_suspended(&ctx, true));
     }
 
@@ -776,19 +783,11 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_contexts_are_rejected_and_revoke_existing_grants() {
+    fn invalid_project_or_auth_contexts_revoke_existing_grants() {
         let ctx = context();
         for changed in [
             LocalContext {
-                unlocked: false,
-                ..ctx
-            },
-            LocalContext {
                 local_document: false,
-                ..ctx
-            },
-            LocalContext {
-                service_available: false,
                 ..ctx
             },
             LocalContext {
