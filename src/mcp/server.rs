@@ -468,6 +468,9 @@ mod tests {
         assert!(r.response.is_none());
         let list = rpc(json!({ "jsonrpc": "2.0", "id": "a", "method": "tools/list" })).response.unwrap();
         assert!(list["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "run_luau"));
+        for name in ["file_transfer_begin", "file_transfer_chunk", "file_transfer_finish", "import_uploaded_file"] {
+            assert!(super::tools::find(name).is_some(), "missing {name}");
+        }
         let call = rpc(json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "get_tree", "arguments": { "path": "Workspace" } } })).response.unwrap();
         assert_eq!(call["id"], 3);
         assert_eq!(call["result"]["isError"], false);
@@ -524,6 +527,19 @@ mod tests {
         assert_eq!(shared.lock().unwrap().connected().len(), 1);
         let (_, body) = post(Some("t0k"), r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_info"}}"#);
         assert!(body.contains("ran session_info"), "{body}");
+        // A 256 KiB raw chunk becomes about 350 KiB of base64 JSON.
+        // Verify the actual local HTTP MCP transport accepts and dispatches it.
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let encoded = STANDARD.encode(vec![0x5au8; 256 * 1024]);
+        let large_call = json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"file_transfer_chunk","arguments":{
+                "upload_id":"0123456789abcdef01234567","index":0,"data":encoded
+            }}
+        }).to_string();
+        let (head, body) = post(Some("t0k"), &large_call);
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        assert!(body.contains("ran file_transfer_chunk"), "{body}");
         let (head, _) = post(Some("t0k"), r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         assert!(head.starts_with("HTTP/1.1 202"), "{head}");
     }

@@ -175,6 +175,18 @@ pub static TOOLS: &[ToolDef] = &[
     tool!("move_instance", Edit, true, true,
         "Moves an instance under a new parent and/or renames it.",
         r#"{"path": PATH, "parent": PATH, "name": {"type": "string"}}"#, ["path"]),
+    tool!("file_transfer_begin", Edit, true, false,
+        "Starts an authenticated local MCP file transfer into private MCP-Imports storage. No Roblox HTTP requests. Declare the exact byte size and SHA-256 first. Maximum 64 MiB per file (32 MiB in an approved Android Background Session); one active transfer at a time. Then send ordered base64 chunks with file_transfer_chunk (maximum 256 KiB decoded per call), followed by file_transfer_finish.",
+        r#"{"filename":{"type":"string","maxLength":128},"size_bytes":{"type":"integer","minimum":1,"maximum":67108864},"sha256":{"type":"string","minLength":64,"maxLength":64}}"#, ["filename","size_bytes","sha256"]),
+    tool!("file_transfer_chunk", Edit, false, false,
+        "Appends one ordered base64 chunk to an already approved MCP file transfer. Each chunk is at most 256 KiB decoded (about 350 KiB base64); index starts at 0 and must increase by 1. Returns received bytes and next index. The private file is not imported until verification and a separate import_uploaded_file call.",
+        r#"{"upload_id":{"type":"string","minLength":24,"maxLength":24},"index":{"type":"integer","minimum":0},"data":{"type":"string","maxLength":349528}}"#, ["upload_id","index","data"]),
+    tool!("file_transfer_finish", Edit, true, false,
+        "Finalizes the transfer only when the declared byte count and SHA-256 match. Keeps the verified file in private MCP-Imports storage and returns its path. Then call import_uploaded_file for models/assets, or open_place for RBXL/RBXLX place files. A mismatch discards the invalid transfer.",
+        r#"{"upload_id":{"type":"string","minLength":24,"maxLength":24}}"#, ["upload_id"]),
+    tool!("import_uploaded_file", Edit, true, true,
+        "Imports a SHA-256-verified file previously received by file_transfer_* directly into the current project (RBXM/RBXMX, meshes, images and audio). Android Background Session requires the separate staged-import opt-in and accepts only approved visual/audio classes, no scripts, up to 32 MiB and 2,048 instances. Team Create also requires its separate background opt-in plus Edit and Live groups. RBXL/RBXLX are staged for open_place instead.",
+        r#"{"upload_id":{"type":"string","minLength":24,"maxLength":24},"parent":{"type":"string"},"allow_scripts":{"type":"boolean","default":false}}"#, ["upload_id"]),
     tool!("insert_model", Edit, true, true,
         "Inserts a model under parent (default Workspace). Foreground: .rbxm/.rbxmx up to 64 MiB. Approved Android background: only a direct .rbxmx from the private MCP-Imports folder, up to 32 MiB, with visual-only classes and an explicit staged-visual-import permission. Use @model/name.rbxmx. Preview with dry_run; no scripts or arbitrary paths in background.",
         r#"{"file":{"type":"string","description":"Absolute path in foreground, or @model/name.rbxmx in approved Android background"},"parent":{"type":"string"},"dry_run":{"type":"boolean","default":false},"allow_scripts":{"type":"boolean","default":false}}"#, ["file"]),
@@ -327,7 +339,11 @@ pub fn list() -> Vec<J> {
         .iter()
         .filter(|t| available_on_target(t.name))
         .map(|t| {
-            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH).replace("VEC3", r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#)).expect("tool schema JSON");
+            let props: J = serde_json::from_str(&t.props.replace("PATH", PATH).replace(
+                "VEC3",
+                r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}"#,
+            ))
+            .expect("tool schema JSON");
             let mut schema = json!({ "type": "object", "properties": props });
             if !t.required.is_empty() {
                 schema["required"] = json!(t.required);
@@ -383,7 +399,13 @@ mod tests {
             .filter(|t| t.group == Group::Read)
             .all(|t| !t.write && !t.doc_write));
         assert!(find("team_create_commit_drafts").is_some_and(|t| t.group == Group::Live));
-        for name in ["play_gui_click", "play_gui_text", "play_chat", "play_select", "play_move_tool"] {
+        for name in [
+            "play_gui_click",
+            "play_gui_text",
+            "play_chat",
+            "play_select",
+            "play_move_tool",
+        ] {
             assert!(
                 find(name).is_some_and(|t| t.group == Group::Play && t.write && !t.doc_write),
                 "{name} must be a Play-only mutation"
@@ -395,7 +417,10 @@ mod tests {
         assert_eq!(click_props["input"]["enum"], json!(["mouse", "touch"]));
         let select = find("play_select").unwrap();
         let select_props: J = serde_json::from_str(select.props).unwrap();
-        assert_eq!(select_props["mode"]["enum"], json!(["replace", "add", "toggle"]));
+        assert_eq!(
+            select_props["mode"]["enum"],
+            json!(["replace", "add", "toggle"])
+        );
         assert_eq!(select_props["paths"]["maxItems"], 32);
     }
 }

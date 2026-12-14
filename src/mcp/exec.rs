@@ -245,6 +245,14 @@ impl Editor {
             "delete_instances" => self.mcp_writable().and_then(|_| self.mcp_delete(a)).map(Into::into),
             "move_instance" => self.mcp_writable().and_then(|_| self.mcp_move(a)).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
+            "file_transfer_begin" => self.mcp_file_transfer_begin(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "file_transfer_chunk" => self.mcp_file_transfer_chunk(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "file_transfer_finish" => self.mcp_file_transfer_finish(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "import_uploaded_file" => self.mcp_writable().and_then(|_| self.mcp_import_uploaded_file(a)).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "insert_model" => self.mcp_writable().and_then(|_| self.mcp_insert_model(a)).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "apply_project" => self.mcp_apply_project(a).map(Into::into),
@@ -1096,6 +1104,138 @@ impl Editor {
             self.game.doc.rename(r, n);
         }
         Ok(ToolResult::json(&json!({ "path": tree::path(&self.game.doc, r), "id": tree::id(r) })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_transfer_root() -> PathBuf {
+        rustudio_core::paths::home().join("MCP-Imports")
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_file_transfer_begin(&mut self, a: &J) -> R<ToolResult> {
+        let size = a.get("size_bytes").and_then(J::as_u64)
+            .ok_or("size_bytes precisa ser um inteiro positivo")?;
+        #[cfg(target_os = "android")]
+        if self.app_suspended && size > super::file_transfer::MAX_BACKGROUND_BYTES {
+            return Err("No Background Session, cada arquivo pode ter no máximo 32 MiB.".into());
+        }
+        let started = super::file_transfer::begin(
+            &Self::mcp_transfer_root(), req(a, "filename")?, size, req(a, "sha256")?
+        )?;
+        Ok(ToolResult::json(&json!({
+            "upload_id": started.id,
+            "chunk_bytes_max": started.chunk_bytes,
+            "max_file_bytes": started.max_bytes,
+            "max_background_file_bytes": super::file_transfer::MAX_BACKGROUND_BYTES,
+            "next_index": 0,
+            "encoding": "base64"
+        })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_file_transfer_chunk(&mut self, a: &J) -> R<ToolResult> {
+        let index = a.get("index").and_then(J::as_u64)
+            .ok_or("index precisa ser um inteiro não negativo")?;
+        let progress = super::file_transfer::append(
+            &Self::mcp_transfer_root(), req(a, "upload_id")?, index, req(a, "data")?
+        )?;
+        Ok(ToolResult::json(&json!({
+            "received_bytes": progress.received_bytes,
+            "total_bytes": progress.total_bytes,
+            "next_index": progress.next_chunk,
+            "progress_percent": progress.received_bytes.saturating_mul(100) / progress.total_bytes
+        })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_file_transfer_finish(&mut self, a: &J) -> R<ToolResult> {
+        let done = super::file_transfer::finish(&Self::mcp_transfer_root(), req(a, "upload_id")?)?;
+        let ext = done.path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+        let place_file = ext == "rbxl" || ext == "rbxlx";
+        Ok(ToolResult::json(&json!({
+            "verified": true,
+            "upload_id": done.id,
+            "filename": done.filename,
+            "bytes": done.bytes,
+            "sha256": done.sha256,
+            "path": done.path.display().to_string(),
+            "next_action": if place_file { "open_place (foreground)" } else { "import_uploaded_file" },
+            "note": "Arquivo verificado e salvo no armazenamento privado do app; nenhuma requisição HTTP do jogo foi usada."
+        })))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_import_uploaded_file(&mut self, a: &J) -> R<ToolResult> {
+        let id = req(a, "upload_id")?;
+        let info = super::file_transfer::complete_info(&Self::mcp_transfer_root(), id)?;
+        let ext = info.path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+        if ext == "rbxl" || ext == "rbxlx" {
+            return Ok(ToolResult::json(&json!({
+                "imported": false,
+                "staged_place_file": true,
+                "path": info.path.display().to_string(),
+                "next_action": "Call open_place with this path while Rustudio is in the foreground."
+            })));
+        }
+        #[cfg(target_os = "android")]
+        {
+            if rustudio_core::platform::low_memory()
+                || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
+            {
+                return Err("Memória disponível insuficiente (é necessário pelo menos 1 GiB livre) para importar o arquivo.".into());
+            }
+            if self.app_suspended && info.bytes > super::file_transfer::MAX_BACKGROUND_BYTES {
+                return Err("No Background Session, a importação de arquivo é limitada a 32 MiB.".into());
+            }
+        }
+        let (verified, bytes) = super::file_transfer::read_complete(&Self::mcp_transfer_root(), id)?;
+        if self.app_suspended && ext == "rbxmx" {
+            super::staged_import::validate_xml(&bytes)?;
+        }
+        let parent = match s(a, "parent") {
+            Some(p) => self.mcp_resolve(p)?,
+            None => self.paste_target(false),
+        };
+        let target = self.import_target_kind(parent);
+        let dom = rustudio_core::asset_import::import_local_bytes(
+            &verified.filename, &bytes, verified.path.parent(), target
+        )?;
+        let count = dom.descendants().count();
+        let scripts = dom.descendants().filter(|i|
+            rustudio_core::doc::is_a(i.class.as_str(), "LuaSourceContainer")).count();
+        if count == 0 {
+            return Err("O arquivo não contém instâncias importáveis.".into());
+        }
+        #[cfg(target_os = "android")]
+        if self.app_suspended {
+            if count > super::staged_import::MAX_INSTANCES {
+                return Err("A importação em segundo plano permite no máximo 2.048 instâncias.".into());
+            }
+            if scripts > 0 || dom.descendants().any(|i|
+                !super::staged_import::visual_class_allowed(i.class.as_str()))
+            {
+                return Err("Importação em segundo plano aceita somente classes visuais/áudio aprovadas, sem scripts.".into());
+            }
+        }
+        if scripts > 0 && !self.app_suspended && !flag(a, "allow_scripts", false) {
+            return Err(format!("O arquivo contém {scripts} scripts. Revise e use allow_scripts=true somente se confiar no arquivo."));
+        }
+        let refs = self.game.doc.try_paste_dom(dom, parent, "Import uploaded file (MCP)");
+        if refs.is_empty() {
+            return Err("Nenhuma instância foi inserida no projeto.".into());
+        }
+        self.mcp_flush_live_edits();
+        super::file_transfer::mark_imported(&Self::mcp_transfer_root(), id)?;
+        Ok(ToolResult::json(&json!({
+            "imported": true,
+            "filename": verified.filename,
+            "bytes": verified.bytes,
+            "sha256_verified": true,
+            "instances": refs.len(),
+            "script_instances": scripts,
+            "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>(),
+            "visual_only": self.app_suspended
+        })))
     }
 
     #[cfg(not(target_arch = "wasm32"))]

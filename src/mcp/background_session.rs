@@ -207,7 +207,8 @@ pub fn allows_tool_in_context(
     match name {
         "checkpoint_list" | "checkpoint_create" => permissions.private_checkpoint,
         "recovery_list" | "recovery_export" => permissions.private_recovery_export,
-        "insert_model" => permissions.staged_visual_import,
+        "insert_model" | "file_transfer_begin" | "file_transfer_chunk"
+        | "file_transfer_finish" | "import_uploaded_file" => permissions.staged_visual_import,
         "play" => permissions.local_play_start_authorized,
         "ui_action" => permissions.experimental_remote_preview,
         "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
@@ -286,6 +287,10 @@ mod tests {
         for name in [
             "checkpoint_list",
             "checkpoint_create",
+            "file_transfer_begin",
+            "file_transfer_chunk",
+            "file_transfer_finish",
+            "import_uploaded_file",
             "create_instance",
             "clone_instance",
             "move_instance",
@@ -311,6 +316,23 @@ mod tests {
         ] {
             assert!(!allows_tool(name, false, context().permissions));
         }
+    }
+
+    #[test]
+    fn file_transfer_requires_the_explicit_staged_import_permission() {
+        let mut permissions = context().permissions;
+        for name in ["file_transfer_begin", "file_transfer_chunk", "file_transfer_finish", "import_uploaded_file"] {
+            assert!(allows_tool(name, false, permissions), "{name} should be allowed after staged-import opt-in");
+        }
+        permissions.staged_visual_import = false;
+        for name in ["file_transfer_begin", "file_transfer_chunk", "file_transfer_finish", "import_uploaded_file"] {
+            assert!(!allows_tool(name, false, permissions), "{name} must be denied without staged-import opt-in");
+        }
+        permissions.staged_visual_import = true;
+        permissions.live_team_create_authorized = false;
+        assert!(!allows_tool_in_context("file_transfer_begin", false, true, permissions));
+        permissions.live_team_create_authorized = true;
+        assert!(allows_tool_in_context("file_transfer_begin", false, true, permissions));
     }
 
     #[test]

@@ -926,7 +926,7 @@ impl Editor {
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.staged_visual_import,
-                "Staged visual import (MCP-Imports; XML only, max 4 MiB)",
+                "MCP file transfer/import (MCP-Imports; up to 32 MiB in background; visual-only)",
             ).changed();
             permission_changed |= ui.checkbox(
                 &mut self.mcp.background_permissions.experimental_remote_preview,

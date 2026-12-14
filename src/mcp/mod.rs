@@ -27,6 +27,8 @@
 pub mod bridge;
 mod bee;
 mod exec;
+#[cfg(not(target_arch = "wasm32"))]
+mod file_transfer;
 mod play_lifecycle;
 #[cfg(any(target_os = "android", test))]
 mod background_session;

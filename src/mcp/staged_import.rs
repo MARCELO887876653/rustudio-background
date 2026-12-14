@@ -122,6 +122,7 @@ pub fn visual_class_allowed(class: &str) -> bool {
                 | "Fire"
                 | "Smoke"
                 | "Sparkles"
+                | "Sound"
                 | "UICorner"
                 | "UIStroke"
                 | "UIGradient"
