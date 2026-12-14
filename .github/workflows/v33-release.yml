@@ -277,6 +277,8 @@ jobs:
       - name: Publish V33 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
+          # Keep the release tag pinned to the exact source branch/commit used by checkout.
+          target_commitish: ${{ inputs.target_ref || github.sha }}
           tag_name: rustudio-v33-1004031
           name: RuStudio V33 — permanent background on upstream 0.11.1
           body: |
