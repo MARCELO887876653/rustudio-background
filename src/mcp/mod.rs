@@ -936,7 +936,13 @@ impl crate::app::Editor {
             return false;
         }
         let scope = self.background_project_scope(&context);
-        if !approval.matches(scope.as_ref(), &context) || !context.service_available {
+        // Foreground Play/Stop and Activity hand-offs can briefly report that
+        // the Android keep-alive environment is unavailable. Preserve the
+        // durable approval and runtime grant while foregrounded; enforce the
+        // environment strictly again as soon as the app is suspended.
+        if !approval.matches(scope.as_ref(), &context)
+            || (self.app_suspended && (!context.service_available || !context.unlocked))
+        {
             if self.mcp.background_grant.is_some() { self.clear_background_runtime(); }
             return false;
         }
