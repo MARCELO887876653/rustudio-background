@@ -100,10 +100,18 @@ pub fn validate_xml(bytes: &[u8]) -> Result<(), String> {
 pub fn visual_class_allowed(class: &str) -> bool {
     rustudio_core::doc::is_a(class, "BasePart")
         || rustudio_core::doc::is_a(class, "GuiObject")
+        || rustudio_core::doc::is_a(class, "LayerCollector")
+        || rustudio_core::doc::is_a(class, "Constraint")
+        || rustudio_core::doc::is_a(class, "Light")
+        || rustudio_core::doc::is_a(class, "PostEffect")
+        || rustudio_core::doc::is_a(class, "SoundEffect")
+        || rustudio_core::doc::is_a(class, "UIComponent")
         || matches!(
             class,
             "Model"
                 | "Folder"
+                | "WorldModel"
+                | "Camera"
                 | "Attachment"
                 | "SurfaceAppearance"
                 | "SpecialMesh"
@@ -123,15 +131,74 @@ pub fn visual_class_allowed(class: &str) -> bool {
                 | "Smoke"
                 | "Sparkles"
                 | "Sound"
+                | "SoundGroup"
+                | "ScreenGui"
+                | "BillboardGui"
+                | "SurfaceGui"
                 | "UICorner"
                 | "UIStroke"
                 | "UIGradient"
                 | "UIListLayout"
                 | "UIGridLayout"
+                | "UIPageLayout"
+                | "UITableLayout"
                 | "UIScale"
                 | "UIPadding"
                 | "UIAspectRatioConstraint"
+                | "UISizeConstraint"
+                | "UITextSizeConstraint"
+                | "UIFlexItem"
+                | "Sky"
+                | "Atmosphere"
+                | "Clouds"
+                | "BloomEffect"
+                | "BlurEffect"
+                | "ColorCorrectionEffect"
+                | "DepthOfFieldEffect"
+                | "SunRaysEffect"
         )
+}
+
+/// Counts imported instances without counting the structural DataModel root.
+/// WeakDom::descendants() includes that root as its first item.
+pub fn instance_counts(dom: &rbx_dom_weak::WeakDom) -> (usize, usize) {
+    let root = dom.root_ref();
+    let mut count = 0;
+    let mut scripts = 0;
+    for inst in dom.descendants().filter(|inst| inst.referent() != root) {
+        count += 1;
+        if rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer") {
+            scripts += 1;
+        }
+    }
+    (count, scripts)
+}
+
+/// Validates a staged background import before any instance is pasted.
+/// Only the structural DataModel root is skipped; every imported instance is checked.
+pub fn validate_visual_dom(dom: &rbx_dom_weak::WeakDom) -> Result<(usize, usize), String> {
+    let (count, scripts) = instance_counts(dom);
+    if count == 0 {
+        return Err("O arquivo não contém instâncias importáveis.".into());
+    }
+    if count > MAX_INSTANCES {
+        return Err("A importação em segundo plano permite no máximo 2.048 instâncias.".into());
+    }
+    if scripts > 0 {
+        return Err(format!(
+            "A importação em segundo plano bloqueia scripts executáveis ({scripts} encontrados)."
+        ));
+    }
+    let root = dom.root_ref();
+    if let Some(inst) = dom.descendants().find(|inst| {
+        inst.referent() != root && !visual_class_allowed(inst.class.as_str())
+    }) {
+        return Err(format!(
+            "A importação em segundo plano não permite a classe {:?}; somente objetos visuais/áudio aprovados.",
+            inst.class
+        ));
+    }
+    Ok((count, scripts))
 }
 
 #[cfg(test)]
@@ -237,13 +304,132 @@ mod tests {
     }
 
     #[test]
-    fn visual_allowlist_excludes_scripts() {
-        assert!(visual_class_allowed("Part"));
-        assert!(visual_class_allowed("MeshPart"));
-        assert!(visual_class_allowed("Model"));
-        assert!(visual_class_allowed("SurfaceAppearance"));
-        assert!(!visual_class_allowed("Script"));
-        assert!(!visual_class_allowed("ModuleScript"));
-        assert!(!visual_class_allowed("RemoteEvent"));
+    fn visual_allowlist_covers_normal_scene_ui_and_audio_classes_but_not_code() {
+        for class in [
+            "Part", "MeshPart", "Model", "Folder", "Attachment",
+            "Frame", "TextLabel", "ImageLabel", "ScreenGui",
+            "BillboardGui", "SurfaceGui", "SurfaceAppearance",
+            "Decal", "Texture", "Sound", "SoundGroup",
+            "PointLight", "ParticleEmitter", "UICorner", "UIPageLayout",
+        ] {
+            assert!(visual_class_allowed(class), "{class} should be allowed");
+        }
+        for class in [
+            "DataModel", "Script", "LocalScript", "ModuleScript",
+            "CoreScript", "RemoteEvent", "RemoteFunction",
+        ] {
+            assert!(!visual_class_allowed(class), "{class} must stay blocked");
+        }
+    }
+
+    #[test]
+    fn validates_rbxmx_visual_scene_and_ui_without_rejecting_datamodel_root() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let mut source = Document::new_place();
+        let workspace = source.workspace().unwrap();
+        let model = source.insert(
+            workspace,
+            InstanceBuilder::new("Model").with_name("VisualPackage"),
+        );
+        source.insert(model, InstanceBuilder::new("Part").with_name("Part"));
+        let folder = source.insert(
+            model,
+            InstanceBuilder::new("Folder").with_name("Folder"),
+        );
+        let screen = source.insert(
+            folder,
+            InstanceBuilder::new("ScreenGui").with_name("ScreenGui"),
+        );
+        let frame = source.insert(
+            screen,
+            InstanceBuilder::new("Frame").with_name("Frame"),
+        );
+        source.insert(
+            frame,
+            InstanceBuilder::new("TextLabel").with_name("TextLabel"),
+        );
+        source.insert(
+            frame,
+            InstanceBuilder::new("ImageLabel").with_name("ImageLabel"),
+        );
+
+        let bytes = source.encode(&[model], true).unwrap();
+        let dom = Document::decode(&bytes).unwrap();
+        assert_eq!(
+            dom.get_by_ref(dom.root_ref()).unwrap().class.as_str(),
+            "DataModel"
+        );
+        assert_eq!(validate_visual_dom(&dom).unwrap(), (7, 0));
+    }
+
+    #[test]
+    fn validates_png_and_audio_as_visual_background_assets() {
+        let mut png = Vec::new();
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([120, 40, 220, 255]));
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+
+        for (target, expected_class) in [
+            (rustudio_core::asset_import::TargetKind::GuiObject, "ImageLabel"),
+            (rustudio_core::asset_import::TargetKind::Workspace, "Decal"),
+        ] {
+            let dom = rustudio_core::asset_import::import_local_bytes(
+                "test-axiom.png",
+                &png,
+                None,
+                target,
+            )
+            .unwrap();
+            assert_eq!(validate_visual_dom(&dom).unwrap(), (1, 0));
+            let root = dom.root_ref();
+            let imported = dom
+                .descendants()
+                .find(|inst| inst.referent() != root)
+                .unwrap();
+            assert_eq!(imported.class.as_str(), expected_class);
+        }
+
+        let wav = b"RIFF\0\0\0\0WAVE";
+        let audio = rustudio_core::asset_import::import_local_bytes(
+            "test-tone.wav",
+            wav,
+            None,
+            rustudio_core::asset_import::TargetKind::Workspace,
+        )
+        .unwrap();
+        assert_eq!(validate_visual_dom(&audio).unwrap(), (1, 0));
+        let root = audio.root_ref();
+        let sound = audio
+            .descendants()
+            .find(|inst| inst.referent() != root)
+            .unwrap();
+        assert_eq!(sound.class.as_str(), "Sound");
+    }
+
+    #[test]
+    fn staged_rbxmx_rejects_executable_scripts() {
+        use rbx_dom_weak::InstanceBuilder;
+        use rustudio_core::doc::Document;
+
+        let mut source = Document::new_place();
+        let workspace = source.workspace().unwrap();
+        let model = source.insert(
+            workspace,
+            InstanceBuilder::new("Model").with_name("UnsafePackage"),
+        );
+        source.insert(
+            model,
+            InstanceBuilder::new("Script").with_name("BlockedScript"),
+        );
+        let bytes = source.encode(&[model], true).unwrap();
+        let dom = Document::decode(&bytes).unwrap();
+        let error = validate_visual_dom(&dom).unwrap_err();
+        assert!(error.contains("scripts executáveis"), "{error}");
     }
 }
