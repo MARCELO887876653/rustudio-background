@@ -1108,6 +1108,13 @@ impl Editor {
         let staged_background = self.app_suspended;
         #[cfg(not(target_os = "android"))]
         let staged_background = false;
+        // Check free memory before reading the staged file into the decoder buffer.
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        if rustudio_core::platform::low_memory()
+            || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
+        {
+            return Err("Memória disponível insuficiente (é necessário pelo menos 1 GiB livre) para importar o modelo.".into());
+        }
         let (file, bytes) = if staged_background {
             let spec = req(a, "file")?;
             let root = rustudio_core::paths::home().join("MCP-Imports");
@@ -1133,16 +1140,10 @@ impl Editor {
             std::fs::File::open(&file).map_err(|e| e.to_string())?
                 .take(MAX_MODEL + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
             if bytes.len() as u64 > MAX_MODEL {
-                return Err("Model exceeds the 64 MiB import limit.".into());
+                return Err("O modelo excede o limite de 64 MiB da importação MCP em primeiro plano.".into());
             }
             (file, bytes)
         };
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        if rustudio_core::platform::low_memory()
-            || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024)
-        {
-            return Err("Insufficient available memory to import a model.".into());
-        }
         let dom = rustudio_core::doc::Document::decode(&bytes)
             .map_err(|e| format!("{}: {e}", file.display()))?;
         let count = dom.descendants().count();
@@ -2361,6 +2362,10 @@ impl Editor {
             Some(v) => Some(v.as_u64().ok_or("expected_price must be a non-negative integer")?),
         };
         let resolve_image_id = flag(a, "resolve_image_id", true);
+        // Each worker reads its whole asset into memory; keep Android batches conservative.
+        #[cfg(target_os = "android")]
+        let concurrency = num(a, "concurrency").unwrap_or(2.0).clamp(1.0, 4.0) as usize;
+        #[cfg(not(target_os = "android"))]
         let concurrency = num(a, "concurrency").unwrap_or(12.0).clamp(1.0, 32.0) as usize;
         let manifest_path = match a.get("manifest_path") {
             None | Some(J::Null) => None,

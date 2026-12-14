@@ -47,7 +47,9 @@ fn staged_path(root: &std::path::Path, relative: &str) -> Result<PathBuf, String
         return Err("Arquivo fora da área de importação".into());
     }
     if file.metadata().map_err(|e| e.to_string())?.len() > 64 * 1024 * 1024 {
-        return Err("Arquivo excede 64 MiB".into());
+        return Err(
+            "O arquivo excede o limite de 64 MiB por arquivo do importador Android.".into(),
+        );
     }
     Ok(file)
 }
@@ -162,6 +164,7 @@ impl Editor {
             egui::Modal::new(egui::Id::new("android_storage_import_review")).show(ctx, |ui| {
                 ui.set_max_width((ctx.content_rect().width()-40.0).clamp(180.0,520.0));
                 ui.heading("Importar arquivos / ZIP");
+                ui.label("Limites: 64 MiB por arquivo, 128 MiB por ZIP e 256 MiB no total. A cópia é feita em blocos, com progresso.");
                 ui.label("Revise os arquivos. Scripts novos ficam desativados. Não publica assets automaticamente. Se estiver em Team Create, as inserções alteram o mapa compartilhado.");
                 ui.radio_value(&mut plan.base, None, "Manter mapa atual");
                 egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {

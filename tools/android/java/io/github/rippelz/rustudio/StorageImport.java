@@ -56,13 +56,17 @@ final class StorageImport {
         else if(data.getData()!=null)uris.add(data.getData());
         if(uris.isEmpty()){complete(null);return;}
         if(uris.size()>ImportArchive.MAX_SELECTION){Toast.makeText(activity,"Selecione até 32 arquivos",Toast.LENGTH_LONG).show();saf();return;}
-        stage(batch->{for(Uri uri:uris){
-            String name="arquivo";
-            try(Cursor c=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
-                if(c!=null&&c.moveToFirst())name=c.getString(0);
+        stage(uris.size(),batch->{for(Uri uri:uris){
+            String name="arquivo";long size=-1;
+            try(Cursor c=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)){
+                if(c!=null&&c.moveToFirst()){
+                    name=c.getString(0);
+                    int sizeColumn=c.getColumnIndex(OpenableColumns.SIZE);
+                    if(sizeColumn>=0&&!c.isNull(sizeColumn))size=c.getLong(sizeColumn);
+                }
             }catch(Exception ignored){}
             if(name==null)name="arquivo";
-            final Uri u=uri;batch.add(name,()->activity.getContentResolver().openInputStream(u));
+            final Uri u=uri;batch.add(name,()->activity.getContentResolver().openInputStream(u),size);
         }});
     }
     private void volumes(){
@@ -104,29 +108,51 @@ final class StorageImport {
             }).setPositiveButton("Importar selecionados",(d,w)->{
                 if(selected.isEmpty()){browse(dir);return;}
                 ArrayList<File> files=new ArrayList<>(selected);
-                stage(batch->{for(File f:files)batch.add(f.getName(),()->{
+                stage(files.size(),batch->{for(File f:files)batch.add(f.getName(),()->{
                     if(!allowed()||!f.isFile()||!f.canRead())throw new IOException("Acesso revogado ou arquivo indisponível");
                     return new FileInputStream(f);
-                });});
+                },f.length());});
             }).setNeutralButton("Limpar seleção",(d,w)->{selected.clear();browse(dir);})
             .setNegativeButton("Cancelar",(d,w)->complete(null)).setOnCancelListener(d->complete(null)).create();
         dialog.show();
     }
     interface Work {void run(ImportArchive batch);}
-    private void stage(Work work){
+    private static String formatBytes(long value){
+        if(value<1024)return value+" B";
+        if(value<1024L*1024)return String.format(Locale.ROOT,"%.1f KiB",value/1024.0);
+        return String.format(Locale.ROOT,"%.1f MiB",value/(1024.0*1024.0));
+    }
+    private void stage(int total,Work work){
+        ProgressDialog progress=new ProgressDialog(activity);
+        progress.setTitle("Preparando importação");
+        progress.setMessage("Aguarde enquanto os arquivos são copiados em blocos.");
+        progress.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        progress.setMax(100);progress.setIndeterminate(true);progress.setCancelable(false);progress.show();
         new Thread(()->{
             try{
                 File dir=new File(activity.getFilesDir(),"storage-imports/"+UUID.randomUUID());
-                ImportArchive batch=new ImportArchive(dir);work.run(batch);
+                ImportArchive batch=new ImportArchive(dir);
+                batch.setSelectionTotal(total);
+                batch.setProgressListener((name,copied,expected,selection,selectionCount)->activity.runOnUiThread(()->{
+                    if(!progress.isShowing())return;
+                    String message="Arquivo "+selection+"/"+selectionCount+"\n"+name+"\n"+formatBytes(copied);
+                    if(expected>0)message+=" / "+formatBytes(expected);
+                    progress.setMessage(message);
+                    if(expected>0){
+                        progress.setIndeterminate(false);
+                        progress.setProgress((int)Math.min(100,(copied*100L)/expected));
+                    }else progress.setIndeterminate(true);
+                }));
+                work.run(batch);
                 JSONArray array=new JSONArray();
                 for(ImportArchive.Entry e:batch.entries){
                     JSONObject item=new JSONObject();item.put("name",e.name);item.put("path",e.path==null?JSONObject.NULL:e.path);item.put("status",e.status);array.put(item);
                 }
                 File manifest=new File(dir,"manifest.json");
                 try(Writer out=new OutputStreamWriter(new FileOutputStream(manifest),java.nio.charset.StandardCharsets.UTF_8)){out.write(array.toString());}
-                activity.runOnUiThread(()->complete(manifest.getAbsolutePath()));
+                activity.runOnUiThread(()->{if(progress.isShowing())progress.dismiss();complete(manifest.getAbsolutePath());});
             }catch(Exception e){
-                activity.runOnUiThread(()->{Toast.makeText(activity,"Falha ao preparar importação: "+e.getMessage(),Toast.LENGTH_LONG).show();complete(null);});
+                activity.runOnUiThread(()->{if(progress.isShowing())progress.dismiss();Toast.makeText(activity,"Falha ao preparar importação: "+e.getMessage(),Toast.LENGTH_LONG).show();complete(null);});
             }
         },"storage-import").start();
     }

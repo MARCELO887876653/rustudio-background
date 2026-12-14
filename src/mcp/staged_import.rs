@@ -3,33 +3,38 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
-pub const MAX_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_INSTANCES: usize = 2048;
 
 pub fn read_model(root: &Path, spec: &str) -> Result<(PathBuf, Vec<u8>), String> {
-    fs::create_dir_all(root).map_err(|_| "Private storage unavailable".to_string())?;
+    fs::create_dir_all(root).map_err(|_| "Armazenamento privado indisponível".to_string())?;
     let root_meta =
-        fs::symlink_metadata(root).map_err(|_| "Private storage unavailable".to_string())?;
+        fs::symlink_metadata(root).map_err(|_| "Armazenamento privado indisponível".to_string())?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err("Private MCP-Imports storage is not a regular directory".into());
+        return Err("A pasta privada MCP-Imports não é um diretório válido".into());
     }
-    let root = fs::canonicalize(root).map_err(|_| "Private storage unavailable".to_string())?;
+    let root =
+        fs::canonicalize(root).map_err(|_| "Armazenamento privado indisponível".to_string())?;
     let candidate = if let Some(name) = spec.strip_prefix("@model/") {
         let rel = Path::new(name);
         if rel.components().count() != 1
             || !matches!(rel.components().next(), Some(Component::Normal(_)))
         {
-            return Err("Invalid staged file".into());
+            return Err("Arquivo preparado para importação inválido".into());
         }
         root.join(rel)
     } else {
         PathBuf::from(spec)
     };
-    let meta = fs::symlink_metadata(&candidate).map_err(|_| "Invalid staged file".to_string())?;
+    let meta = fs::symlink_metadata(&candidate)
+        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
     if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
-        return Err("Model must be a regular file of at most 4 MiB".into());
+        return Err(
+            "O modelo deve ser um arquivo .rbxmx regular, não vazio e de até 32 MiB.".into(),
+        );
     }
-    let path = fs::canonicalize(&candidate).map_err(|_| "Invalid staged file".to_string())?;
+    let path = fs::canonicalize(&candidate)
+        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
     if path.parent() != Some(root.as_path())
         || !path.starts_with(&root)
         || !path
@@ -37,26 +42,45 @@ pub fn read_model(root: &Path, spec: &str) -> Result<(PathBuf, Vec<u8>), String>
             .and_then(|v| v.to_str())
             .is_some_and(|v| v.eq_ignore_ascii_case("rbxmx"))
     {
-        return Err("File outside the authorized MCP-Imports folder".into());
+        return Err("Arquivo fora da pasta MCP-Imports autorizada".into());
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    fs::File::open(&path)
-        .map_err(|_| "Invalid staged file".to_string())?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "Invalid staged file".to_string())?;
-    if bytes.is_empty() || bytes.len() as u64 > MAX_BYTES {
-        return Err("Model exceeds 4 MiB".into());
+    // The decoder needs one contiguous byte slice, but the file is read in
+    // bounded 64 KiB chunks and never reserves the full untrusted metadata size.
+    let mut input = fs::File::open(&path)
+        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = input
+            .read(&mut chunk)
+            .map_err(|_| "Falha ao ler o modelo preparado.".to_string())?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() as u64 + n as u64 > MAX_BYTES {
+            return Err(
+                "O modelo excede o limite de 32 MiB da importação MCP em segundo plano.".into(),
+            );
+        }
+        bytes.try_reserve(n).map_err(|_| {
+            "Memória insuficiente para preparar o modelo; libere memória e tente novamente."
+                .to_string()
+        })?;
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.is_empty() {
+        return Err("O modelo preparado está vazio.".into());
     }
     validate_xml(&bytes)?;
     Ok((path, bytes))
 }
 
 pub fn validate_xml(bytes: &[u8]) -> Result<(), String> {
-    let xml = std::str::from_utf8(bytes).map_err(|_| "Model must be XML UTF-8".to_string())?;
+    let xml = std::str::from_utf8(bytes)
+        .map_err(|_| "O modelo precisa estar em XML UTF-8".to_string())?;
     let trimmed = xml.trim_start_matches('\u{feff}').trim_start();
     if !(trimmed.starts_with("<?xml") || trimmed.starts_with("<roblox")) {
-        return Err("Model must be XML UTF-8".into());
+        return Err("O modelo precisa estar em XML UTF-8".into());
     }
     let upper = xml.to_ascii_uppercase();
     let normalized = upper
@@ -68,7 +92,7 @@ pub fn validate_xml(bytes: &[u8]) -> Result<(), String> {
         || normalized.contains(" SYSTEM ")
         || normalized.contains(" PUBLIC ")
     {
-        return Err("XML invalid or with declarations not permitted".into());
+        return Err("O XML contém declarações externas não permitidas.".into());
     }
     Ok(())
 }
@@ -166,8 +190,48 @@ mod tests {
         .is_err());
         let root = temp_root();
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("large.rbxmx"), vec![b'x'; MAX_BYTES as usize + 1]).unwrap();
-        assert!(read_model(&root, "@model/large.rbxmx").is_err());
+        use std::fs::File;
+        File::create(root.join("large.rbxmx"))
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        assert!(read_model(&root, "@model/large.rbxmx")
+            .unwrap_err()
+            .contains("32 MiB"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn accepts_real_rbxmx_larger_than_previous_four_mib_limit() {
+        use rustudio_core::doc::Document;
+        let root = temp_root();
+        fs::create_dir_all(&root).unwrap();
+        let original = Document::new_place().encode_all(true).unwrap();
+        let closing = b"</roblox>";
+        let at = original
+            .windows(closing.len())
+            .position(|w| w == closing)
+            .expect("encoded place has a roblox root");
+        let target = 8 * 1024 * 1024;
+        let padding = target.saturating_sub(original.len() + 7);
+        let mut large = Vec::with_capacity(original.len() + padding + 7);
+        large.extend_from_slice(&original[..at]);
+        large.extend_from_slice(b"<!--");
+        large.resize(large.len() + padding, b'x');
+        large.extend_from_slice(b"-->");
+        large.extend_from_slice(&original[at..]);
+        assert!(large.len() > 4 * 1024 * 1024);
+        fs::write(root.join("large.rbxmx"), &large).unwrap();
+
+        let (path, bytes) = read_model(&root, "@model/large.rbxmx").unwrap();
+        assert_eq!(
+            path.file_name().and_then(|n| n.to_str()),
+            Some("large.rbxmx")
+        );
+        assert_eq!(bytes.len(), large.len());
+        let decoded = Document::decode(&bytes).expect("large staged RBXMX decodes");
+        assert!(!decoded.descendants().is_empty());
+
         fs::remove_dir_all(root).unwrap();
     }
 

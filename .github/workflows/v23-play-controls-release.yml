@@ -1,5 +1,5 @@
-name: RuStudio V30 upstream 0.11.1 signed ARM64 release
-# This workflow builds the selected V25 source ref and signs with the existing V19 certificate.
+name: RuStudio V31 import limits 0.11.1 signed ARM64 release
+# This workflow builds the selected V31 source ref and signs with the existing V19 certificate.
 
 on:
   workflow_dispatch:
@@ -29,11 +29,11 @@ permissions:
   contents: write
 
 concurrency:
-  group: rustudio-v30-upstream-0.11.1-1004028
+  group: rustudio-v31-import-limits-0.11.1-1004029
   cancel-in-progress: false
 
 env:
-  ANDROID_VERSION_CODE: "1004028"
+  ANDROID_VERSION_CODE: "1004029"
   CARGO_INCREMENTAL: 0
   # Keep the filtered regression builds quick; Android release settings below are unchanged.
   CARGO_PROFILE_TEST_OPT_LEVEL: 0
@@ -65,11 +65,19 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
           checks = {
+              "background MCP import limit is 32 MiB": ('src/mcp/staged_import.rs', 'pub const MAX_BYTES: u64 = 32 * 1024 * 1024;'),
+              "background MCP import streams in 64 KiB chunks": ('src/mcp/staged_import.rs', 'let mut chunk = [0u8; 64 * 1024];'),
+              "background MCP import memory guard": ('src/mcp/exec.rs', 'available >= 1024'),
+              "Android import progress dialog": ('tools/android/java/io/github/rippelz/rustudio/StorageImport.java', 'ProgressDialog.STYLE_HORIZONTAL'),
+              "Android import byte progress": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'n-lastReport>=256L*1024'),
+              "Android import Portuguese size errors": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'O arquivo ZIP excede o limite de 128 MiB.'),
+              "Android ZIP traversal protection": ('tools/android/java/io/github/rippelz/rustudio/ImportArchive.java', 'part.equals("..")'),
               "official 0.11.1 base": ('Cargo.toml', 'version = "0.11.1"'),
               "upload_asset schema": ('src/mcp/tools.rs', 'tool!("upload_asset"'),
               "upload_assets schema": ('src/mcp/tools.rs', 'tool!("upload_assets"'),
               "upload_asset dispatch": ('src/mcp/exec.rs', '"upload_asset" => self.mcp_upload_asset(a)'),
               "upload_assets dispatch": ('src/mcp/exec.rs', '"upload_assets" => self.mcp_upload_assets(a)'),
+              "Android bulk upload concurrency cap": ('src/mcp/exec.rs', 'num(a, "concurrency").unwrap_or(2.0).clamp(1.0, 4.0)'),
               "play_select schema": ('src/mcp/tools.rs', 'tool!("play_select"'),
               "play_move_tool schema": ('src/mcp/tools.rs', 'tool!("play_move_tool"'),
               "play_test_report schema": ('src/mcp/tools.rs', 'tool!("play_test_report"'),
@@ -125,6 +133,10 @@ jobs:
           rustc --edition=2021 --test src/mcp/play_lifecycle.rs -o "$RUNNER_TEMP/play-lifecycle-tests"
           "$RUNNER_TEMP/play-lifecycle-tests" --quiet
           python3 tools/migration/test-v30-play-ack.py
+
+      - name: Focused large MCP model import test
+        run: |
+          CARGO_BUILD_JOBS=2 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test --locked --bin rustudio mcp::staged_import::tests::accepts_real_rbxmx_larger_than_previous_four_mib_limit -- --exact
 
       - name: Focused Android storage ZIP tests
         run: |
@@ -183,7 +195,7 @@ jobs:
             -alias rustudio-v19-release >/dev/null
           echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
 
-      - name: Build V30 upstream 0.11.1 ARM64 release APK
+      - name: Build V31 import limits 0.11.1 ARM64 release APK
         env:
           ANDROID_KEY_ALIAS: rustudio-v19-release
         run: |
@@ -199,7 +211,7 @@ jobs:
           "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
           grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
           version_code=$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")
-          test "$version_code" = "1004028"
+          test "$version_code" = "1004029"
           grep -F "versionName='0.11.1'" "$RUNNER_TEMP/badging.txt"
           unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
           grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
@@ -215,33 +227,34 @@ jobs:
           test "$expected" = "$actual"
           test "$actual" = c327ff88f970b311d25d41feedef1ef43ae471fef0467533bf33210ad0e40eff
           mkdir -p release-dist
-          cp "$apk" release-dist/RuStudio-V30-0.11.1-arm64.apk
-          (cd release-dist && sha256sum RuStudio-V30-0.11.1-arm64.apk > SHA256SUMS)
+          cp "$apk" release-dist/RuStudio-V31-0.11.1-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V31-0.11.1-arm64.apk > SHA256SUMS)
           printf 'package=io.github.rippelz.rustudio\nversionCode=%s\ncertificate_sha256=%s\n' \
             "$version_code" "$actual" > release-dist/RELEASE-INFO.txt
-          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V30-0.11.1-arm64.apk
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V31-0.11.1-arm64.apk
           cat release-dist/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         with:
-          name: rustudio-v30-upstream-0.11.1-arm64
+          name: rustudio-v31-import-limits-0.11.1-arm64
           path: release-dist/
           retention-days: 90
           if-no-files-found: error
 
-      - name: Publish V30 release asset for Samsung download
+      - name: Publish V31 release asset for Samsung download
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: rustudio-v30-1004028
-          name: RuStudio V30 — upstream 0.11.1
+          tag_name: rustudio-v31-1004029
+          name: RuStudio V31 — import limits on upstream 0.11.1
           body: |
-            ARM64 Android release based on official v0.11.1 for updating RuStudio V29. Returns Play acceptance promptly and exposes startup readiness via play_status; polls async startup in hidden frames. Retains explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
-            versionCode: 1004028 (V30: 1004028).
+            ARM64 Android release based on official v0.11.1 for updating RuStudio V30. Returns Play acceptance promptly and exposes startup readiness via play_status; polls async startup in hidden frames. Retains explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
+            versionCode: 1004029 (V31: 1004029).
             Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. The grant is revoked on lock, place/session change, service stop or permission change.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
-            The workflow runs focused background permission and ZIP tests and verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
+            Android import limits: 64 MiB per selected file, 128 MiB per ZIP, 256 MiB total staged content; streaming copies use 32 KiB buffers and show byte progress. Background MCP visual-only RBXMX staging is raised from 4 MiB to 32 MiB, read in 64 KiB chunks, guarded by at least 1 GiB available memory and still limited to 2,048 approved visual instances. ZIP path traversal protections remain enabled.
+            The workflow runs real 8 MiB file and >4 MiB ZIP staging tests, a real 8 MiB RBXMX read/decode test, and focused background/Play regressions. It verifies the existing V19 signing certificate plus zipalign -P 16. Physical Samsung interaction remains a separate final check.
           files: |
-            release-dist/RuStudio-V30-0.11.1-arm64.apk
+            release-dist/RuStudio-V31-0.11.1-arm64.apk
             release-dist/SHA256SUMS
             release-dist/RELEASE-INFO.txt
           draft: false

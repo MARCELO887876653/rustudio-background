@@ -176,7 +176,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Moves an instance under a new parent and/or renames it.",
         r#"{"path": PATH, "parent": PATH, "name": {"type": "string"}}"#, ["path"]),
     tool!("insert_model", Edit, true, true,
-        "Inserts a model under parent (default Workspace). Foreground: .rbxm/.rbxmx up to 64 MiB. Approved Android background: only a direct .rbxmx from the private MCP-Imports folder, up to 4 MiB, with visual-only classes and an explicit staged-visual-import permission. Use @model/name.rbxmx. Preview with dry_run; no scripts or arbitrary paths in background.",
+        "Inserts a model under parent (default Workspace). Foreground: .rbxm/.rbxmx up to 64 MiB. Approved Android background: only a direct .rbxmx from the private MCP-Imports folder, up to 32 MiB, with visual-only classes and an explicit staged-visual-import permission. Use @model/name.rbxmx. Preview with dry_run; no scripts or arbitrary paths in background.",
         r#"{"file":{"type":"string","description":"Absolute path in foreground, or @model/name.rbxmx in approved Android background"},"parent":{"type":"string"},"dry_run":{"type":"boolean","default":false},"allow_scripts":{"type":"boolean","default":false}}"#, ["file"]),
     tool!("apply_project", Edit, true, true,
         "Pushes a Rojo / Argon project into the open place: reads the project file (or the folder's default.project.json), compares every instance it maps with the place, and creates what's missing, sets what differs (script Source included) and, with delete_extra, deletes what the project's folders no longer have. dry_run (the default) only reports the plan. Applied as one undo step; on a live Team Create place script changes sync automatically in Live Scripting mode or become drafts to commit when Collaborative Editing is enabled.",
@@ -269,7 +269,7 @@ pub static TOOLS: &[ToolDef] = &[
             "group_id": {"type": "integer", "minimum": 1, "description": "Optional Roblox group ID to upload new assets under (omit for your personal account)"},
             "expected_price": {"type": "integer", "minimum": 0, "description": "Optional expected Robux price (creationContext.expectedPrice)"},
             "resolve_image_id": {"type": "boolean", "description": "For Decal/Image uploads, also resolve the underlying Image asset ID (default true)"},
-            "concurrency": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Parallel upload workers (default 12)"},
+            "concurrency": {"type": "integer", "minimum": 1, "maximum": 32, "description": "Parallel upload workers (Android default 2, capped at 4 to limit RAM; other platforms default 12, capped at 32)"},
             "manifest_path": {"type": "string", "description": "Optional absolute path to also save the resulting JSON manifest"}}"#, []),
     // ---- live
     tool!("team_create_commit_drafts", Live, true, false,
