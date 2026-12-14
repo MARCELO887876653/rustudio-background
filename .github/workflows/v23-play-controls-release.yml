@@ -134,6 +134,11 @@ jobs:
           "$RUNNER_TEMP/play-lifecycle-tests" --quiet
           python3 tools/migration/test-v30-play-ack.py
 
+      - name: Install native audio headers for the focused Rust test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev
+
       - name: Focused large MCP model import test
         run: |
           CARGO_BUILD_JOBS=2 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 cargo test --locked --bin rustudio mcp::staged_import::tests::accepts_real_rbxmx_larger_than_previous_four_mib_limit -- --exact
