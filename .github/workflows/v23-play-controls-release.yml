@@ -30,7 +30,7 @@ permissions:
 
 concurrency:
   group: rustudio-v32-permanent-background-0.11.1-1004030
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   ANDROID_VERSION_CODE: "1004030"
@@ -255,7 +255,7 @@ jobs:
           name: RuStudio V32 — permanent background on upstream 0.11.1
           body: |
             ARM64 Android release based on official v0.11.1 for updating RuStudio V31. Returns Play acceptance promptly and exposes startup readiness via play_status; polls async startup in hidden frames. Retains explicit all-files permission, local storage browser, private ZIP staging and per-file import review/results.
-            versionCode: 1004030 (V31: 1004029).
+            versionCode: 1004030 (V32: 1004030).
             Retains V24's separately authorized background Playtest, Luau and retained-GPU preview. Adds a default-off Team Create background permission bound to the exact joined universe/place; shared writes still require the Live tool group. Joining/leaving, local recovery/checkpoints and draft discard remain foreground-only. Explicit durable approval is bound to a saved local place or exact joined universe/place, token digest and separate options. Multiple Play sessions, suspension and app restarts retain approval. Lock, unavailable service and a different project block access without discarding it; explicit revocation deletes the approval. Token rotation requires new approval.
             Client/server Luau remains separately opt-in, bounded to 16 KiB and 30 seconds. Background 3D preview reads the retained GPU viewport target without requiring an MCP preview cache; it is the last completed frame, not a live redraw.
             Android import limits: 64 MiB per selected file, 128 MiB per ZIP, 256 MiB total staged content; streaming copies use 32 KiB buffers and show byte progress. Background MCP visual-only RBXMX staging is raised from 4 MiB to 32 MiB, read in 64 KiB chunks, guarded by at least 1 GiB available memory and still limited to 2,048 approved visual instances. ZIP path traversal protections remain enabled.

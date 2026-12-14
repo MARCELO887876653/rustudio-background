@@ -917,7 +917,7 @@ impl crate::app::Editor {
             });
             if !removed {
                 self.mcp.background_approval_error = Some(format!("Revogada nesta sessão, mas não foi possível apagar a autorização salva: {e}"));
-                self.warn("Falha ao persistir revogação. Não reinicie o app até resolver o armazenamento.".to_string());
+                // Keep the failure visible in the MCP permissions panel.
                 return;
             }
         }
@@ -959,11 +959,11 @@ impl crate::app::Editor {
         if self.app_suspended { return; }
         let context = self.background_context();
         let Some(scope) = self.background_project_scope(&context) else {
-            self.warn("Salve o projeto local antes de autorizar permanentemente, ou entre no Team Create autorizado.".to_string());
+            self.mcp.background_approval_error = Some("Salve o projeto local antes de autorizar permanentemente, ou entre no Team Create autorizado.".to_string());
             return;
         };
         let Some(approval) = background_session::PersistentApproval::authorize_local(scope, &context) else {
-            self.warn("Ative MCP com token, Keep-Alive e as permissões do projeto antes de autorizar.".to_string());
+            self.mcp.background_approval_error = Some("Ative MCP com token, Keep-Alive e as permissões do projeto antes de autorizar.".to_string());
             return;
         };
         if let Err(e) = self.mcp.persist_background_approval(Some(&approval)) {
