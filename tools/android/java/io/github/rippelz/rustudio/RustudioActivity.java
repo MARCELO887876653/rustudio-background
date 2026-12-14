@@ -1863,19 +1863,9 @@ public class RustudioActivity extends NativeActivity {
     }
 
     public void setOrientationMode(int mode) {
-        runOnUiThread(() -> {
-            int orientation;
-            if (mode == 1) {
-                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
-            } else if (mode == 2) {
-                orientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT;
-            } else if (mode == 3) {
-                orientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED;
-            } else {
-                orientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER;
-            }
-            setRequestedOrientation(orientation);
-        });
+        // V33: the editor, panels, importer and Play are always landscape.
+        // Ignore legacy saved portrait/free-orientation preferences.
+        runOnUiThread(() -> setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
     }
 
     @SuppressWarnings("deprecation")
