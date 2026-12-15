@@ -79,76 +79,76 @@ jobs:
             git checkout HEAD -- .github
             git add .github
             python3 - <<'PY'
-            from pathlib import Path
-            import subprocess
-            
-            upstream = "bf65533fee50b2aa4f6a172b92237b16b1100588"
-            expected = {"src/mcp/ui.rs", "src/plugin_host/ui_ribbon.rs"}
-            unmerged = set(subprocess.check_output(
-                ["git", "diff", "--name-only", "--diff-filter=U"], text=True
-            ).splitlines())
-            if unmerged != expected:
-                raise SystemExit(
-                    f"Unexpected V34 merge conflicts: {sorted(unmerged)}; "
-                    f"expected exactly {sorted(expected)}"
-                )
-            
-            resolutions = {
-                "src/mcp/ui.rs": [
-                    "            let state = web.state();",
-                    "            let client_names: Vec<String> = self.mcp.clients().into_iter().map(|c| c.name).collect();",
-                    "            relay_state_badge(&state, local_port, &client_names)",
-                ],
-                "src/plugin_host/ui_ribbon.rs": [
-                    "        let use_roblox = self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers);",
-                    "        let plugin_triggered = if use_roblox {",
-                    "            let (enabled, _) = self.promoted_button_state(stem);",
-                    "            enabled && self.trigger_promoted_plugin_button(stem)",
-                    "        } else {",
-                    "            false",
-                    "        };",
-                    "        if plugin_triggered {",
-                    "            self.tool = Tool::None;",
-                    "            return;",
-                    "        }",
-                    "        // Fall back to the native dragger if the Roblox plugin is unavailable or fails to fire.",
-                    "        self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;",
-                    "        self.plugins.native_mut().set_suite_enabled_pref(super::builtin_suite::DRAGGERS_ID, true);",
-                    "        self.sync_native_builtins();",
-                    "        if let Some(id) = self.plugins.active_plugin() {",
-                    "            self.plugin_bar.saved_tool = None;",
-                    "            self.plugins.trigger(Trigger::Deactivate(id));",
-                    "            self.tool = tool;",
-                    "        } else {",
-                    "            self.tool = self.tool.toggle(tool);",
-                    }",
-                ],
-            }
-            
-            for name, replacement_lines in resolutions.items():
-                path = Path(name)
-                lines = path.read_text().splitlines(keepends=True)
-                starts = [i for i, line in enumerate(lines) if line.startswith("<<<<<<< HEAD")]
-                if len(starts) != 1:
-                    raise SystemExit(f"Expected one conflict block in {name}, found {len(starts)}")
-                first = starts[0]
-                separator = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("=======")), None)
-                last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith(">>>>>>> ")), None)
-                if separator is None or last is None or last <= separator or upstream not in lines[last]:
-                    raise SystemExit(f"Unexpected conflict markers in {name}")
-                replacement_text = "\n".join(replacement_lines) + "\n"
-                merged = lines[:first] + [replacement_text] + lines[last + 1:]
-                if any(line.startswith(("<<<<<<< ", "=======", ">>>>>>> ")) for line in merged):
-                    raise SystemExit(f"Unresolved conflict markers remain in {name}")
-                path.write_text("".join(merged))
-                subprocess.run(["git", "add", name], check=True)
-                print(f"Resolved {name} by combining V33 and official 0.11.2 behavior")
-            
-            remaining = subprocess.check_output(
-                ["git", "diff", "--name-only", "--diff-filter=U"], text=True
-            ).splitlines()
-            if remaining:
-                raise SystemExit(f"Unresolved files remain: {remaining}")
+          from pathlib import Path
+          import subprocess
+          
+          upstream = "bf65533fee50b2aa4f6a172b92237b16b1100588"
+          expected = {"src/mcp/ui.rs", "src/plugin_host/ui_ribbon.rs"}
+          unmerged = set(subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+          ).splitlines())
+          if unmerged != expected:
+              raise SystemExit(
+                  f"Unexpected V34 merge conflicts: {sorted(unmerged)}; "
+                  f"expected exactly {sorted(expected)}"
+              )
+          
+          resolutions = {
+              "src/mcp/ui.rs": [
+                  "            let state = web.state();",
+                  "            let client_names: Vec<String> = self.mcp.clients().into_iter().map(|c| c.name).collect();",
+                  "            relay_state_badge(&state, local_port, &client_names)",
+              ],
+              "src/plugin_host/ui_ribbon.rs": [
+                  "        let use_roblox = self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers);",
+                  "        let plugin_triggered = if use_roblox {",
+                  "            let (enabled, _) = self.promoted_button_state(stem);",
+                  "            enabled && self.trigger_promoted_plugin_button(stem)",
+                  "        } else {",
+                  "            false",
+                  "        };",
+                  "        if plugin_triggered {",
+                  "            self.tool = Tool::None;",
+                  "            return;",
+                  "        }",
+                  "        // Fall back to the native dragger if the Roblox plugin is unavailable or fails to fire.",
+                  "        self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;",
+                  "        self.plugins.native_mut().set_suite_enabled_pref(super::builtin_suite::DRAGGERS_ID, true);",
+                  "        self.sync_native_builtins();",
+                  "        if let Some(id) = self.plugins.active_plugin() {",
+                  "            self.plugin_bar.saved_tool = None;",
+                  "            self.plugins.trigger(Trigger::Deactivate(id));",
+                  "            self.tool = tool;",
+                  "        } else {",
+                  "            self.tool = self.tool.toggle(tool);",
+                  }",
+              ],
+          }
+          
+          for name, replacement_lines in resolutions.items():
+              path = Path(name)
+              lines = path.read_text().splitlines(keepends=True)
+              starts = [i for i, line in enumerate(lines) if line.startswith("<<<<<<< HEAD")]
+              if len(starts) != 1:
+                  raise SystemExit(f"Expected one conflict block in {name}, found {len(starts)}")
+              first = starts[0]
+              separator = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("=======")), None)
+              last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith(">>>>>>> ")), None)
+              if separator is None or last is None or last <= separator or upstream not in lines[last]:
+                  raise SystemExit(f"Unexpected conflict markers in {name}")
+              replacement_text = "\n".join(replacement_lines) + "\n"
+              merged = lines[:first] + [replacement_text] + lines[last + 1:]
+              if any(line.startswith(("<<<<<<< ", "=======", ">>>>>>> ")) for line in merged):
+                  raise SystemExit(f"Unresolved conflict markers remain in {name}")
+              path.write_text("".join(merged))
+              subprocess.run(["git", "add", name], check=True)
+              print(f"Resolved {name} by combining V33 and official 0.11.2 behavior")
+          
+          remaining = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+          ).splitlines()
+          if remaining:
+              raise SystemExit(f"Unresolved files remain: {remaining}")
           PY
             echo "Resolved the two audited V33/0.11.2 source conflicts." >> "$GITHUB_STEP_SUMMARY"
           fi
