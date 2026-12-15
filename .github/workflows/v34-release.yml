@@ -193,7 +193,8 @@ jobs:
 
           checks = {
               "upstream version 0.11.2": ("Cargo.toml", 'version = "0.11.2"'),
-              "official Android build number 15": ("tools/android/.build-number", "15"),
+              "Android build script honors explicit versionCode": ("tools/android/build-apk.sh", 'VERSION_CODE="${ANDROID_VERSION_CODE:-'),
+              "V34 pins installable versionCode 1102015": (".github/workflows/v34-release.yml", 'ANDROID_VERSION_CODE: "1102015"'),
               "Android all-files permission": ("tools/android/AndroidManifest.xml", "android.permission.MANAGE_EXTERNAL_STORAGE"),
               "forced landscape manifest": ("tools/android/AndroidManifest.xml", 'android:screenOrientation="landscape"'),
               "landscape runtime enforcement": ("tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java", "SCREEN_ORIENTATION_LANDSCAPE"),
