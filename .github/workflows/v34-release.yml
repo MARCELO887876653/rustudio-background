@@ -2,7 +2,7 @@ name: RuStudio V34 — official 0.11.2, permanent background MCP, signed ARM64
 
 on:
   push:
-    branches: [background]
+    branches: [v34-upstream-0.11.2]
     paths:
       - ".github/workflows/v34-release.yml"
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      TARGET_BRANCH: ${{ env.TARGET_BRANCH }}
+      TARGET_BRANCH: v34-upstream-0.11.2
       BASE_SNAPSHOT: 99fabd496b003b03bbc13d437d619714398446c9
       UPSTREAM_BASE: 4bdf6d21be877aee411adc5fcb5c9e8f5bab42a5
       UPSTREAM_HEAD: bf65533fee50b2aa4f6a172b92237b16b1100588
