@@ -1,0 +1,403 @@
+name: RuStudio V34 — official 0.11.2, permanent background MCP, signed ARM64
+
+on:
+  push:
+    branches: [v34-upstream-0.11.2]
+    paths:
+      - ".github/workflows/v34-release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rustudio-v34-0.11.2-1102015
+  cancel-in-progress: false
+
+jobs:
+  android-arm64-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      TARGET_BRANCH: v34-upstream-0.11.2
+      BASE_SNAPSHOT: 99fabd496b003b03bbc13d437d619714398446c9
+      UPSTREAM_BASE: 4bdf6d21be877aee411adc5fcb5c9e8f5bab42a5
+      UPSTREAM_HEAD: bf65533fee50b2aa4f6a172b92237b16b1100588
+      ANDROID_VERSION_CODE: "1102015"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - name: Checkout the V34 migration branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+
+      - name: Three-way merge official 0.11.2 onto the homologated V33 source
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          HEAD_BEFORE="$(git rev-parse HEAD)"
+          mkdir -p "$RUNNER_TEMP/v34-merge"
+          printf 'V34 upstream migration diagnostics\n' > "$RUNNER_TEMP/v34-merge/merge-report.txt"
+
+          if grep -q 'version = "0.11.2"' Cargo.toml; then
+            echo "The branch already contains upstream 0.11.2; skipping merge and rebuilding the current source."
+            echo "source_sha=$HEAD_BEFORE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git remote add upstream https://github.com/rustudio-org/rustudio.git
+          git fetch --no-tags upstream \
+            refs/tags/v0.11.1:refs/tags/upstream-v0.11.1 \
+            refs/tags/v0.11.2:refs/tags/upstream-v0.11.2
+
+          BASE_COMMIT="$(git rev-parse 'refs/tags/upstream-v0.11.1^{commit}')"
+          NEW_COMMIT="$(git rev-parse 'refs/tags/upstream-v0.11.2^{commit}')"
+          BASE_TREE="$(git rev-parse "$BASE_SNAPSHOT^{tree}")"
+          OFFICIAL_BASE_TREE="$(git rev-parse "$BASE_COMMIT^{tree}")"
+          test "$BASE_COMMIT" = "$UPSTREAM_BASE"
+          test "$NEW_COMMIT" = "$UPSTREAM_HEAD"
+          test "$BASE_TREE" = "$OFFICIAL_BASE_TREE"
+
+          # V33's recorded upstream snapshot has the exact 0.11.1 tree but a
+          # synthetic parent. Graft it locally to the official 0.11.1 commit
+          # so Git performs a real three-way merge against the 0.11.2 tag.
+          git replace --graft "$BASE_SNAPSHOT" "$BASE_COMMIT"
+          MERGE_BASE="$(git merge-base HEAD "$NEW_COMMIT")"
+          test "$MERGE_BASE" = "$BASE_COMMIT"
+
+          if ! git merge --no-commit --no-ff "$NEW_COMMIT"; then
+            # Keep project workflows and reconcile only the two reviewed source overlaps.
+            git checkout HEAD -- .github
+            git add .github
+            python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+
+          upstream = "bf65533fee50b2aa4f6a172b92237b16b1100588"
+          expected = {"src/mcp/ui.rs", "src/plugin_host/ui_ribbon.rs"}
+          unmerged = set(subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+          ).splitlines())
+          if unmerged != expected:
+              raise SystemExit(
+                  f"Unexpected V34 merge conflicts: {sorted(unmerged)}; "
+                  f"expected exactly {sorted(expected)}"
+              )
+
+          resolutions = {
+              "src/mcp/ui.rs": """            let state = web.state();
+                      let client_names: Vec<String> = self.mcp.clients().into_iter().map(|c| c.name).collect();
+                      relay_state_badge(&state, local_port, &client_names)""",
+              "src/plugin_host/ui_ribbon.rs": """        let use_roblox = self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers);
+                  let plugin_triggered = if use_roblox {
+                      let (enabled, _) = self.promoted_button_state(stem);
+                      enabled && self.trigger_promoted_plugin_button(stem)
+                  } else {
+                      false
+                  };
+                  if plugin_triggered {
+                      self.tool = Tool::None;
+                      return;
+                  }
+                  // Keep V33's guaranteed native fallback when the Roblox plugin is unavailable or fails.
+                  self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;
+                  self.plugins.native_mut().set_suite_enabled_pref(super::builtin_suite::DRAGGERS_ID, true);
+                  self.sync_native_builtins();
+                  if let Some(id) = self.plugins.active_plugin() {
+                      self.plugin_bar.saved_tool = None;
+                      self.plugins.trigger(Trigger::Deactivate(id));
+                      self.tool = tool;
+                  } else {
+                      self.tool = self.tool.toggle(tool);
+                  }""",
+          }
+
+          for name, replacement in resolutions.items():
+              path = Path(name)
+              lines = path.read_text().splitlines(keepends=True)
+              starts = [i for i, line in enumerate(lines) if line.startswith("<<<<<<< HEAD")]
+              if len(starts) != 1:
+                  raise SystemExit(f"Expected one conflict block in {name}, found {len(starts)}")
+              first = starts[0]
+              separator = next((i for i in range(first + 1, len(lines)) if lines[i].startswith("=======")), None)
+              last = next((i for i in range(first + 1, len(lines)) if lines[i].startswith(">>>>>>> ")), None)
+              if separator is None or last is None or last <= separator or upstream not in lines[last]:
+                  raise SystemExit(f"Unexpected conflict markers in {name}")
+              merged = lines[:first] + [replacement + "\n"] + lines[last + 1:]
+              if any(line.startswith(("<<<<<<< ", "=======", ">>>>>>> ")) for line in merged):
+                  raise SystemExit(f"Unresolved conflict markers remain in {name}")
+              path.write_text("".join(merged))
+              subprocess.run(["git", "add", name], check=True)
+              print(f"Resolved {name} by combining V33 and official 0.11.2 behavior")
+
+          remaining = subprocess.check_output(
+              ["git", "diff", "--name-only", "--diff-filter=U"], text=True
+          ).splitlines()
+          if remaining:
+              raise SystemExit(f"Unresolved files remain: {remaining}")
+          PY
+            echo "Resolved the two audited V33/0.11.2 source conflicts." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Keep the V33/V34 release workflows and project-specific CI.
+          git checkout HEAD -- .github
+          git add -A
+
+          echo "Checking upstream version 0.11.2"
+          test "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" = "0.11.2"
+          echo "Checking explicit Android versionCode override 1102015"
+          test "$ANDROID_VERSION_CODE" = "1102015"
+          grep -q 'ANDROID_VERSION_CODE:-' tools/android/build-apk.sh
+          echo "Preserving V33 custom build number; the explicit versionCode above controls install ordering"
+          grep -q 'android.permission.MANAGE_EXTERNAL_STORAGE' tools/android/AndroidManifest.xml
+          grep -q 'android:screenOrientation="landscape"' tools/android/AndroidManifest.xml
+          grep -q 'SCREEN_ORIENTATION_LANDSCAPE' tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java
+
+          cat > UPSTREAM-VERSION.txt <<EOF
+          Upstream repository: https://github.com/rustudio-org/rustudio
+          Upstream release: v0.11.2
+          Upstream commit: $NEW_COMMIT
+          Previous upstream release: v0.11.1
+          Previous upstream commit: $BASE_COMMIT
+          Three-way base tree: $BASE_TREE
+          Android build number: 15
+          Android versionCode: 1102015
+          Project migration: V33 background MCP and Android import features retained
+          EOF
+          git add UPSTREAM-VERSION.txt
+
+          MERGED_TREE="$(git write-tree)"
+          SOURCE_SHA="$(printf '%s\n' 'V34: port official Rustudio 0.11.2 while retaining V33 background MCP' | git commit-tree "$MERGED_TREE" -p "$HEAD_BEFORE")"
+          git reset --hard "$SOURCE_SHA"
+          git replace -d "$BASE_SNAPSHOT" || true
+          git push origin "$SOURCE_SHA:refs/heads/$TARGET_BRANCH"
+          echo "source_sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "V34_SOURCE_SHA=$SOURCE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          echo "Official upstream: $NEW_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Three-way base: $BASE_COMMIT (tree $BASE_TREE)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify V34 version and retained V33 functionality
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          checks = {
+              "upstream version 0.11.2": ("Cargo.toml", 'version = "0.11.2"'),
+              "Android build script honors explicit versionCode": ("tools/android/build-apk.sh", 'VERSION_CODE="${ANDROID_VERSION_CODE:-'),
+              "V34 pins installable versionCode 1102015": (".github/workflows/v34-release.yml", 'ANDROID_VERSION_CODE: "1102015"'),
+              "Android all-files permission": ("tools/android/AndroidManifest.xml", "android.permission.MANAGE_EXTERNAL_STORAGE"),
+              "forced landscape manifest": ("tools/android/AndroidManifest.xml", 'android:screenOrientation="landscape"'),
+              "landscape runtime enforcement": ("tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java", "SCREEN_ORIENTATION_LANDSCAPE"),
+              "background visual import 32 MiB": ("src/mcp/staged_import.rs", "pub const MAX_BYTES: u64 = 32 * 1024 * 1024;"),
+              "background visual import bounded 64 KiB reads": ("src/mcp/staged_import.rs", "let mut chunk = [0u8; 64 * 1024];"),
+              "visual TextLabel support": ("src/mcp/staged_import.rs", '"TextLabel"'),
+              "visual ImageLabel support": ("src/mcp/staged_import.rs", '"ImageLabel"'),
+              "visual Part support": ("src/mcp/staged_import.rs", '"Part"'),
+              "script rejection in background importer": ("src/mcp/staged_import.rs", "scripts executáveis"),
+              "MCP file transfer 64 MiB cap": ("src/mcp/file_transfer.rs", "pub const MAX_TRANSFER_BYTES: u64 = 64 * 1024 * 1024;"),
+              "MCP background transfer 32 MiB cap": ("src/mcp/file_transfer.rs", "pub const MAX_BACKGROUND_BYTES: u64 = 32 * 1024 * 1024;"),
+              "MCP transfer chunks capped at 256 KiB": ("src/mcp/file_transfer.rs", "pub const MAX_CHUNK_BYTES: usize = 256 * 1024;"),
+              "persistent background Play authorization": ("src/mcp/background_session.rs", "fn authorized_background_play_start_survives_multiple_sessions()"),
+              "durable authorization disk round-trip": ("src/mcp/background_session.rs", "fn durable_approval_survives_disk_round_trip_and_new_runtime_document()"),
+              "Team Create identity bound to joined place": ("src/mcp/background_session.rs", "self.team_create_ids != ctx.team_create_ids"),
+              "Team Create separate authorization": ("src/mcp/background_session.rs", "permissions.live_team_create_authorized"),
+              "Play return and foreground resume regression": ("src/mcp/background_session.rs", "fn foreground_resume_and_play_return_preserve_approved_background_scope()"),
+              "Play selection MCP tool": ("src/mcp/tools.rs", 'tool!("play_select"'),
+              "Play move-tool MCP tool": ("src/mcp/tools.rs", 'tool!("play_move_tool"'),
+              "Play test-report MCP tool": ("src/mcp/tools.rs", 'tool!("play_test_report"'),
+              "chunked file transfer MCP tool": ("src/mcp/tools.rs", 'tool!("file_transfer_chunk"'),
+              "bulk asset upload MCP tool": ("src/mcp/tools.rs", 'tool!("upload_assets"'),
+              "background Play handoff": ("src/app.rs", "self.ed.start_pending_play(true);"),
+              "MCP relay status uses the official state helper": ("src/mcp/ui.rs", "relay_state_badge(&state, local_port, &client_names)"),
+              "MCP relay warning explains unavailable remote sessions": ("src/mcp/ui.rs", "relay_unready_warning(self.mcp.settings.enabled, relay_state.as_ref())"),
+              "relay warning regression test retained": ("src/mcp/ui.rs", "fn relay_badge_warns_and_shows_reason_even_when_local_port_is_listening()"),
+              "Roblox dragger activation checks actual plugin success": ("src/plugin_host/ui_ribbon.rs", "enabled && self.trigger_promoted_plugin_button(stem)"),
+              "active plugin is deactivated before native dragger selection": ("src/plugin_host/ui_ribbon.rs", "self.plugins.trigger(Trigger::Deactivate(id));"),
+              "native dragger fallback remains available": ("src/plugin_host/ui_ribbon.rs", "self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;"),
+              "Android document picker": ("tools/android/java/io/github/rippelz/rustudio/StorageImport.java", "Intent.ACTION_OPEN_DOCUMENT"),
+              "Android all-files settings route": ("tools/android/java/io/github/rippelz/rustudio/StorageImport.java", "ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION"),
+              "ZIP path traversal protection": ("tools/android/java/io/github/rippelz/rustudio/ImportArchive.java", 'part.equals("..")'),
+          }
+
+          failed = []
+          for label, (path, needle) in checks.items():
+              content = Path(path).read_text()
+              ok = needle in content
+              print(f'{"PASS" if ok else "FAIL"} {label}')
+              if not ok:
+                  failed.append(label)
+          if failed:
+              raise SystemExit(f"{len(failed)} V34 source checks failed: {failed}")
+          print(f"PASS {len(checks)}/{len(checks)} V34 source checks")
+          PY
+
+      - name: Run focused Play lifecycle regression
+        run: |
+          set -euo pipefail
+          rustc --edition=2021 --test src/mcp/play_lifecycle.rs -o "$RUNNER_TEMP/play-lifecycle-tests"
+          "$RUNNER_TEMP/play-lifecycle-tests" --quiet
+          python3 tools/migration/test-v30-play-ack.py
+
+      - name: Install native audio headers for focused Rust tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev
+
+      - name: Run focused background authorization, transfer, import and MCP server tests
+        run: |
+          set -euo pipefail
+          for filter in mcp::background_session::tests mcp::file_transfer::tests mcp::staged_import::tests mcp::server::tests mcp::ui::tests plugin_host::ui_ribbon::elide_tests; do
+            log="$RUNNER_TEMP/$(echo "$filter" | tr ':' '_').log"
+            CARGO_BUILD_JOBS=2 cargo test --locked --lib "$filter" -- --nocapture 2>&1 | tee "$log"
+            grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$log"
+          done
+
+      - name: Test upstream MCP relay continuity changes
+        run: |
+          set -euo pipefail
+          node --test scripts/mcp-relay.test.mjs
+
+      - name: Run focused Android ZIP/import tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/import-test"
+          javac --release 11 -d "$RUNNER_TEMP/import-test" \
+            tools/android/java/io/github/rippelz/rustudio/ImportArchive.java \
+            tools/android/tests/ImportArchiveTest.java
+          java -cp "$RUNNER_TEMP/import-test" io.github.rippelz.rustudio.ImportArchiveTest
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          ns = "{http://schemas.android.com/apk/res/android}"
+          manifest = ET.parse("tools/android/AndroidManifest.xml").getroot()
+          assert any(p.get(ns + "name") == "android.permission.MANAGE_EXTERNAL_STORAGE"
+                     for p in manifest.findall("uses-permission"))
+          activity = manifest.find("application/activity")
+          assert activity is not None and activity.get(ns + "screenOrientation") == "landscape"
+          java = Path("tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java").read_text()
+          assert "SCREEN_ORIENTATION_LANDSCAPE" in java
+          print("PASS Android all-files permission and landscape source checks")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Restore and validate the existing V19 signing keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_KEYSTORE_BASE64"
+          test -n "$RELEASE_STORE_PASSWORD"
+          test -n "$RELEASE_KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
+          python3 - "$keystore" <<'PY'
+          import base64, os, pathlib, sys
+          compact = "".join(os.environ["RELEASE_KEYSTORE_BASE64"].split())
+          pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(compact, validate=True))
+          PY
+          chmod 600 "$keystore"
+          ANDROID_KEYSTORE_PASS="$(printf '%s' "$RELEASE_STORE_PASSWORD" | tr -d '\r\n')"
+          ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
+          test -n "$ANDROID_KEYSTORE_PASS"
+          test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
+          printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' \
+            "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
+          keytool -list -keystore "$keystore" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS \
+            -alias rustudio-v19-release >/dev/null
+          echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build V34 official 0.11.2 ARM64 APK
+        env:
+          ANDROID_KEY_ALIAS: rustudio-v19-release
+        run: |
+          set -euo pipefail
+          bash tools/android/build-apk.sh --arm64
+
+      - name: Verify version, APK contents, V19 signature and P16 alignment
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="target/android/rustudio-0.11.2-arm64-v8a.apk"
+          test -s "$apk"
+          "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
+          version_code="$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")"
+          test "$version_code" = "1102015"
+          grep -F "versionName='0.11.2'" "$RUNNER_TEMP/badging.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'lib/arm64-v8a/librustudio_android.so' "$RUNNER_TEMP/apk-entries.txt"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signature.txt"
+          "$sdk/zipalign" -c -P 16 4 "$apk"
+          expected="$(keytool -list -v -keystore "$ANDROID_KEYSTORE" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release 2>/dev/null \
+            | awk '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')"
+          actual="$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")"
+          test -n "$expected"
+          test "$expected" = "$actual"
+          test "$actual" = c327ff88f970b311d25d41feedef1ef43ae471fef0467533bf33210ad0e40eff
+          mkdir -p release-dist
+          cp "$apk" release-dist/RuStudio-V34-0.11.2-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V34-0.11.2-arm64.apk > SHA256SUMS)
+          printf 'package=io.github.rippelz.rustudio\nversionName=0.11.2\nversionCode=%s\ncertificate_sha256=%s\nsource_sha=%s\n' \
+            "$version_code" "$actual" "$(git rev-parse HEAD)" > release-dist/RELEASE-INFO.txt
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V34-0.11.2-arm64.apk
+          cat release-dist/SHA256SUMS
+
+      - name: Upload V34 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v34-0.11.2-1102015-arm64
+          path: release-dist/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish V34 release for Samsung download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rustudio-v34-0.11.2-1102015
+          target_commitish: ${{ steps.merge.outputs.source_sha }}
+          name: RuStudio V34 — official 0.11.2 with permanent background MCP
+          body: |
+            ARM64 Android build based on official rustudio v0.11.2 (upstream commit bf65533fee50b2aa4f6a172b92237b16b1100588), ported onto the homologated V33 source.
+            Android versionCode 1102015 (official version 0.11.2, build number 15).
+            Retains V33 permanent project-bound background MCP authorization, background Play, chunked file transfer, approved visual-only RBXMX import with script rejection, broad in-app ZIP/file import, MANAGE_EXTERNAL_STORAGE and forced landscape.
+            Includes official 0.11.2 Android startup/audio fixes, MCP relay continuity and single-window routing, Asset Manager OBJ/MTL/ZIP imports, mobile Play/input fixes and editor updates.
+            Signed with the existing V19 release certificate and verified with zipalign -P 16. Physical Samsung testing remains separate.
+          files: |
+            release-dist/RuStudio-V34-0.11.2-arm64.apk
+            release-dist/SHA256SUMS
+            release-dist/RELEASE-INFO.txt
+          draft: false
+          prerelease: true
+          fail_on_unmatched_files: true
