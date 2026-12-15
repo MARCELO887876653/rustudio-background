@@ -741,7 +741,28 @@ impl Editor {
         };
         if plugin_triggered {
             self.tool = Tool::None;
+        let use_roblox = self.builtin_tools.use_roblox(rustudio_core::rustudio_settings::BuiltinTool::Draggers);
+        let plugin_triggered = if use_roblox {
+            let (enabled, _) = self.promoted_button_state(stem);
+            enabled && self.trigger_promoted_plugin_button(stem)
+        } else {
+            false
+        };
+        if plugin_triggered {
+            self.tool = Tool::None;
             return;
+        }
+        // Keep V33's guaranteed native fallback when the Roblox plugin is unavailable or fails.
+        self.builtin_tools.draggers = rustudio_core::rustudio_settings::ToolImpl::Rustudio;
+        self.plugins.native_mut().set_suite_enabled_pref(super::builtin_suite::DRAGGERS_ID, true);
+        self.sync_native_builtins();
+        if let Some(id) = self.plugins.active_plugin() {
+            self.plugin_bar.saved_tool = None;
+            self.plugins.trigger(Trigger::Deactivate(id));
+            self.tool = tool;
+        } else {
+            self.tool = self.tool.toggle(tool);
+        }
         }
         // If the Roblox button did not actually fire, select the native
         // editor tool directly. Persisted Built-in Suite preferences may

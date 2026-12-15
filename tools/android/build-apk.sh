@@ -246,7 +246,7 @@ fi
 ALIGNED_APK="$STAGE/aligned.apk"
 "$BUILD_TOOLS/zipalign" -f -p 4 "$STAGE/unaligned.apk" "$ALIGNED_APK"
 
-KEYSTORE="${ANDROID_KEYSTORE:-$OUT/debug.keystore}"
+KEYSTORE="${ANDROID_KEYSTORE:-$HOME/.android/debug.keystore}"
 KS_PASS="${ANDROID_KEYSTORE_PASS:-android}"
 KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
 KEY_PASS="${ANDROID_KEY_PASS:-android}"
@@ -259,6 +259,7 @@ if [ "$ISOLATED_QA" = 1 ]; then
 fi
 
 if [ ! -f "$KEYSTORE" ]; then
+    mkdir -p "$(dirname "$KEYSTORE")"
     echo "==> Generating debug keystore at $KEYSTORE"
     keytool -genkeypair -v \
         -keystore "$KEYSTORE" \

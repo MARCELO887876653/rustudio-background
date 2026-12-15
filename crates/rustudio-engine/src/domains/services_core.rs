@@ -538,7 +538,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
     }
     match name {
         "GetTextSize" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server) {
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
                 let v2_new: Function = lua.globals().get::<Table>("Vector2")?.get("new")?;
                 return Ok(MultiValue::from_iter([v2_new.call::<Value>((0.0, 0.0))?]));
             }
@@ -568,7 +568,7 @@ pub(super) fn call(lua: &Lua, owner: &str, name: &str, args: &MultiValue) -> mlu
             Ok(MultiValue::from_iter([v2_new.call::<Value>((w as f64, h as f64))?]))
         }
         "GetTextBoundsAsync" => {
-            if world(lua).is_ok_and(|w| w.side == Side::Server) {
+            if world(lua).is_ok_and(|w| w.side == Side::Server && w.mode != RunMode::Edit) {
                 return Err(rt_err("Typesetting is not enabled in this DataModel"));
             }
             let p = opt_inst(&arg(args, 1))
