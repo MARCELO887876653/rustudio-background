@@ -152,8 +152,12 @@ jobs:
           git checkout HEAD -- .github
           git add -A
 
+          echo "Checking upstream version 0.11.2"
           test "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" = "0.11.2"
-          test "$(tr -d '[:space:]' < tools/android/.build-number)" = "15"
+          echo "Checking explicit Android versionCode override 1102015"
+          test "$ANDROID_VERSION_CODE" = "1102015"
+          grep -q 'ANDROID_VERSION_CODE:-' tools/android/build-apk.sh
+          echo "Preserving V33 custom build number; the explicit versionCode above controls install ordering"
           grep -q 'android.permission.MANAGE_EXTERNAL_STORAGE' tools/android/AndroidManifest.xml
           grep -q 'android:screenOrientation="landscape"' tools/android/AndroidManifest.xml
           grep -q 'SCREEN_ORIENTATION_LANDSCAPE' tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java
