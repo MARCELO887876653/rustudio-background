@@ -327,6 +327,7 @@ jobs:
           ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
           test -n "$ANDROID_KEYSTORE_PASS"
           test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
           printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' \
             "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
           keytool -list -keystore "$keystore" -storetype JKS \
