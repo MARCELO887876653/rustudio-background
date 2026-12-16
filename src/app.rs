@@ -5983,7 +5983,7 @@ impl RustudioApp {
                     return Some(now + std::time::Duration::from_millis(250));
                 }
                 let step = ed.game.play_step(dt);
-                ed.play_tick_hidden(step);
+                ed.play_tick_hidden(step, self.egui_ctx.as_ref());
             }
             if let Some(ctx) = self.egui_ctx.clone() {
                 // (no overlays: nothing is drawn until the window shows)

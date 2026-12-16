@@ -6926,6 +6926,7 @@ impl Game {
         host: &mut dyn GameHost,
         no_ui: bool,
         events: &[egui::Event],
+        #[cfg(target_os = "android")] ctx: Option<&egui::Context>,
     ) {
         if let Some(session) = self.play.as_mut() {
             let game = &mut session.game;
@@ -6949,6 +6950,10 @@ impl Game {
             session.wheel_processed = false;
         }
 
+        #[cfg(target_os = "android")]
+        let consumed = if events.iter().any(|e| matches!(e, egui::Event::Touch { .. } | egui::Event::Text(_) | egui::Event::Key { .. })) {
+            ctx.map(|ctx| self.hidden_gui_input(ctx, events)).unwrap_or_default()
+        } else { Vec::new() };
         self.phys.clear();
         self.phys.ingest_events(events);
 
@@ -6962,6 +6967,8 @@ impl Game {
                 egui::Event::PointerButton { pos, button, pressed, .. }
                     if matches!(button, egui::PointerButton::Primary | egui::PointerButton::Secondary) =>
                 {
+                    #[cfg(target_os = "android")]
+                    if consumed.contains(pos) { continue; }
                     pointer_position = Some(*pos);
                     pointer_buttons.push((*pos, *button, *pressed));
                 }

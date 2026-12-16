@@ -156,3 +156,39 @@ mod tests {
             .contains("map changed"));
     }
 }
+
+pub fn viewport_pixel_uv(rect: Rect, x: f32, y: f32) -> Option<(f32,f32)> {
+    if !rect.is_finite() || !rect.is_positive() || !x.is_finite() || !y.is_finite()
+        || x < 0.0 || y < 0.0 || x >= rect.width() || y >= rect.height() { return None; }
+    Some((x / rect.width(), y / rect.height()))
+}
+
+pub struct PlayFrame {
+    id: u64, doc: u64, rect: Rect, width: f32, height: f32, expires: Instant,
+}
+impl PlayFrame {
+    pub fn new(id: u64, doc: u64, rect: Rect, width: f32, height: f32, now: Instant) -> Self {
+        Self { id, doc, rect, width, height, expires: now + std::time::Duration::from_secs(30) }
+    }
+    pub fn select(&self, id: u64, doc: u64, rect: Rect, x: f32, y: f32, now: Instant) -> Result<(f32,f32), String> {
+        if id != self.id || doc != self.doc || rect != self.rect || now >= self.expires {
+            return Err("Play frame expired or client viewport changed".into());
+        }
+        viewport_pixel_uv(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(self.width,self.height)), x,y)
+            .ok_or_else(|| "Click outside game image".into())
+    }
+}
+#[cfg(test)]
+#[test]
+fn v36_play_frame_bounds_and_identity() {
+    let rect = Rect::from_min_size(egui::pos2(20.0,30.0), egui::vec2(640.0,360.0));
+    let now = Instant::now();
+    let frame = PlayFrame::new(3, 9, rect, 1280.0, 720.0, now);
+    assert_eq!(frame.select(3,9,rect,320.0,540.0,now), Ok((0.25,0.75)));
+    assert!(frame.select(3,9,rect,1280.0,0.0,now).is_err());
+    assert!(frame.select(3,9,rect,f32::NAN,0.0,now).is_err());
+    assert!(frame.select(3,10,rect,0.0,0.0,now).is_err());
+    assert!(frame.select(4,9,rect,0.0,0.0,now).is_err());
+    assert!(frame.select(3,9,rect,0.0,0.0,now + std::time::Duration::from_secs(30)).is_err());
+    assert_eq!(viewport_pixel_uv(rect,320.0,180.0), Some((0.5,0.5)));
+}

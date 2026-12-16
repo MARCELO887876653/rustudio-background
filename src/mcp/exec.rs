@@ -262,7 +262,19 @@ impl Editor {
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
-            "ui_action" => self.mcp_ui_action(a).map(Into::into),
+            "ui_action" => {
+                #[cfg(target_os = "android")]
+                if self.app_suspended && self.game.play.is_some() {
+                    if s(a, "action") == Some("remote-view") {
+                        return Step::Wait(Op::PlayRemoteView { doc: self.game.doc.id, requested: false, settled: false, asked: Instant::now() }, Duration::from_secs(20));
+                    }
+                    if let Some(rest) = s(a, "action").and_then(|v| v.strip_prefix("remote-click:")) {
+                        return self.mcp_play_remote_click(rest).unwrap_or_else(|e| Step::Done(ToolResult::error(e)));
+                    }
+                    return Step::Done(ToolResult::error("Only game remote-view and remote-click are available during background Play."));
+                }
+                self.mcp_ui_action(a).map(Into::into)
+            },
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -486,8 +498,13 @@ impl Editor {
     }
 
     fn mcp_get_source(&self, a: &J) -> R<ToolResult> {
-        let r = self.mcp_resolve(req(a, "path")?)?;
-        let doc = &self.game.doc;
+        let doc = match s(a, "target").unwrap_or("shown") {
+            "shown" => &self.game.doc,
+            "edit" if self.game.play.is_some() => self.game.play_saved_doc().ok_or("Saved edit document unavailable")?,
+            "edit" => &self.game.doc,
+            _ => return Err("target must be shown or edit".into()),
+        };
+        let r = tree::resolve(doc, req(a, "path")?)?;
         let Some(Variant::String(src)) = doc.prop(r, "Source") else {
             return Err(format!("{} has no Source (a {})", tree::path(doc, r), doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()));
         };
@@ -1542,6 +1559,23 @@ impl Editor {
     }
 
     #[cfg(target_os = "android")]
+    fn mcp_play_remote_click(&mut self, rest: &str) -> R<Step> {
+        if !self.background_grant_valid() || !self.mcp.background_permissions.experimental_remote_preview
+            || !self.mcp.background_permissions.local_play_pointer_authorized
+            || !self.game.play.as_ref().is_some_and(|p| p.showing == Side::Client) {
+            return Err("Unavailable or unauthorized Play client".into());
+        }
+        let mut parts = rest.split(':');
+        let id = parts.next().and_then(|v| v.parse::<u64>().ok()).ok_or("Invalid frame")?;
+        let x = parts.next().and_then(|v| v.parse::<f32>().ok()).ok_or("Invalid x")?;
+        let y = parts.next().and_then(|v| v.parse::<f32>().ok()).ok_or("Invalid y")?;
+        if parts.next().is_some() { return Err("Expected remote-click:FRAME:X:Y".into()); }
+        let f = self.mcp.play_remote_frame.as_ref().ok_or("Request a fresh remote-view")?;
+        let (u,v) = f.select(id, self.game.doc.id, self.game.viewport_rect, x, y, Instant::now())?;
+        self.mcp_send_input(&json!({"steps":[{"tap":[u,v]}]}))
+    }
+
+    #[cfg(target_os = "android")]
     fn mcp_remote_view(&mut self) -> R<ToolResult> {
         if self.game.play.is_some()
             || self.start.visible
@@ -2047,12 +2081,20 @@ impl Editor {
                     _ => out.push((at, H::Key(key, mods))),
                 }
             } else if let Some(xy) = st.get("click").and_then(|c| c.as_array()) {
+                let [x, y] = xy.as_slice() else { return Err(bad("click must be [x, y]")) };
+                let x = x.as_f64().ok_or_else(|| bad("invalid click x"))?;
+                let y = y.as_f64().ok_or_else(|| bad("invalid click y"))?;
                 #[cfg(target_os = "android")]
                 if background {
-                    return Err(bad("background Playtest does not accept arbitrary pixel clicks; use normalized world_click with the separate pointer opt-in"));
+                    if !self.mcp.background_permissions.local_play_pointer_authorized
+                        || !self.game.play.as_ref().is_some_and(|p| p.showing == Side::Client) {
+                        return Err(bad("game click requires the pointer opt-in and the Play client"));
+                    }
+                    let (u,v) = super::remote_view::viewport_pixel_uv(self.game.viewport_rect, x as f32, y as f32).ok_or_else(|| bad("click must be inside the game viewport (viewport-local coordinates)"))?;
+                    out.push((at, H::WorldTouch(u,v)));
+                    until = until.max(at);
+                    continue;
                 }
-                let v: Vec<f64> = xy.iter().filter_map(|x| x.as_f64()).collect();
-                let [x, y] = v[..] else { return Err(bad("click must be [x, y]")) };
                 if !x.is_finite() || !y.is_finite() || x.abs() > 8192.0 || y.abs() > 8192.0 {
                     return Err(bad("click coordinates must be finite and within +/-8192 pixels"));
                 }
@@ -2825,6 +2867,26 @@ impl Editor {
             Op::Shot { save, requested, settled, asked, readback, .. } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
             }
+            #[cfg(target_os = "android")]
+            Op::PlayRemoteView { doc, requested, settled, asked } => {
+                if !self.app_suspended || self.game.doc.id != *doc
+                    || !self.game.play.as_ref().is_some_and(|p| p.showing == Side::Client) {
+                    return Some(ToolResult::error("Play remote-view cancelled: client changed"));
+                }
+                let mut result = self.mcp_poll_preview(ctx, requested, settled, *asked)?;
+                if !result.is_error {
+                    let rect = self.game.viewport_rect;
+                    let ppp = ctx.pixels_per_point();
+                    let w = (rect.max.x * ppp).floor() - (rect.min.x * ppp).ceil();
+                    let h = (rect.max.y * ppp).floor() - (rect.min.y * ppp).ceil();
+                    let width = w.min(1600.0);
+                    let height = if w > 1600.0 { (h * 1600.0 / w).floor() } else { h };
+                    let id = self.mcp.next_eval_id();
+                    self.mcp.play_remote_frame = Some(super::remote_view::PlayFrame::new(id, *doc, rect, width, height, Instant::now()));
+                    result.content.push(json!({"type":"text","text":json!({"frame":id,"width":width,"height":height,"expires_in_seconds":30,"coordinates":"PNG pixels; remote-click:FRAME:X:Y"}).to_string()}));
+                }
+                Some(result)
+            }
             Op::StopPlay => {
                 if self.game.play.is_none() && !self.game.is_play_starting() {
                     let mut st = self.mcp_play_state();
@@ -3094,6 +3156,8 @@ impl Editor {
                 "The screenshot didn't come back"
             }),
             Op::StopPlay => ToolResult::error("Play didn't stop within 90 seconds"),
+            #[cfg(target_os = "android")]
+            Op::PlayRemoteView { .. } => ToolResult::error("Play remote-view timed out"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),
             Op::Load { live, .. } => ToolResult::error(if *live { "Still joining the Team Create session (it keeps going; session_info shows when it's in)" } else { "The place is still loading (it keeps going; session_info shows when it's in)" }),
             Op::TcWait { out_from, .. } => {

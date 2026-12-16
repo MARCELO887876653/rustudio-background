@@ -329,13 +329,13 @@ impl Editor {
     }
 
     /// play_tick for a window the compositor isn't drawing (app.rs background_tick).
-    pub fn play_tick_hidden(&mut self, dt: f32) {
+    pub fn play_tick_hidden(&mut self, dt: f32, _ctx: Option<&egui::Context>) {
         let no_ui = self.harness.run.no_ui;
         self.game.keep_game_settings = self.harness.keeps_game_settings();
         #[cfg(target_os = "android")]
         if let Some(events) = self.mcp_background_play_input() {
             self.with_game_host(|game, host| {
-                game.play_tick_hidden_with_events(dt, host, no_ui, &events)
+                game.play_tick_hidden_with_events(dt, host, no_ui, &events, _ctx)
             });
             self.teleport_tick();
             self.finish_stopped_plugin_playtest();

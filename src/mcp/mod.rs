@@ -277,6 +277,8 @@ pub(crate) enum Op {
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
+    #[cfg(target_os = "android")]
+    PlayRemoteView { doc: u64, requested: bool, settled: bool, asked: Instant },
     StopPlay,
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
@@ -351,6 +353,8 @@ pub struct Mcp {
     #[cfg(target_os = "android")]
     remote_view: Option<remote_view::Frame>,
     #[cfg(target_os = "android")]
+    play_remote_frame: Option<remote_view::PlayFrame>,
+    #[cfg(target_os = "android")]
     background_play_keys: Vec<egui::Key>,
     #[cfg(target_os = "android")]
     background_play_active: bool,
@@ -404,6 +408,8 @@ impl Default for Mcp {
             background_permissions: background_session::BackgroundPermissions::default(),
             #[cfg(target_os = "android")]
             remote_view: None,
+            #[cfg(target_os = "android")]
+            play_remote_frame: None,
             #[cfg(target_os = "android")]
             background_play_keys: Vec::new(),
             #[cfg(target_os = "android")]
@@ -754,7 +760,7 @@ impl Mcp {
 
     fn stop_server(&mut self) {
         #[cfg(target_os = "android")]
-        { self.background_grant = None; self.remote_view = None; self.background_play_keys.clear(); self.background_play_active = false; self.cached_preview = None; }
+        { self.background_grant = None; self.remote_view = None; self.play_remote_frame = None; self.background_play_keys.clear(); self.background_play_active = false; self.cached_preview = None; }
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.server = None;
@@ -892,7 +898,7 @@ impl crate::app::Editor {
     #[cfg(target_os = "android")]
     fn clear_background_runtime(&mut self) {
         self.mcp.background_grant = None;
-        self.mcp.remote_view = None;
+        self.mcp.remote_view = None; self.mcp.play_remote_frame = None;
         self.mcp.background_play_keys.clear();
         self.mcp.background_play_active = false;
         if let Some(play) = self.game.play.as_mut() {
@@ -1006,7 +1012,7 @@ impl crate::app::Editor {
                     *id != self.game.doc.id || *rev != self.game.doc.revision)
             {
                 self.mcp.cached_preview = None;
-                self.mcp.remote_view = None;
+                self.mcp.remote_view = None; self.mcp.play_remote_frame = None;
                 self.mcp.background_play_keys.clear();
                 self.mcp.background_play_active = false;
                 if self.app_suspended {
@@ -1158,11 +1164,7 @@ impl crate::app::Editor {
                 team_create,
                 self.mcp.background_permissions,
             ) {
-                return Err(match job.tool.as_str() {
-                    "get_source" if self.game.play.is_some() => "Script source is intentionally Edit-only in background; stop the Playtest first.",
-                    "ui_action" if self.game.play.is_some() => "Explorer remote-view/remote-click are Edit-only; use screenshot or viewport_preview for the game, and authorized Play GUI/pointer tools for input.",
-                    _ => "Tool is not permitted in the approved background scope for this mode.",
-                }.into());
+                return Err("Tool is not permitted in the approved background scope for this mode.".into());
             }
         }
         #[cfg(target_os = "android")]
@@ -1170,6 +1172,10 @@ impl crate::app::Editor {
             let action = job.args.get("action").and_then(|v| v.as_str()).unwrap_or("");
             if action != "remote-view" && !action.starts_with("remote-click:") {
                 return Err("Only remote-view and remote-click are permitted in an approved background session.".into());
+            }
+            if self.game.play.is_some() && action.starts_with("remote-click:")
+                && !self.mcp.background_permissions.local_play_pointer_authorized {
+                return Err("Play remote-click requires the separate pointer opt-in.".into());
             }
         }
         let def = tools::find(&job.tool).ok_or_else(|| format!("Unknown tool {}", job.tool))?;
@@ -1180,13 +1186,16 @@ impl crate::app::Editor {
         // Luau on a Play side belongs to the Play group; edit-mode Luau
         // remains an Edit operation and retains its existing group gate.
         let luau_play = def.name == "run_luau" && target != "edit";
-        if !luau_play && !s.groups.allows(def.group) {
-            return Err(off(def.group));
+        let group = if cfg!(target_os = "android") && self.app_suspended && self.game.play.is_some() && job.tool == "ui_action" {
+            if job.args.get("action").and_then(|v| v.as_str()) == Some("remote-view") { Group::Read } else { Group::Play }
+        } else { def.group };
+        if !luau_play && !s.groups.allows(group) {
+            return Err(off(group));
         }
         if luau_play && !s.groups.play {
             return Err(off(Group::Play));
         }
-        let live_write = live && (def.doc_write || (def.name == "run_luau" && !luau_play) || def.name == "apply_project" || def.name == "ui_action" || def.name == "load_plugin" || def.name == "reload_plugin");
+        let live_write = live && (def.doc_write || (def.name == "run_luau" && !luau_play) || def.name == "apply_project" || (def.name == "ui_action" && !(cfg!(target_os = "android") && self.app_suspended && self.game.play.is_some())) || def.name == "load_plugin" || def.name == "reload_plugin");
         if live_write && !s.groups.live {
             return Err(format!(
                 "The open place is a live Team Create session: this call could change it for every collaborator, and \"{}\" is off (top bar > MCP > Allowed tools).",

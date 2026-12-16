@@ -3465,6 +3465,55 @@ impl Game {
         }
     }
 
+    /// Refresh the game-only layout and deliver authorized hidden client touch/text.
+    /// No native window, clipboard or IME commands are dispatched.
+    #[cfg(target_os = "android")]
+    pub(crate) fn hidden_gui_input(&mut self, ctx: &egui::Context, events: &[egui::Event]) -> Vec<egui::Pos2> {
+        if !self.play.as_ref().is_some_and(|p| p.showing == rustudio_engine::runtime::Side::Client)
+            || !self.viewport_rect.is_positive() || !self.viewport_rect.is_finite() { return Vec::new(); }
+        let rect = self.viewport_rect;
+        let screen = Rect::from_min_max(Pos2::ZERO, rect.max);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(screen), focused: true, events: events.to_vec(), ..Default::default()
+        };
+        if let Some(rs) = &self.render_state {
+            raw.max_texture_side = Some(rs.device.limits().max_texture_dimension_2d as usize);
+        }
+        let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+        v.native_pixels_per_point = ctx.native_pixels_per_point().or(Some(ctx.pixels_per_point()));
+        v.inner_rect = Some(screen);
+        v.focused = Some(true);
+        let mut consumed = Vec::new();
+        let out = ctx.run_ui(raw, |ui| {
+            let resp = ui.allocate_rect(rect, egui::Sense::hover());
+            self.draw_capture_gui(ctx, &ui.painter_at(rect), rect, &resp);
+            let gui_rect = self.device.as_ref().map(|d| d.safe_rect_dev()).unwrap_or_else(|| self.native_safe_rect(rect));
+            // Input is delivered against the freshly laid-out game, not editor widgets.
+            for event in events {
+                if let egui::Event::Touch { id, phase, pos, .. } = event {
+                    if !rect.contains(*pos) { continue; }
+                    let phase = match phase {
+                        egui::TouchPhase::Start => 0, egui::TouchPhase::Move => 1,
+                        egui::TouchPhase::End | egui::TouchPhase::Cancel => 2,
+                    };
+                    if self.gui.input_touches(ctx, gui_rect, &[(id.0 as u32, phase, *pos)])
+                        .iter().any(|(_, hit)| *hit) { consumed.push(*pos); }
+                }
+            }
+            self.gui.keyboard(ctx, &self.doc);
+            self.finish_view_gui(ctx, rect, 0.0);
+        });
+        // Retain uploads for the next frame; discard platform output and shapes.
+        if let Some(rs) = &self.render_state {
+            let mut renderer = rs.renderer.write();
+            for (id, updates) in &out.textures_delta.set {
+                for delta in updates { renderer.update_texture(&rs.device, &rs.queue, *id, delta); }
+            }
+            for id in &out.textures_delta.free { renderer.free_texture(id); }
+        }
+        consumed
+    }
+
     fn draw_view_gui_impl(
         &mut self, ctx: &egui::Context, painter: &egui::Painter,
         rect: Rect, resp: &egui::Response, show_gui: bool, deliver_input: bool,

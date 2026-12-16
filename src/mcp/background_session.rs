@@ -300,9 +300,9 @@ pub fn allows_tool_in_context(
 
     if playing {
         return match name {
-            "session_info" | "play_status" | "play_test_report" | "read_output" | "stop" => true,
+            "session_info" | "play_status" | "play_test_report" | "read_output" | "get_source" | "stop" => true,
             "team_create_status" | "team_create_wait" => team_create,
-            "screenshot" | "viewport_preview" | "cached_viewport_preview" => {
+            "screenshot" | "viewport_preview" | "cached_viewport_preview" | "ui_action" => {
                 permissions.experimental_remote_preview
             }
             "send_input" => {
@@ -358,17 +358,20 @@ mod tests {
         let mut p = BackgroundPermissions::default();
         assert!(!allows_tool("screenshot", true, p));
         assert!(!allows_tool("viewport_preview", true, p));
+        assert!(!allows_tool("ui_action", true, p));
+        assert!(allows_tool("get_source", true, p));
+        assert!(!allows_tool("set_source", true, p));
         p.experimental_remote_preview = true;
         assert!(allows_tool("screenshot", true, p));
         assert!(allows_tool("viewport_preview", true, p));
-        assert!(!allows_tool("get_source", true, p));
-        assert!(!allows_tool("ui_action", true, p));
+        assert!(allows_tool("get_source", true, p));
+        assert!(allows_tool("ui_action", true, p));
         assert!(!allows_tool("send_input", true, p));
         assert!(!allows_tool("play_gui_text", true, p));
         p.local_play_gui_authorized = true;
         assert!(allows_tool("play_gui_text", true, p));
-        assert!(!allows_tool("get_source", true, p));
-        assert!(!allows_tool("ui_action", true, p));
+        assert!(allows_tool("get_source", true, p));
+        assert!(allows_tool("ui_action", true, p));
     }
 
     fn context() -> LocalContext {
