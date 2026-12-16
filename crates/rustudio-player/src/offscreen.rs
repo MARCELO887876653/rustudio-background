@@ -139,8 +139,10 @@ fn compose_capture(
     rustudio_render::render_thread::wait();
     let mut renderer = rs.renderer.write();
     let mut deltas = std::mem::take(&mut out.textures_delta);
-    for (id, delta) in &deltas.set {
-        renderer.update_texture(&rs.device, &rs.queue, *id, delta);
+    for (id, updates) in &deltas.set {
+        for delta in updates {
+            renderer.update_texture(&rs.device, &rs.queue, *id, delta);
+        }
     }
     let mut enc = rs.device.create_command_encoder(&Default::default());
     let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
