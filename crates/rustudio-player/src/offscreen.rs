@@ -58,6 +58,10 @@ fn target(rs: &egui_wgpu::RenderState, size: [u32; 2]) -> Target {
 
 /// The frame's pixels (the same conversion as egui_wgpu's window capture).
 fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::ColorImage {
+    read_back_inner(rs, t, size, false)
+}
+
+fn read_back_inner(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2], bounded: bool) -> egui::ColorImage {
     let [w, h] = size;
     let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let buffer = rs.device.create_buffer(&wgpu::BufferDescriptor {
@@ -81,12 +85,27 @@ fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::C
     slice.map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
-    if !matches!(rx.recv(), Ok(Ok(()))) {
+    let mapped = if bounded {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if rs.device.poll(wgpu::PollType::Poll).is_err() { break false; }
+            match rx.try_recv() {
+                Ok(result) => break result.is_ok(),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
+                Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() < deadline =>
+                    std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break false,
+            }
+        }
+    } else {
+        let _ = rs.device.poll(wgpu::PollType::wait_indefinitely());
+        matches!(rx.recv(), Ok(Ok(())))
+    };
+    if !mapped {
         return egui::ColorImage::new([0, 0], Vec::new());
     }
     let order = match rs.target_format {
-        wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
+        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => [2, 1, 0, 3],
         _ => [0, 1, 2, 3],
     };
     let Ok(data) = slice.get_mapped_range() else {
@@ -102,6 +121,113 @@ fn read_back(rs: &egui_wgpu::RenderState, t: &Target, size: [u32; 2]) -> egui::C
     drop(data);
     buffer.unmap();
     egui::ColorImage::new([w as usize, h as usize], pixels)
+}
+
+
+/** Compose an egui pass into an app-owned GPU texture, never an OS surface.
+ * The context and renderer are shared with the foreground so managed font
+ * and image texture identities remain consistent across suspend/resume.
+ */
+fn compose_capture(
+    ctx: &egui::Context, rs: &egui_wgpu::RenderState, mut out: egui::FullOutput,
+    size: [u32; 2],
+) -> egui::ColorImage {
+    let t = target(rs, size);
+    let ppp = out.pixels_per_point;
+    let jobs = ctx.tessellate(out.shapes, ppp);
+    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: ppp };
+    rustudio_render::render_thread::wait();
+    let mut renderer = rs.renderer.write();
+    let mut deltas = std::mem::take(&mut out.textures_delta);
+    for (id, delta) in &deltas.set {
+        renderer.update_texture(&rs.device, &rs.queue, *id, delta);
+    }
+    let mut enc = rs.device.create_command_encoder(&Default::default());
+    let extra = renderer.update_buffers(&rs.device, &rs.queue, &mut enc, &jobs, &screen);
+    renderer.render_to_texture(&rs.device, &mut enc, &t.texture, wgpu::RenderPassDescriptor {
+        label: Some("MCP game-only composite"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: &t.view, resolve_target: None, depth_slice: None,
+            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+        })],
+        ..Default::default()
+    }, &jobs, &screen);
+    rs.queue.submit(extra.into_iter().chain([enc.finish()]));
+    for id in &deltas.free { renderer.free_texture(id); }
+    deltas.clear();
+    drop(renderer);
+    read_back_inner(rs, &t, size, true)
+}
+
+/// Draw a new frame of the active Play client on demand, with no editor chrome,
+/// no native window, and no synthetic input. Only call between UI frames.
+pub fn capture_game_view(
+    game: &mut crate::game::Game, ctx: &egui::Context,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if !game.play.as_ref().is_some_and(|p| p.showing == rustudio_engine::runtime::Side::Client) {
+        return Err("Select the Play client viewport before capturing game GUI.".into());
+    }
+    let rs = game.render_state.clone().ok_or("No game GPU device is available")?;
+    if !matches!(rs.target_format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm |
+        wgpu::TextureFormat::Rgba8UnormSrgb | wgpu::TextureFormat::Bgra8UnormSrgb) {
+        return Err("Unsupported game capture texture format".into());
+    }
+    let rect = game.viewport_rect;
+    let ppp = ctx.pixels_per_point();
+    if !rect.is_positive() || rect.min.x < 0.0 || rect.min.y < 0.0 ||
+        !rect.max.x.is_finite() || !rect.max.y.is_finite() || !ppp.is_finite() || ppp <= 0.0 {
+        return Err("No valid Play viewport; open the client viewport once".into());
+    }
+    // Keep the existing viewport origin and DPI so UIScale and device safe
+    // areas match Play, then crop away all pixels outside the game viewport.
+    let screen = egui::Rect::from_min_max(egui::Pos2::ZERO, rect.max);
+    let size = [(screen.width() * ppp).ceil() as u32, (screen.height() * ppp).ceil() as u32];
+    if size.iter().any(|&n| n == 0 || n > 4096 || n > rs.device.limits().max_texture_dimension_2d)
+        || u64::from(size[0]) * u64::from(size[1]) > 4_194_304 {
+        return Err("Play capture exceeds the mobile memory budget".into());
+    }
+    let mut raw = egui::RawInput {
+        screen_rect: Some(screen), focused: false,
+        max_texture_side: Some(rs.device.limits().max_texture_dimension_2d as usize),
+        ..Default::default()
+    };
+    let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+    v.native_pixels_per_point = ctx.native_pixels_per_point().or(Some(ppp));
+    v.inner_rect = Some(screen);
+    v.focused = Some(false);
+    let mut fresh_world = false;
+    let out = ctx.run_ui(raw, |ui| {
+        let resp = ui.allocate_rect(rect, egui::Sense::hover());
+        let painter = ui.painter_at(rect);
+        game.scene.sync(&mut game.doc);
+        game.vf_scene.set_viewport_frames(&game.doc, game.gui.viewport_frames());
+        game.vf_scene.sync(&mut game.doc);
+        game.sync_view_draws(ctx);
+        game.draw_world(ctx, &painter, rect, Vec::new(), rustudio_core::time::Instant::now(), 0.0);
+        fresh_world = game.renderer.as_ref().is_some_and(|r| r.has_pending_frame());
+        game.draw_capture_gui(ctx, &painter, rect, &resp);
+        game.render_viewport_frames(&Default::default());
+        game.finish_view_gui(ctx, rect, 0.0);
+    });
+    // Always consume texture deltas, including on a failed fresh-world check.
+    let actual_ppp = out.pixels_per_point;
+    let img = compose_capture(ctx, &rs, out, size);
+    if !fresh_world || img.size != [size[0] as usize, size[1] as usize]
+        || (actual_ppp - ppp).abs() > 0.001 {
+        return Err("A fresh composed frame could not be rendered; no cached frame returned".into());
+    }
+    let x0 = (rect.min.x * ppp).ceil() as usize;
+    let y0 = (rect.min.y * ppp).ceil() as usize;
+    let x1 = ((rect.max.x * ppp).floor() as usize).min(img.size[0]);
+    let y1 = ((rect.max.y * ppp).floor() as usize).min(img.size[1]);
+    if x1 <= x0 || y1 <= y0 { return Err("Empty game capture".into()); }
+    let mut rgba = Vec::with_capacity((x1-x0)*(y1-y0)*4);
+    for y in y0..y1 {
+        for p in &img.pixels[y*img.size[0]+x0..y*img.size[0]+x1] {
+            rgba.extend_from_slice(&[p.r(), p.g(), p.b(), 255]);
+        }
+    }
+    Ok(((x1-x0) as u32, (y1-y0) as u32, rgba))
 }
 
 /// Runs the app until it asks to close; returns the exit code.
@@ -411,6 +537,40 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    // Exercise actual GPU composition and two different frames, not just PNG encoding.
+    // CI uses Mesa Vulkan software rendering; no Android device is involved.
+    #[test]
+    fn mcp_composite_fresh_overlay() {
+        let rs = render_state(&egui_wgpu::WgpuConfiguration::default())
+            .expect("headless GPU for the capture regression");
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(64.0, 64.0));
+        let mut frames = Vec::new();
+        for overlay in [egui::Color32::RED, egui::Color32::GREEN] {
+            let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.0);
+            let out = ctx.run_ui(raw, |ui| {
+                let painter = ui.painter_at(rect);
+                painter.rect_filled(rect, 0.0, egui::Color32::BLUE);
+                painter.rect_filled(egui::Rect::from_min_max(egui::pos2(16.0,16.0), egui::pos2(48.0,48.0)), 0.0, overlay);
+            });
+            let frame = compose_capture(&ctx, &rs, out, [64, 64]);
+            assert_eq!(frame.size, [64, 64]);
+            let corner = frame.pixels[8 * 64 + 8];
+            let middle = frame.pixels[32 * 64 + 32];
+            assert!(corner.b() > 240 && corner.r() < 10 && corner.g() < 10, "{corner:?}");
+            if overlay == egui::Color32::RED {
+                assert!(middle.r() > 240 && middle.g() < 10 && middle.b() < 10, "{middle:?}");
+            } else {
+                assert!(middle.g() > 240 && middle.r() < 10 && middle.b() < 10, "{middle:?}");
+            }
+            frames.push(middle);
+        }
+        assert_ne!(frames[0], frames[1]);
+    }
+
     /// A debug-assertions build (the dev profile, these tests) creates its
     /// GPU instance without the validation layer and debug labels; only
     /// WGPU_VALIDATION / WGPU_DEBUG turn them on.

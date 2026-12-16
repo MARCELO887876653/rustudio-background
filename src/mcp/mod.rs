@@ -954,10 +954,10 @@ impl crate::app::Editor {
             if g.validate_if_suspended(&context, self.app_suspended) {
                 return true;
             }
-            // Reject this call, release transient input; the saved approval
-            // can restore only when the exact project and environment are ready.
+            // Release transient input. The exact durable scope, token,
+            // permission snapshot and environment were already checked above;
+            // restore immediately rather than rejecting one spurious call.
             self.clear_background_runtime();
-            return false;
         }
         self.mcp.background_grant = self.mcp.background_approval.as_ref()
             .and_then(|a| a.restore(scope.as_ref(), &context));
@@ -1145,7 +1145,11 @@ impl crate::app::Editor {
         #[cfg(target_os = "android")]
         if self.app_suspended {
             if !self.background_grant_valid() {
-                return Err("Background scope unavailable; return to Rustudio and review MCP permissions.".into());
+                let context = self.background_context();
+                if !context.unlocked || !context.service_available {
+                    return Err("Background temporarily unavailable: device unlock or Keep-Alive service is not ready. Retry after it is ready; no authorization was bypassed.".into());
+                }
+                return Err("Background scope unavailable: verify the approved project, token and permission settings in Rustudio.".into());
             }
             let team_create = self.background_context().team_create_ids.is_some();
             if !background_session::allows_tool_in_context(
@@ -1154,7 +1158,11 @@ impl crate::app::Editor {
                 team_create,
                 self.mcp.background_permissions,
             ) {
-                return Err("Tool is not permitted in the approved background scope for this mode.".into());
+                return Err(match job.tool.as_str() {
+                    "get_source" if self.game.play.is_some() => "Script source is intentionally Edit-only in background; stop the Playtest first.",
+                    "ui_action" if self.game.play.is_some() => "Explorer remote-view/remote-click are Edit-only; use screenshot or viewport_preview for the game, and authorized Play GUI/pointer tools for input.",
+                    _ => "Tool is not permitted in the approved background scope for this mode.",
+                }.into());
             }
         }
         #[cfg(target_os = "android")]
@@ -1254,6 +1262,9 @@ impl crate::app::Editor {
         let pid = 0u32;
         json!({
             "pid": pid,
+            "version": env!("CARGO_PKG_VERSION"),
+            "custom_build": option_env!("RUSTUDIO_CUSTOM_BUILD"),
+            "android_version_code": option_env!("ANDROID_VERSION_CODE").and_then(|v| v.parse::<u32>().ok()),
             "port": port,
             "url": url,
             "title": doc.title,

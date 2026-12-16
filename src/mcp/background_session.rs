@@ -353,6 +353,24 @@ pub fn allows_tool_in_context(
 mod tests {
     use super::*;
 
+    #[test]
+    fn v35_play_capture_requires_preview_opt_in_without_expanding_scope() {
+        let mut p = BackgroundPermissions::default();
+        assert!(!allows_tool("screenshot", true, p));
+        assert!(!allows_tool("viewport_preview", true, p));
+        p.experimental_remote_preview = true;
+        assert!(allows_tool("screenshot", true, p));
+        assert!(allows_tool("viewport_preview", true, p));
+        assert!(!allows_tool("get_source", true, p));
+        assert!(!allows_tool("ui_action", true, p));
+        assert!(!allows_tool("send_input", true, p));
+        assert!(!allows_tool("play_gui_text", true, p));
+        p.local_play_gui_authorized = true;
+        assert!(allows_tool("play_gui_text", true, p));
+        assert!(!allows_tool("get_source", true, p));
+        assert!(!allows_tool("ui_action", true, p));
+    }
+
     fn context() -> LocalContext {
         LocalContext {
             document_id: 9,

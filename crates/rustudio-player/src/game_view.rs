@@ -3446,6 +3446,29 @@ impl Game {
         resp: &egui::Response,
         show_gui: bool,
     ) -> bool {
+        self.draw_view_gui_impl(ctx, painter, rect, resp, show_gui, true)
+    }
+
+    /// Render the same game GUI layers without delivering input during a
+    /// surface-independent MCP capture.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn draw_capture_gui(
+        &mut self, ctx: &egui::Context, painter: &egui::Painter,
+        rect: Rect, resp: &egui::Response,
+    ) {
+        self.draw_view_gui_impl(ctx, painter, rect, resp, true, false);
+        if !self.native_hotbar_rects(rect).is_empty() {
+            let info = self.play_hotbar();
+            let dir = self.doc.path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+            let area = if self.device.is_none() { self.native_safe_rect(rect) } else { rect };
+            self.gui.draw_hotbar(ctx, painter, &mut self.assets, dir.as_deref(), area, &info);
+        }
+    }
+
+    fn draw_view_gui_impl(
+        &mut self, ctx: &egui::Context, painter: &egui::Painter,
+        rect: Rect, resp: &egui::Response, show_gui: bool, deliver_input: bool,
+    ) -> bool {
         // GUIs over the 3D view: ScreenGuis (the player's while playing,
         // StarterGui's while editing), SurfaceGuis and BillboardGuis.
         // Effects share these batches with world GUIs. Clear every frame,
@@ -3585,6 +3608,9 @@ impl Game {
                     }
                 }
             }
+        }
+        if !deliver_input {
+            return false;
         }
         let touch_mode = self.touch_mode();
         let mut real_touches: Vec<(egui::TouchId, egui::TouchPhase, Pos2)> = if touch_mode {

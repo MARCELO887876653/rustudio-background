@@ -122,6 +122,9 @@ impl Editor {
         if !self.background_grant_valid() {
             return Err("Approve a local background session first.".into());
         }
+        if self.game.play.is_some() {
+            return Err("Playtest has no safe cached preview; request screenshot or viewport_preview for a new game frame.".into());
+        }
         let Some((id, revision, captured, mut result)) = self.mcp.cached_preview.clone() else {
             return Err("No foreground preview is cached. Capture one before switching apps.".into());
         };
@@ -157,7 +160,7 @@ impl Editor {
                 #[cfg(target_os = "android")]
                 if self.app_suspended {
                     if s(a, "path").is_some() {
-                        Err("Saving a screenshot to a file requires the foreground; background returns only the cached preview.".into())
+                        Err("Saving a screenshot to a file requires the foreground; request a game image without path.".into())
                     } else {
                         Ok(Step::Wait(Op::Shot {
                             preview_doc: Some(self.game.doc.id),
@@ -344,6 +347,9 @@ impl Editor {
         let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
+            "version": env!("CARGO_PKG_VERSION"),
+            "custom_build": option_env!("RUSTUDIO_CUSTOM_BUILD"),
+            "android_version_code": option_env!("ANDROID_VERSION_CODE").and_then(|v| v.parse::<u32>().ok()),
             "platform": if cfg!(target_arch = "wasm32") {
                 "web"
             } else if cfg!(target_os = "ios") {
@@ -2810,7 +2816,7 @@ impl Editor {
                     if self.game.doc.id != doc_id {
                         return Some(ToolResult::error("Preview cancelled: document changed"));
                     }
-                    self.mcp_poll_preview(ctx, *asked)
+                    self.mcp_poll_preview(ctx, requested, settled, *asked)
                 } else {
                     self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked)
                 }
@@ -3148,10 +3154,9 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_preview(&mut self, ctx: &egui::Context, asked: Instant) -> Option<ToolResult> {
-        // Read only the editor's rendered 3D target, not the OS display or UI.
-        // Android background capture can read the retained target, but cannot
-        // request a new redraw after the Activity surface has been suspended.
+    fn mcp_poll_preview(&mut self, ctx: &egui::Context, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+        // Edit previews use the isolated 3D target. Play captures instead
+        // compose the current game client, including its GUI layers.
         #[cfg(target_os = "android")]
         let background_capture = self.app_suspended;
         #[cfg(not(target_os = "android"))]
@@ -3183,6 +3188,34 @@ impl Editor {
         if !ready && asked.elapsed() < Duration::from_secs(10) {
             ctx.request_repaint();
             return None;
+        }
+        if self.game.play.is_some() {
+            #[cfg(target_os = "android")]
+            if background_capture {
+                if rustudio_core::platform::low_memory() {
+                    return Some(ToolResult::error("Game capture paused under Android memory pressure."));
+                }
+                let capture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                    rustudio_player::offscreen::capture_game_view(&mut self.game, ctx)));
+                // Recheck the authorization after GPU work, before returning pixels.
+                if !self.background_grant_valid()
+                    || !self.mcp.background_permissions.experimental_remote_preview
+                    || !self.mcp.settings.groups.allows(super::settings::Group::Read)
+                {
+                    return Some(ToolResult::error("Game capture cancelled: background permission changed"));
+                }
+                return Some(match capture {
+                    Ok(Ok((w, h, rgba))) => {
+                        let mut result = shot_result(w, h, rgba, None, ready);
+                        result.content.push(json!({"type":"text","text":"Fresh offscreen Play client frame (3D + game GUI); no OS screenshot, editor chrome or cached frame."}));
+                        result
+                    }
+                    Ok(Err(e)) => ToolResult::error(e),
+                    Err(_) => ToolResult::error("Offscreen game capture failed; no retained frame returned."),
+                });
+            }
+            // The foreground compositor already paints all game GUI layers.
+            return self.mcp_poll_shot(ctx, None, requested, settled, asked);
         }
         let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref())
             .and_then(|(r, rs)| {
@@ -3233,9 +3266,11 @@ impl Editor {
             }
             *requested = true;
             *settled = ready;
-            let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
-            if let Some((w, h, rgba)) = direct {
-                return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+            if self.game.play.is_none() {
+                let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+                if let Some((w, h, rgba)) = direct {
+                    return Some(shot_result(w, h, rgba, save.as_deref(), *settled));
+                }
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
             return None;
