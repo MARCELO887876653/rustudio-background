@@ -17,6 +17,67 @@ use crate::app::Editor;
 
 type R<T> = Result<T, String>;
 
+const BACKGROUND_LUAU_MAX_BYTES: usize = 256 * 1024;
+
+fn validate_background_luau(code: &str) -> R<()> {
+    if code.len() > BACKGROUND_LUAU_MAX_BYTES {
+        return Err(format!("Background Luau: code is {} UTF-8 bytes; limit is {} bytes (256 KiB) per call.", code.len(), BACKGROUND_LUAU_MAX_BYTES));
+    }
+    Ok(())
+}
+
+// The read/preview grant must not become an unrestricted file-write grant.
+// Background screenshots use new PNG files in one private directory only.
+#[cfg(not(target_arch = "wasm32"))]
+fn background_screenshot_path(root: &Path, spec: &str) -> R<PathBuf> {
+    use std::path::Component;
+    std::fs::create_dir_all(root).map_err(|e| format!("MCP-Screenshots: {e}"))?;
+    let meta = std::fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("MCP-Screenshots must be a regular private directory.".into());
+    }
+    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    let raw = Path::new(spec.strip_prefix("@screenshot/").unwrap_or(spec));
+    let rel = if raw.is_absolute() {
+        raw.strip_prefix(&canonical).or_else(|_| raw.strip_prefix(root))
+            .map_err(|_| "Background path must be inside MCP-Screenshots; use @screenshot/name.png or omit path to return the image.")?
+    } else { raw };
+    if rel.components().count() != 1 || !matches!(rel.components().next(), Some(Component::Normal(_)))
+        || !rel.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("png")) {
+        return Err("Background screenshot path must be a simple PNG filename in MCP-Screenshots (no subdirectories).".into());
+    }
+    let path = canonical.join(rel);
+    if std::fs::symlink_metadata(&path).is_ok() {
+        return Err("Background screenshot path already exists; choose a new PNG filename.".into());
+    }
+    Ok(path)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_background_screenshot(mut result: ToolResult, path: &Path) -> ToolResult {
+    use ::base64::Engine as _;
+    use std::io::Write;
+    if result.is_error { return result; }
+    let Some(encoded) = result.content.iter().find(|v| v["type"] == "image").and_then(|v| v["data"].as_str()) else {
+        return ToolResult::error("Capture returned no PNG; nothing was saved.");
+    };
+    let bytes = match ::base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(bytes) => bytes,
+        Err(e) => return ToolResult::error(format!("Capture PNG: {e}")),
+    };
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(e) => return ToolResult::error(format!("Screenshot path {}: {e}; omit path to receive the image only.", path.display())),
+    };
+    if let Err(e) = file.write_all(&bytes).and_then(|_| file.sync_data()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return ToolResult::error(format!("Screenshot file {}: {e}", path.display()));
+    }
+    result.content.push(json!({"type":"text","text":format!("PNG saved to {}", path.display())}));
+    result
+}
+
 #[cfg(target_os = "android")]
 fn is_background_movement_key(key: egui::Key) -> bool {
     matches!(
@@ -159,17 +220,15 @@ impl Editor {
             "screenshot" => {
                 #[cfg(target_os = "android")]
                 if self.app_suspended {
-                    if s(a, "path").is_some() {
-                        Err("Saving a screenshot to a file requires the foreground; request a game image without path.".into())
-                    } else {
-                        Ok(Step::Wait(Op::Shot {
-                            preview_doc: Some(self.game.doc.id),
-                            save: None,
-                            requested: false,
-                            settled: false,
-                            asked: Instant::now(),
-                        }, Duration::from_secs(20)))
-                    }
+                    let save = s(a, "path").map(|spec| background_screenshot_path(
+                        &rustudio_core::paths::home().join("MCP-Screenshots"), spec)).transpose();
+                    save.map(|save| Step::Wait(Op::Shot {
+                        preview_doc: Some(self.game.doc.id),
+                        save,
+                        requested: false,
+                        settled: false,
+                        asked: Instant::now(),
+                    }, Duration::from_secs(20)))
                 } else {
                     Ok(Step::Wait(
                         Op::Shot {
@@ -795,9 +854,7 @@ impl Editor {
                     return Err("Play client/server Luau requires its separate Local Background Session opt-in.".into());
                 }
             }
-            if code.len() > 16 * 1024 {
-                return Err("Background Luau is limited to 16 KiB per call.".into());
-            }
+            validate_background_luau(&code)?;
         }
         #[cfg(target_os = "android")]
         let timeout_limit = if self.app_suspended { 30.0 } else { 600.0 };
@@ -1273,9 +1330,9 @@ impl Editor {
             let spec = req(a, "file")?;
             let root = rustudio_core::paths::home().join("MCP-Imports");
             let (file, bytes) = super::staged_import::read_model(&root, spec)?;
-            let parent_class = self.game.doc.dom.get_by_ref(parent).map(|i| i.class.as_str()).ok_or("Invalid parent")?;
+            let parent_class = self.game.doc.dom.get_by_ref(parent).map(|i| i.class.as_str()).ok_or("parent: instância de destino inválida")?;
             if !matches!(parent_class, "Workspace" | "ServerStorage" | "Folder" | "Model") {
-                return Err("Parent must be Workspace, ServerStorage, Folder or Model.".into());
+                return Err(format!("parent/class: {parent_class:?}; permitido Workspace, ServerStorage, Folder ou Model."));
             }
             (file, bytes)
         } else {
@@ -2858,7 +2915,18 @@ impl Editor {
                     if self.game.doc.id != doc_id {
                         return Some(ToolResult::error("Preview cancelled: document changed"));
                     }
-                    self.mcp_poll_preview(ctx, requested, settled, *asked)
+                    let result = self.mcp_poll_preview(ctx, requested, settled, *asked)?;
+                    // A queued background screenshot must not write after its grant changes.
+                    #[cfg(target_os = "android")]
+                    if save.is_some() && (!self.background_grant_valid()
+                        || !self.mcp.background_permissions.experimental_remote_preview
+                        || !self.mcp.settings.groups.allows(super::settings::Group::Read)) {
+                        return Some(ToolResult::error("Screenshot file cancelled: background permission changed."));
+                    }
+                    Some(match save.as_deref() {
+                        Some(path) => save_background_screenshot(result, path),
+                        None => result,
+                    })
                 } else {
                     self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked)
                 }
@@ -3608,6 +3676,33 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use super::{validate_background_luau, BACKGROUND_LUAU_MAX_BYTES};
+    #[cfg(not(target_arch = "wasm32"))]
+    use super::{background_screenshot_path, save_background_screenshot, shot_result, base64};
+
+    #[test]
+    fn v37_background_luau_limit_is_bounded_in_utf8_bytes() {
+        assert!(validate_background_luau(&"a".repeat(17 * 1024)).is_ok());
+        assert!(validate_background_luau(&"a".repeat(BACKGROUND_LUAU_MAX_BYTES)).is_ok());
+        assert!(validate_background_luau(&"é".repeat(BACKGROUND_LUAU_MAX_BYTES / 2 + 1)).unwrap_err().contains("256 KiB"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn v37_background_screenshot_writes_only_new_png_with_same_bytes() {
+        let root = std::env::temp_dir().join(format!("rustudio-v37-shot-{}-{:?}", std::process::id(), std::time::SystemTime::now()));
+        assert!(background_screenshot_path(&root, "../outside.png").is_err());
+        assert!(background_screenshot_path(&root, "not.png.exe").is_err());
+        let path = background_screenshot_path(&root, "@screenshot/game.png").unwrap();
+        let result = shot_result(1, 1, vec![23, 45, 67, 255], None, true);
+        let saved = save_background_screenshot(result, &path);
+        assert!(!saved.is_error);
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(base64(&bytes), saved.content[0]["data"].as_str().unwrap());
+        assert!(image::load_from_memory(&bytes).is_ok());
+        assert!(background_screenshot_path(&root, "game.png").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn bulk_properties_validate_all_and_share_one_undo_step() {

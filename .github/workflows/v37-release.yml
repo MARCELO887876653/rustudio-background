@@ -1,0 +1,159 @@
+name: RuStudio V37 — MCP reliability and signed ARM64
+on:
+  push:
+    branches: [v37-mcp-reliability]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: rustudio-v37-0.11.2-1102018
+  cancel-in-progress: false
+jobs:
+  android-arm64-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      ANDROID_VERSION_CODE: "1102018"
+      RUSTUDIO_CUSTOM_BUILD: "V37"
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: 1
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify landscape and install identity
+        run: |
+          set -euo pipefail
+          grep -F 'version = "0.11.2"' Cargo.toml
+          grep -F 'android:screenOrientation="landscape"' tools/android/AndroidManifest.xml
+          test "$ANDROID_VERSION_CODE" = "1102018"
+      - name: Install focused test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libudev-dev mesa-vulkan-drivers
+      - name: Run focused V37 regressions (import, screenshot, Luau, settings)
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --locked --lib v37_ -- --nocapture 2>&1 | tee "$RUNNER_TEMP/v37-focused.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/v37-focused.log"
+      - name: Run background import permission regressions
+        run: |
+          set -euo pipefail
+          CARGO_BUILD_JOBS=2 cargo test --locked --lib mcp::staged_import::tests -- --nocapture 2>&1 | tee "$RUNNER_TEMP/v37-import.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed;' "$RUNNER_TEMP/v37-import.log"
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME"
+          yes | "$sdk/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/27.3.13750724" >> "$GITHUB_ENV"
+
+      - name: Restore and validate the existing V19 signing keystore
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RUSTUDIO_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RUSTUDIO_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_KEYSTORE_BASE64"
+          test -n "$RELEASE_STORE_PASSWORD"
+          test -n "$RELEASE_KEY_PASSWORD"
+          keystore="$RUNNER_TEMP/rustudio-v19-release.jks"
+          python3 - "$keystore" <<'PY'
+          import base64, os, pathlib, sys
+          compact = "".join(os.environ["RELEASE_KEYSTORE_BASE64"].split())
+          pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(compact, validate=True))
+          PY
+          chmod 600 "$keystore"
+          ANDROID_KEYSTORE_PASS="$(printf '%s' "$RELEASE_STORE_PASSWORD" | tr -d '\r\n')"
+          ANDROID_KEY_PASS="$(printf '%s' "$RELEASE_KEY_PASSWORD" | tr -d '\r\n')"
+          test -n "$ANDROID_KEYSTORE_PASS"
+          test -n "$ANDROID_KEY_PASS"
+          export ANDROID_KEYSTORE_PASS ANDROID_KEY_PASS
+          printf 'ANDROID_KEYSTORE_PASS=%s\nANDROID_KEY_PASS=%s\n' \
+            "$ANDROID_KEYSTORE_PASS" "$ANDROID_KEY_PASS" >> "$GITHUB_ENV"
+          keytool -list -keystore "$keystore" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS \
+            -alias rustudio-v19-release >/dev/null
+          echo "ANDROID_KEYSTORE=$keystore" >> "$GITHUB_ENV"
+
+      - name: Build V37 official 0.11.2 ARM64 APK
+        env:
+          ANDROID_KEY_ALIAS: rustudio-v19-release
+        run: |
+          set -euo pipefail
+          bash tools/android/build-apk.sh --arm64
+
+      - name: Verify version, APK contents, V19 signature and P16 alignment
+        run: |
+          set -euo pipefail
+          sdk="$ANDROID_HOME/build-tools/35.0.0"
+          apk="target/android/rustudio-0.11.2-arm64-v8a.apk"
+          test -s "$apk"
+          "$sdk/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='io.github.rippelz.rustudio'" "$RUNNER_TEMP/badging.txt"
+          version_code="$(sed -nE "s/.* versionCode='([0-9]+)'.*/\1/p" "$RUNNER_TEMP/badging.txt")"
+          test "$version_code" = "1102018"
+          grep -F "versionName='0.11.2'" "$RUNNER_TEMP/badging.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'classes.dex' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'assets/resources/api-dump.json' "$RUNNER_TEMP/apk-entries.txt"
+          grep -Fx 'lib/arm64-v8a/librustudio_android.so' "$RUNNER_TEMP/apk-entries.txt"
+          "$sdk/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signature.txt"
+          "$sdk/zipalign" -c -P 16 4 "$apk"
+          expected="$(keytool -list -v -keystore "$ANDROID_KEYSTORE" -storetype JKS \
+            -storepass:env ANDROID_KEYSTORE_PASS -alias rustudio-v19-release 2>/dev/null \
+            | awk '/SHA256:/{gsub(":", "", $2); print tolower($2); exit}')"
+          actual="$(awk '/Signer #1 certificate SHA-256 digest:/{print tolower($NF); exit}' "$RUNNER_TEMP/signature.txt")"
+          test -n "$expected"
+          test "$expected" = "$actual"
+          test "$actual" = c327ff88f970b311d25d41feedef1ef43ae471fef0467533bf33210ad0e40eff
+          mkdir -p release-dist
+          cp "$apk" release-dist/RuStudio-V37-0.11.2-arm64.apk
+          (cd release-dist && sha256sum RuStudio-V37-0.11.2-arm64.apk > SHA256SUMS)
+          printf 'package=io.github.rippelz.rustudio\nversionName=0.11.2\nversionCode=%s\ncertificate_sha256=%s\nsource_sha=%s\n' \
+            "$version_code" "$actual" "$(git rev-parse HEAD)" > release-dist/RELEASE-INFO.txt
+          stat -c 'APK_SIZE_BYTES=%s' release-dist/RuStudio-V37-0.11.2-arm64.apk
+          cat release-dist/SHA256SUMS
+
+      - name: Upload V37 APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustudio-v37-0.11.2-1102018-arm64
+          path: release-dist/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Publish V37 release for Samsung download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rustudio-v37-0.11.2-1102018
+          target_commitish: ${{ github.sha }}
+          name: RuStudio V37 — official 0.11.2 with permanent background MCP
+          body: |
+            ARM64 Android build based on V36 / official RuStudio 0.11.2. VersionCode 1102018.
+            Background RBXMX validation reports fields and supports verified completed uploads. Background screenshots save new PNG files in private MCP-Screenshots, with the original preview grant. Background Luau: 256 KiB UTF-8 per call, same 30-second timeout and permissions.
+            Invalid experience names excluded from PATCH while other settings save; Security has a prominent Studio API Services toggle. V36 controls preserved. Physical Android and live cloud configuration require validation.
+            V19 certificate, APK metadata and zipalign P16 are verified by CI before publishing. Physical Android background GPU behavior and every native overlay still require device validation.
+          files: |
+            release-dist/RuStudio-V37-0.11.2-arm64.apk
+            release-dist/SHA256SUMS
+            release-dist/RELEASE-INFO.txt
+          draft: false
+          prerelease: true
+          fail_on_unmatched_files: true

@@ -50,6 +50,20 @@ const ENTRY_HEIGHT: f32 = 38.0;
 const FOOTER_HEIGHT: f32 = 52.0;
 const LABEL_COL_WIDTH: f32 = 178.0;
 const NAME_LIMIT: usize = 50;
+// Conservative UTF-8 guard as the develop API can reject names before moderation.
+// Display both measures instead of silently shortening a Unicode name.
+fn experience_name_error(name: &str) -> Option<String> {
+    let chars = name.chars().count();
+    let bytes = name.len();
+    if name.trim().is_empty() {
+        return Some("Experience name cannot be empty.".into());
+    }
+    if chars > NAME_LIMIT || bytes > NAME_LIMIT {
+        return Some(format!("Experience name: {chars}/{NAME_LIMIT} characters, {bytes}/{NAME_LIMIT} UTF-8 bytes; {} characters and {} bytes over the conservative limit.",
+            chars.saturating_sub(NAME_LIMIT), bytes.saturating_sub(NAME_LIMIT)));
+    }
+    None
+}
 const DESC_LIMIT: usize = 1000;
 const MAX_THUMBNAILS: usize = 10;
 const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -548,11 +562,8 @@ impl GameSettingsState {
         let d = self.cloud_draft.as_ref()?;
         match page {
             SettingsPage::BasicInfo => {
-                if d.name.trim().is_empty() {
-                    return Some("Experience name cannot be empty.".into());
-                }
-                if d.name.chars().count() > NAME_LIMIT {
-                    return Some(format!("Name cannot exceed {NAME_LIMIT} characters."));
+                if let Some(error) = experience_name_error(&d.name) {
+                    return Some(error);
                 }
                 if self.name_moderated_err {
                     return Some("Name was moderated by Roblox.".into());
@@ -588,8 +599,14 @@ impl GameSettingsState {
         }
     }
 
+    // Invalid names are withheld from the PATCH, but must not block unrelated
+    // configuration changes or local settings. Other existing validation stays.
     fn has_any_error(&self) -> bool {
-        SettingsPage::ALL.iter().any(|&p| self.page_error(p).is_some())
+        let basic_non_name = self.cloud_draft.as_ref().is_some_and(|d|
+            d.description.chars().count() > DESC_LIMIT
+            || self.desc_moderated_err || d.playable_devices.is_empty()
+            || (self.name_moderated_err && experience_name_error(&d.name).is_none()));
+        basic_non_name || SettingsPage::ALL.iter().any(|&p| p != SettingsPage::BasicInfo && self.page_error(p).is_some())
     }
 
     fn build_config_patch(&self) -> ConfigurationPatch {
@@ -598,7 +615,7 @@ impl GameSettingsState {
         };
         let b = CloudDraft::from_snapshot(snap);
         let mut patch = ConfigurationPatch::default();
-        if d.name != b.name {
+        if d.name != b.name && experience_name_error(&d.name).is_none() {
             patch.name = Some(d.name.clone());
         }
         if d.description != b.description {
@@ -970,6 +987,9 @@ impl Editor {
                     self.game_settings.saving = false;
                     match result {
                         Ok(new_snap) => {
+                            let unsaved_name = self.game_settings.cloud_draft.as_ref()
+                                .filter(|d| experience_name_error(&d.name).is_some())
+                                .map(|d| d.name.clone());
                             self.game_settings.name_moderated_err = false;
                             self.game_settings.desc_moderated_err = false;
                             self.game_settings.vip_cooldown_err = None;
@@ -987,7 +1007,11 @@ impl Editor {
                                 let icon_id = snap.icon.image_id;
                                 let thumb_ids: Vec<u64> =
                                     snap.thumbnails.iter().filter_map(|t| t.image_id).collect();
-                                self.game_settings.cloud_draft = Some(CloudDraft::from_snapshot(&snap));
+                                let mut next_draft = CloudDraft::from_snapshot(&snap);
+                                if let Some(name) = &unsaved_name {
+                                    next_draft.name = name.clone();
+                                }
+                                self.game_settings.cloud_draft = Some(next_draft);
                                 self.game_settings.snapshot = Some(snap);
                                 if let Some(id) = icon_id {
                                     self.game_settings.remote_textures.remove(&id);
@@ -1000,8 +1024,13 @@ impl Editor {
                             } else if let Some(draft) = self.game_settings.cloud_draft.as_ref() {
                                 Self::sync_runtime_experience_security_from_draft(universe_id, draft);
                             }
-                            self.game_settings.save_status = Some(Ok("Experience settings saved.".into()));
-                            self.info("Saved Experience Settings.");
+                            if let Some(error) = unsaved_name.as_deref().and_then(experience_name_error) {
+                                self.game_settings.save_status = Some(Err(format!("Other experience settings saved. Name not submitted: {error} Correct it in Basic Info and save again.")));
+                                self.info("Saved Experience Settings except the invalid name.");
+                            } else {
+                                self.game_settings.save_status = Some(Ok("Experience settings saved.".into()));
+                                self.info("Saved Experience Settings.");
+                            }
                         }
                         Err(fail) => {
                             self.game_settings.name_moderated_err = fail.name_moderated;
@@ -1107,6 +1136,16 @@ impl Editor {
                 (old.alt_text != t.alt_text).then(|| (t.id, t.alt_text.clone()))
             })
             .collect();
+
+        if patch.is_empty() && active_change.is_none() && comm_audio.is_none()
+            && comm_video.is_none() && comm_chat.is_none() && pending_icon.is_none()
+            && pending_thumbs.is_empty() && deleted_thumbs.is_empty()
+            && orig_order == new_order && alt_changes.is_empty() {
+            if let Some(error) = experience_name_error(&draft.name) {
+                self.game_settings.save_status = Some(Err(format!("Name not submitted: {error} Any local settings were saved; correct the name in Basic Info.")));
+                return;
+            }
+        }
 
         let universe_id = origin.universe_id;
         let root_place_id = origin.root_place_id;
@@ -2134,6 +2173,9 @@ impl Editor {
         if !self.draw_cloud_gate(ui, trigger_retry, trigger_publish_save) {
             return;
         }
+        if ui.button("Security › Studio API Services").clicked() {
+            self.game_settings.page = SettingsPage::Security;
+        }
         let origin = self.game.doc.cloud.clone().unwrap();
         let snap = self.game_settings.snapshot.clone().unwrap();
         let mut ask_console_confirm = false;
@@ -2166,7 +2208,6 @@ impl Editor {
         if let Some(d) = self.game_settings.cloud_draft.as_mut() {
             // Name
             setting_row(ui, "Name", |ui| {
-                let len = d.name.chars().count();
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut d.name)
                         .desired_width(420.0)
@@ -2175,17 +2216,16 @@ impl Editor {
                 if resp.changed() {
                     self.game_settings.name_moderated_err = false;
                 }
-                ui.horizontal(|ui| {
-                    let count_col = if len == 0 || len > NAME_LIMIT { theme::error() } else { theme::text_dim() };
-                    ui.label(RichText::new(format!("{len}/{NAME_LIMIT}")).size(11.0).color(count_col));
-                    if len == 0 {
-                        ui.label(RichText::new("Name cannot be empty.").size(11.0).color(theme::error()));
-                    } else if len > NAME_LIMIT {
-                        ui.label(RichText::new("Name is too long.").size(11.0).color(theme::error()));
-                    } else if name_mod {
-                        ui.label(RichText::new("Name was moderated by Roblox.").size(11.0).color(theme::error()));
-                    }
-                });
+                let len = d.name.chars().count();
+                let bytes = d.name.len();
+                let error = experience_name_error(&d.name);
+                let count_col = if error.is_some() { theme::error() } else { theme::text_dim() };
+                ui.label(RichText::new(format!("{len}/{NAME_LIMIT} characters • {bytes}/{NAME_LIMIT} UTF-8 bytes")).size(11.0).color(count_col));
+                if let Some(error) = error {
+                    ui.label(RichText::new(format!("{error} Save will skip only this name.")).size(11.0).color(theme::error()));
+                } else if name_mod {
+                    ui.label(RichText::new("Name was moderated by Roblox.").size(11.0).color(theme::error()));
+                }
             });
 
             ui.add_space(12.0);
@@ -2829,40 +2869,6 @@ impl Editor {
             ui.add_space(12.0);
         }
 
-        // ---- Local DataModel Security Settings (always available, even offline) ----
-        section_heading(ui, "Place Settings", "Saved directly in this place file (.rbxl / .rbxlx)");
-        ui.add_space(8.0);
-
-        setting_row(ui, "Allow HTTP Requests", |ui| {
-            toggle_row(
-                ui,
-                &mut self.game_settings.local_draft.http_enabled,
-                "Allows scripts to send outbound HTTP requests via HttpService (`HttpService.HttpEnabled`).",
-            );
-        });
-
-        ui.add_space(12.0);
-
-        setting_row(ui, "Allow Loading Third Party Assets", |ui| {
-            toggle_row(
-                ui,
-                &mut self.game_settings.local_draft.allow_insert_free_assets,
-                "Enables AssetService APIs to load assets not in your inventory (`AssetService.AllowInsertFreeAssets`).",
-            );
-            if self.game_settings.local_draft.allow_insert_free_assets {
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("You are responsible for assets inserted in your experience complying with Roblox Terms of Use.")
-                        .size(11.0)
-                        .color(theme::warn()),
-                );
-            }
-        });
-
-        ui.add_space(16.0);
-        ui.separator();
-        ui.add_space(12.0);
-
         // ---- Cloud Experience Security Settings ----
         section_heading(ui, "Cloud Experience Permissions", "Synced to develop.roblox.com/v2/universes/{id}/configuration");
         ui.add_space(8.0);
@@ -2880,7 +2886,7 @@ impl Editor {
                     toggle_row(
                         ui,
                         &mut d.studio_access_to_apis_allowed,
-                        "Allows DataStoreService and other Roblox API services to be accessed from Studio playtests.",
+                        "Enable, click Save, then stop and restart Play to allow live API access for this published experience. Requires cloud configuration permission. Live DataStores may contain real player data; use a separate test experience. Leave OFF for isolated in-memory tests.",
                     );
                 });
 
@@ -2945,6 +2951,40 @@ impl Editor {
                 });
             }
         }
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.add_space(12.0);
+
+        // ---- Local DataModel Security Settings (always available, even offline) ----
+        section_heading(ui, "Place Settings", "Saved directly in this place file (.rbxl / .rbxlx)");
+        ui.add_space(8.0);
+
+        setting_row(ui, "Allow HTTP Requests", |ui| {
+            toggle_row(
+                ui,
+                &mut self.game_settings.local_draft.http_enabled,
+                "Allows scripts to send outbound HTTP requests via HttpService (`HttpService.HttpEnabled`).",
+            );
+        });
+
+        ui.add_space(12.0);
+
+        setting_row(ui, "Allow Loading Third Party Assets", |ui| {
+            toggle_row(
+                ui,
+                &mut self.game_settings.local_draft.allow_insert_free_assets,
+                "Enables AssetService APIs to load assets not in your inventory (`AssetService.AllowInsertFreeAssets`).",
+            );
+            if self.game_settings.local_draft.allow_insert_free_assets {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("You are responsible for assets inserted in your experience complying with Roblox Terms of Use.")
+                        .size(11.0)
+                        .color(theme::warn()),
+                );
+            }
+        });
 
         ui.add_space(16.0);
         ui.separator();
@@ -3986,6 +4026,31 @@ mod tests {
                     && !t.galley.elided && s.clip_rect.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
             }), "Missing or clipped text: {label}");
         }
+    }
+
+    #[test]
+    fn v37_invalid_name_does_not_block_other_configuration() {
+        let mut st = GameSettingsState::default();
+        let mut snap = GameSettingsSnapshot::default();
+        snap.can_manage_config = true;
+        snap.config.name = "Old Name".into();
+        snap.config.genre = "All".into();
+        snap.config.playable_devices = vec!["Computer".into()];
+        let mut draft = CloudDraft::from_snapshot(&snap);
+        draft.name = "x".repeat(51);
+        draft.description = "New description".into();
+        draft.studio_access_to_apis_allowed = !snap.config.studio_access_to_apis_allowed;
+        st.snapshot = Some(snap);
+        st.cloud_draft = Some(draft);
+        assert!(experience_name_error(&"a".repeat(50)).is_none());
+        assert!(experience_name_error(&"é".repeat(26)).unwrap().contains("52/50"));
+        assert!(st.page_error(SettingsPage::BasicInfo).unwrap().contains("51/50"));
+        assert!(!st.has_any_error());
+        let patch = st.build_config_patch().to_json();
+        assert!(patch.get("name").is_none());
+        assert_eq!(patch["description"], "New description");
+        assert!(patch.get("studioAccessToApisAllowed").is_some());
+        assert_eq!(st.cloud_draft.as_ref().unwrap().name.len(), 51);
     }
 
     #[test]

@@ -2276,9 +2276,9 @@ impl Game {
         let local_data = rustudio_engine::runtime::domains::data::local_mode_for(universe);
         if local_data && universe != 0 {
             let reason = if rustudio_core::experience_security::studio_access_to_apis_allowed_for(universe) == Some(false) {
-                "Enable Studio Access to API Services is off in Experience Settings"
+                "Stop Play, open Home > Settings (Experience Settings) > Security > Enable Studio Access to API Services, turn it ON and click Save, then restart Play. Requires a published experience and permission to manage it; use a test experience to protect live player data."
             } else {
-                "Studio Settings > rustudio > Use live DataStores or Experience Settings > Security > Enable Studio Access to API Services uses its real data"
+                "To use live data, stop Play; open Home > Settings > Security > Enable Studio Access to API Services, save and restart Play (published experience with permission). If still local, check Studio Settings > rustudio > Use live DataStores. Use a separate test experience."
             };
             self.push_log(
                 rustudio_core::log::Level::Warn,

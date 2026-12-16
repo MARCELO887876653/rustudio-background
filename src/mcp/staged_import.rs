@@ -15,39 +15,66 @@ pub fn read_model(root: &Path, spec: &str) -> Result<(PathBuf, Vec<u8>), String>
     }
     let root =
         fs::canonicalize(root).map_err(|_| "Armazenamento privado indisponível".to_string())?;
+    // Uploads finished by file_transfer_finish live under an ID subdirectory.
+    // Permit only verified, completed transfers, never arbitrary nested paths.
+    let uploaded_id = spec.strip_prefix("@upload/").map(str::to_owned).or_else(|| {
+        let path = Path::new(spec);
+        let rel = path.strip_prefix(&root).ok()?;
+        let mut parts = rel.components();
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(Component::Normal(id)), Some(Component::Normal(_)), None) =>
+                id.to_str().map(str::to_owned),
+            _ => None,
+        }
+    });
+    if let Some(id) = uploaded_id {
+        let info = super::file_transfer::complete_info(&root, &id)
+            .map_err(|e| format!("file/upload_id {id:?}: {e}"))?;
+        if !spec.starts_with("@upload/") && Path::new(spec) != info.path.as_path() {
+            return Err(format!("file: nome não corresponde ao arquivo transferido {:?}", info.filename));
+        }
+        if info.bytes > MAX_BYTES {
+            return Err(format!("file/size_bytes: {} excede o limite de 32 MiB.", info.bytes));
+        }
+        if !info.path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("rbxmx")) {
+            return Err(format!("file/extension: {:?}; esperado .rbxmx.", info.filename));
+        }
+        let (info, bytes) = super::file_transfer::read_complete(&root, &id)
+            .map_err(|e| format!("file/upload_id {id:?}: {e}"))?;
+        validate_xml(&bytes)?;
+        return Ok((info.path, bytes));
+    }
     let candidate = if let Some(name) = spec.strip_prefix("@model/") {
         let rel = Path::new(name);
         if rel.components().count() != 1
             || !matches!(rel.components().next(), Some(Component::Normal(_)))
         {
-            return Err("Arquivo preparado para importação inválido".into());
+            return Err(format!("file: {spec:?} deve usar @model/<nome.rbxmx> sem subpastas, ou @upload/<upload_id> após file_transfer_finish."));
         }
         root.join(rel)
     } else {
         PathBuf::from(spec)
     };
     let meta = fs::symlink_metadata(&candidate)
-        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
-    if !meta.file_type().is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
-        return Err(
-            "O modelo deve ser um arquivo .rbxmx regular, não vazio e de até 32 MiB.".into(),
-        );
+        .map_err(|e| format!("file: {spec:?}: {e}; para arquivo transferido use @upload/<upload_id>."))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("file: {spec:?} não é arquivo regular (links simbólicos são bloqueados)."));
+    }
+    if meta.len() == 0 || meta.len() > MAX_BYTES {
+        return Err(format!("file/size_bytes: {} bytes; esperado arquivo não vazio de até 32 MiB.", meta.len()));
     }
     let path = fs::canonicalize(&candidate)
-        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
-    if path.parent() != Some(root.as_path())
-        || !path.starts_with(&root)
-        || !path
-            .extension()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| v.eq_ignore_ascii_case("rbxmx"))
-    {
-        return Err("Arquivo fora da pasta MCP-Imports autorizada".into());
+        .map_err(|e| format!("file: {spec:?}: {e}; para arquivo transferido use @upload/<upload_id>."))?;
+    if path.parent() != Some(root.as_path()) || !path.starts_with(&root) {
+        return Err(format!("file: {spec:?} está fora da pasta MCP-Imports autorizada; use @model/nome.rbxmx ou @upload/<upload_id>."));
+    }
+    if !path.extension().and_then(|v| v.to_str()).is_some_and(|v| v.eq_ignore_ascii_case("rbxmx")) {
+        return Err(format!("file/extension: {spec:?}; esperado .rbxmx."));
     }
     // The decoder needs one contiguous byte slice, but the file is read in
     // bounded 64 KiB chunks and never reserves the full untrusted metadata size.
     let mut input = fs::File::open(&path)
-        .map_err(|_| "Arquivo preparado para importação inválido".to_string())?;
+        .map_err(|e| format!("file: {spec:?}: {e}; para arquivo transferido use @upload/<upload_id>."))?;
     let mut bytes = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
     loop {
@@ -83,16 +110,10 @@ pub fn validate_xml(bytes: &[u8]) -> Result<(), String> {
         return Err("O modelo precisa estar em XML UTF-8".into());
     }
     let upper = xml.to_ascii_uppercase();
-    let normalized = upper
-        .chars()
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect::<String>();
-    if normalized.contains("<!DOCTYPE")
-        || normalized.contains("<!ENTITY")
-        || normalized.contains(" SYSTEM ")
-        || normalized.contains(" PUBLIC ")
-    {
-        return Err("O XML contém declarações externas não permitidas.".into());
+    // SYSTEM / PUBLIC are ordinary text inside Roblox properties. External
+    // declarations require a DOCTYPE or ENTITY, both still expressly blocked.
+    if upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY") {
+        return Err("file/XML: declarações DOCTYPE ou ENTITY não são permitidas.".into());
     }
     Ok(())
 }
@@ -185,17 +206,19 @@ pub fn validate_visual_dom(dom: &rbx_dom_weak::WeakDom) -> Result<(usize, usize)
         return Err("A importação em segundo plano permite no máximo 2.048 instâncias.".into());
     }
     if scripts > 0 {
-        return Err(format!(
-            "A importação em segundo plano bloqueia scripts executáveis ({scripts} encontrados)."
-        ));
+        let root = dom.root_ref();
+        if let Some(inst) = dom.descendants().find(|inst| inst.referent() != root && rustudio_core::doc::is_a(inst.class.as_str(), "LuaSourceContainer")) {
+            return Err(format!("file/class: instância {:?}, classe {:?}: scripts executáveis bloqueados ({scripts} encontrados).", inst.name, inst.class));
+        }
+        return Err(format!("file/class: scripts executáveis bloqueados ({scripts} encontrados)."));
     }
     let root = dom.root_ref();
     if let Some(inst) = dom.descendants().find(|inst| {
         inst.referent() != root && !visual_class_allowed(inst.class.as_str())
     }) {
         return Err(format!(
-            "A importação em segundo plano não permite a classe {:?}; somente objetos visuais/áudio aprovados.",
-            inst.class
+            "file/class: instância {:?}, classe {:?} não permitida; somente objetos visuais/áudio aprovados.",
+            inst.name, inst.class
         ));
     }
     Ok((count, scripts))
@@ -215,6 +238,33 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn v37_import_reports_field_and_allows_ordinary_xml_property_text() {
+        let root = temp_root();
+        let error = read_model(&root, "@model/Piloto.rbxmx").unwrap_err();
+        assert!(error.contains("file:") && error.contains("Piloto.rbxmx") && error.contains("@upload/"), "{error}");
+        assert!(validate_xml(b"<roblox><Item class=\"TextLabel\"><Properties><string name=\"Text\">A PUBLIC SYSTEM test</string></Properties></Item></roblox>").is_ok());
+        assert!(validate_xml(b"<!DOCTYPE roblox><roblox/>").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v37_import_reads_verified_transfer_id_and_returned_path() {
+        use ::base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let root = temp_root();
+        let bytes = b"<roblox version=\"4\"/>";
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let started = super::super::file_transfer::begin(&root, "Piloto.rbxmx", bytes.len() as u64, &digest).unwrap();
+        let payload = ::base64::engine::general_purpose::STANDARD.encode(bytes);
+        super::super::file_transfer::append(&root, &started.id, 0, &payload).unwrap();
+        let done = super::super::file_transfer::finish(&root, &started.id).unwrap();
+        assert_eq!(read_model(&root, &format!("@upload/{}", started.id)).unwrap().1, bytes.to_vec());
+        assert_eq!(read_model(&root, done.path.to_str().unwrap()).unwrap().1, bytes.to_vec());
+        assert!(read_model(&root, done.path.with_file_name("Other.rbxmx").to_str().unwrap()).unwrap_err().contains("file:"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
