@@ -161,6 +161,20 @@ fn compose_capture(
     read_back_inner(rs, &t, size, true)
 }
 
+/// Run one bounded normal draw synchronization pass before capturing. Hidden
+/// ticks poll simulation but do not drain the viewport's deferred GPU draws.
+/// Return false until all mesh/texture preparation for the current scene settles.
+pub fn prepare_game_capture(game: &mut crate::game::Game, ctx: &egui::Context) -> bool {
+    game.poll_assets();
+    game.scene.sync(&mut game.doc);
+    game.vf_scene.set_viewport_frames(&game.doc, game.gui.viewport_frames());
+    game.vf_scene.sync(&mut game.doc);
+    game.sync_view_draws(ctx);
+    game.draw_cache.capture_pending() == 0
+        && rustudio_core::assets::content_queue_size() == 0
+        && !game.assets.busy() && !game.textures.decoding()
+}
+
 /// Draw a new frame of the active Play client on demand, with no editor chrome,
 /// no native window, and no synthetic input. Only call between UI frames.
 pub fn capture_game_view(
@@ -168,6 +182,9 @@ pub fn capture_game_view(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     if !game.play.as_ref().is_some_and(|p| p.showing == rustudio_engine::runtime::Side::Client) {
         return Err("Select the Play client viewport before capturing game GUI.".into());
+    }
+    if !prepare_game_capture(game, ctx) {
+        return Err("Game geometry or textures are still preparing; retry capture.".into());
     }
     let rs = game.render_state.clone().ok_or("No game GPU device is available")?;
     if !matches!(rs.target_format, wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm |
@@ -214,7 +231,7 @@ pub fn capture_game_view(
     // Always consume texture deltas, including on a failed fresh-world check.
     let actual_ppp = out.pixels_per_point;
     let img = compose_capture(ctx, &rs, out, size);
-    if !fresh_world || img.size != [size[0] as usize, size[1] as usize]
+    if !fresh_world || game.draw_cache.capture_pending() != 0 || img.size != [size[0] as usize, size[1] as usize]
         || (actual_ppp - ppp).abs() > 0.001 {
         return Err("A fresh composed frame could not be rendered; no cached frame returned".into());
     }

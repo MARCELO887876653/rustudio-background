@@ -960,6 +960,11 @@ impl Editor {
             let approved = self.mcp.background_approval.is_some();
             ui.add_enabled_ui(!approved, |ui| {
             ui.checkbox(
+                &mut self.mcp.background_permissions.private_test_places,
+                "Private test places (MCP-Tests only; open/save/close; never Team Create)",
+            );
+            ui.label(format!("Test folder: {} — approve on Start or with a place saved in this folder.", rustudio_core::paths::home().join("MCP-Tests").display()));
+            ui.checkbox(
                 &mut self.mcp.background_permissions.private_checkpoint,
                 "Private checkpoints (create/list; SHA-256 verified)",
             );

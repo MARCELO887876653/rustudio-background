@@ -185,7 +185,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Finalizes the transfer only when the declared byte count and SHA-256 match. Keeps the verified file in private MCP-Imports storage and returns its path. Then call import_uploaded_file for models/assets, or open_place for RBXL/RBXLX place files. A mismatch discards the invalid transfer.",
         r#"{"upload_id":{"type":"string","minLength":24,"maxLength":24}}"#, ["upload_id"]),
     tool!("import_uploaded_file", Edit, true, true,
-        "Imports a SHA-256-verified file previously received by file_transfer_* directly into the current project (RBXM/RBXMX, meshes, images and audio). Android Background Session requires the separate staged-import opt-in and accepts only approved visual/audio classes, no scripts, up to 32 MiB and 2,048 instances. Team Create also requires its separate background opt-in plus Edit and Live groups. RBXL/RBXLX are staged for open_place instead.",
+        "Imports a SHA-256-verified file previously received by file_transfer_* directly into the current project (RBXM/RBXMX, meshes, images and audio). Android Background Session requires the separate staged-import opt-in and accepts only approved visual/audio classes, no scripts, up to 32 MiB and 2,048 instances. Self-contained GLB preview uses native embedded textures and bounded geometry expansion; no cloud upload. Team Create also requires its separate background opt-in plus Edit and Live groups. RBXL/RBXLX are staged for open_place instead.",
         r#"{"upload_id":{"type":"string","minLength":24,"maxLength":24},"parent":{"type":"string"},"allow_scripts":{"type":"boolean","default":false}}"#, ["upload_id"]),
     tool!("insert_model", Edit, true, true,
         "Inserts a model under parent (default Workspace). Foreground: .rbxm/.rbxmx up to 64 MiB. Approved Android background: a direct .rbxmx or verified completed upload from the private MCP-Imports folder, up to 32 MiB, with visual-only classes and an explicit staged-visual-import permission. Use @model/name.rbxmx or @upload/<upload_id> after file_transfer_finish. Preview with dry_run; no scripts or arbitrary paths in background.",
@@ -252,8 +252,10 @@ pub static TOOLS: &[ToolDef] = &[
         "Foreground only: restores a named checkpoint as an unsaved copy. Refuses to discard current unsaved changes.",
         r#"{"id":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[A-Za-z0-9_-]+$"}}"#, ["id"]),
     tool!("open_place", Places, true, false,
-        "Opens a place or model file (.rbxl / .rbxlx / .rbxm / .rbxmx) or a project folder / *.project.json, replacing the open place. Refuses when the open place has unsaved changes unless discard_changes is true.",
-        r#"{"file": {"type": "string"}, "discard_changes": {"type": "boolean"}}"#, ["file"]),
+        "Opens a place or model file or project. Android background: only approved private MCP-Tests .rbxl/.rbxlx, using @test/name.rbxl or its exact path. Optional upload_id copies a verified completed place transfer into a NEW test file. Save changes before replacing; background refuses discard_changes.",
+        r#"{"file": {"type": "string"}, "upload_id": {"type": "string"}, "discard_changes": {"type": "boolean"}}"#, ["file"]),
+    tool!("close_place", Places, true, false,
+        "Closes a saved local place and returns to Start. Never discards unsaved changes, never closes a live or Play session. Background requires private MCP-Tests approval; reopen with open_place.", "{}", []),
     tool!("open_roblox_place", Places, true, false,
         "Opens a place from Roblox (as File > Open from Roblox), optionally a version or as a local copy, and waits until it has loaded.",
         r#"{"place_id": {"type": "integer"}, "version": {"type": "integer"}, "local_copy": {"type": "boolean"}, "discard_changes": {"type": "boolean"}}"#, ["place_id"]),
@@ -261,7 +263,7 @@ pub static TOOLS: &[ToolDef] = &[
         "Joins a Team Create session (universe and place ids) and waits until its DataModel is in (up to 3 minutes).",
         r#"{"universe_id": {"type": "integer"}, "place_id": {"type": "integer"}, "discard_changes": {"type": "boolean"}}"#, ["universe_id", "place_id"]),
     tool!("save_place", Places, true, false,
-        "Writes the open place to a file (.rbxl binary or .rbxlx XML by extension). By default a copy: the window keeps its place (a live Team Create session stays live). copy=false makes the file the place's own (as File > Save As), not allowed for live places.",
+        "Writes the open place to a file. By default a copy; copy=false makes it the active file. Android background requires private MCP-Tests approval, only @test/name.rbxl or .rbxlx (or exact private path), no live place. Use copy=false before close_place.",
         r#"{"file": {"type": "string", "description": "Absolute path"}, "copy": {"type": "boolean", "description": "Default true"}}"#, ["file"]),
     tool!("upload_asset", Places, true, false,
         "Uploads a local asset file to Roblox using the signed-in account (or a group) and returns its asset_id, content_id (rbxassetid://<id>), optional revision_id, and for Decal/Image uploads the resolved image_asset_id / image_content_id usable directly in ImageLabel.Image / Decal.Texture / SurfaceAppearance. Pass `asset_id` to push a new version of an existing asset (PATCH). Uses chunked multipart upload automatically above 7 MiB and retries HTTP 429/5xx automatically. Supported formats: images (.png, .jpg, .jpeg, .bmp, .tga -> Decal), audio (.mp3, .ogg, .wav, .flac -> Audio), models/animations/meshes (.rbxm, .rbxmx, .fbx, .obj, .gltf, .glb -> Model or Animation).",
@@ -315,6 +317,7 @@ pub fn available_on_target(name: &str) -> bool {
                 | "profile_diff"
                 | "send_input"
                 | "open_place"
+                | "close_place"
                 | "save_place"
                 | "upload_asset"
                 | "upload_assets"

@@ -5558,6 +5558,11 @@ impl DrawCache {
         self.skin.remove(&r);
     }
 
+    /// Both deferred draws and unresolved content must settle before capture.
+    pub fn capture_pending(&self) -> usize {
+        self.deferred_set.len() + self.waiting.len()
+    }
+
     pub fn totals(&self) -> [usize; 4] {
         self.totals
     }
@@ -6806,6 +6811,21 @@ mod sky_turn_tests {
             "terrain water must survive a full scene rebuild on the same document"
         );
         assert_water_height(&game);
+    }
+
+    #[test]
+    fn v38_capture_waits_for_89_deferred_draws_and_assets() {
+        let mut cache = DrawCache::default();
+        let mut dom = rbx_dom_weak::WeakDom::new(rbx_dom_weak::InstanceBuilder::new("Folder"));
+        let root = dom.root_ref();
+        let refs: Vec<_> = (0..89).map(|_| dom.insert(root, rbx_dom_weak::InstanceBuilder::new("MeshPart"))).collect();
+        for &r in &refs { cache.put_off(glam::Vec3::ZERO, r); }
+        assert_eq!(cache.capture_pending(), 89);
+        for &r in &refs { cache.deferred_set.remove(&r); }
+        cache.waiting.insert(refs[88]);
+        assert_eq!(cache.capture_pending(), 1);
+        cache.waiting.clear();
+        assert_eq!(cache.capture_pending(), 0);
     }
 
     /// A part whose redraw the frame's draw budget put off

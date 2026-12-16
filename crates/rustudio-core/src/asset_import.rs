@@ -7,6 +7,7 @@
 //! `rbxtemp://rustudio/import/...` so they work identically across desktop
 //! (Windows, Linux, macOS), native iOS, and Web (`wasm32`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -198,6 +199,69 @@ fn import_local_bytes_inner(
             }
         }
     }
+}
+
+/// MCP local preview: embedded GLB only. Bound expansion before allocating mesh
+/// arrays or decoding textures; use the same native material/UV importer.
+pub fn import_local_preview_glb(filename: &str, bytes: &[u8]) -> Result<WeakDom, String> {
+    let (json, bin) = parse_glb(bytes)?;
+    let bin = bin.ok_or("GLB preview requires an embedded BIN chunk")?;
+    let array = |name: &str| json.get(name).and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or(&[]);
+    let buffers = array("buffers");
+    if buffers.len() != 1 || buffers[0].get("uri").is_some() {
+        return Err("GLB preview supports a single embedded buffer, never external files.".into());
+    }
+    let views = array("bufferViews");
+    let accessors = array("accessors");
+    let meshes = array("meshes");
+    let nodes = array("nodes");
+    if nodes.len() > 1024 || meshes.len() > 1024 { return Err("GLB preview node/mesh limit exceeded.".into()); }
+    if accessors.iter().any(|a| a.get("count").and_then(|v| v.as_u64()).unwrap_or(0) > 2_000_000) {
+        return Err("GLB preview accessor limit exceeded.".into());
+    }
+    let mut children = std::collections::HashSet::new();
+    for node in nodes {
+        if let Some(arr) = node.get("children").and_then(|v| v.as_array()) {
+            for child in arr {
+                let index = child.as_u64().ok_or("GLB invalid child node")? as usize;
+                if index >= nodes.len() || !children.insert(index) { return Err("GLB preview requires a valid single-parent node hierarchy.".into()); }
+            }
+        }
+    }
+    let mut corners = 0u64;
+    for node in nodes {
+        if let Some(index) = node.get("mesh").and_then(|v| v.as_u64()) {
+            let mesh = meshes.get(index as usize).ok_or("GLB invalid mesh index")?;
+            let prims = mesh.get("primitives").and_then(|v| v.as_array()).ok_or("GLB missing primitives")?;
+            for prim in prims {
+                if prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4) != 4 { continue; }
+                let index = prim.get("indices").and_then(|v| v.as_u64())
+                    .or_else(|| prim.get("attributes")?.get("POSITION")?.as_u64()).ok_or("GLB missing position accessor")?;
+                let count = accessors.get(index as usize).and_then(|v| v.get("count")).and_then(|v| v.as_u64()).ok_or("GLB invalid accessor count")?;
+                corners = corners.checked_add(count).ok_or("GLB geometry size overflow")?;
+                if corners > 2_000_000 { return Err("GLB preview exceeds 2 million triangle corners; split the model into smaller GLBs.".into()); }
+            }
+        }
+    }
+    let mut decoded_bytes = 0u64;
+    for img in array("images") {
+        if img.get("uri").is_some() { return Err("GLB preview needs embedded bufferView images.".into()); }
+        let id = img.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB missing image bufferView")? as usize;
+        let view = views.get(id).ok_or("GLB invalid image bufferView")?;
+        if view.get("buffer").and_then(|v| v.as_u64()) != Some(0) { return Err("GLB image is not in the embedded buffer.".into()); }
+        let offset = view.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let len = view.get("byteLength").and_then(|v| v.as_u64()).ok_or("GLB missing image length")? as usize;
+        let data = bin.get(offset..offset.checked_add(len).ok_or("GLB image overflow")?).ok_or("GLB image buffer out of bounds")?;
+        let (w,h) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().map_err(|e| e.to_string())?
+            .into_dimensions().map_err(|e| format!("GLB embedded image: {e}"))?;
+        let n = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4);
+        decoded_bytes = decoded_bytes.saturating_add(n);
+        if n > 64 * 1024 * 1024 || decoded_bytes > 256 * 1024 * 1024 {
+            return Err("GLB preview embedded texture budget exceeded; reduce texture resolution or split the model.".into());
+        }
+    }
+    // All buffers/images are embedded. No filesystem sibling lookup.
+    import_local_bytes(filename, bytes, None, TargetKind::Workspace)
 }
 
 /// Returns the list of external buffer URIs referenced by a JSON `.gltf` file
@@ -475,15 +539,15 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         (v, None)
     };
 
-    // Load all buffers (BIN chunk, data URI, or sibling file).
-    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    // Load all buffers (BIN chunk is borrowed; other buffers are owned).
+    let mut buffers: Vec<Cow<'_, [u8]>> = Vec::new();
     if let Some(arr) = json.get("buffers").and_then(|v| v.as_array()) {
         for (idx, buf) in arr.iter().enumerate() {
             if let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) {
                 if let Some(decoded) = decode_data_uri(uri) {
-                    buffers.push(decoded);
+                    buffers.push(Cow::Owned(decoded));
                 } else if let Some(file_bytes) = read_sibling(src, uri) {
-                    buffers.push(file_bytes);
+                    buffers.push(Cow::Owned(file_bytes));
                 } else {
                     return Err(format!(
                         "glTF buffer {idx} ({uri}) could not be loaded (select '{uri}' alongside the .gltf, import the .zip archive, or use a self-contained .glb)"
@@ -491,7 +555,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                 }
             } else if idx == 0 {
                 if let Some(bin) = bin_chunk {
-                    buffers.push(bin.to_vec());
+                    buffers.push(Cow::Borrowed(bin));
                 } else {
                     return Err("GLB missing BIN chunk for buffer 0".into());
                 }
@@ -513,13 +577,13 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         .unwrap_or_default();
 
     // Load all images (from bufferView, data URI, or sibling file).
-    let mut image_bytes: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut image_bytes: Vec<Option<Cow<'_, [u8]>>> = Vec::new();
     if let Some(imgs) = json.get("images").and_then(|v| v.as_array()) {
         for img in imgs {
             let data = if let Some(bv_idx) = img.get("bufferView").and_then(|v| v.as_u64()) {
-                gltf_buffer_view_slice(&buffers, &buffer_views, bv_idx as usize).map(|s| s.to_vec())
+                gltf_buffer_view_slice(&buffers, &buffer_views, bv_idx as usize).map(Cow::Borrowed)
             } else if let Some(uri) = img.get("uri").and_then(|u| u.as_str()) {
-                decode_data_uri(uri).or_else(|| read_sibling(src, uri))
+                decode_data_uri(uri).or_else(|| read_sibling(src, uri)).map(Cow::Owned)
             } else {
                 None
             };
@@ -558,7 +622,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             return Some(u.clone());
         }
         let raw = image_bytes.get(img_idx)?.as_ref()?;
-        let u = register_uri(&format!("gltf_img_{img_idx}.tex"), raw.clone());
+        let u = register_uri(&format!("gltf_img_{img_idx}.tex"), raw.as_ref().to_vec());
         reg_images.insert(img_idx, u.clone());
         Some(u)
     };
@@ -607,12 +671,16 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|x| x as usize)).collect())
             .unwrap_or_default()
     } else {
-        (0..nodes.len()).collect()
+        let children: std::collections::HashSet<usize> = nodes.iter().filter_map(|n| n.get("children")?.as_array()).flatten().filter_map(|v| v.as_u64().map(|i| i as usize)).collect();
+        (0..nodes.len()).filter(|i| !children.contains(i)).collect()
     };
 
     struct PrimOut {
         name: String,
-        geom: fbx::Geometry,
+        node_path: Vec<(usize, String)>,
+        mesh_uri: String,
+        centre: Vec3,
+        size: Vec3,
         color: [f32; 3],
         alpha: f32,
         alpha_mode: u32,
@@ -625,13 +693,16 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
     }
 
     let mut out_prims: Vec<PrimOut> = Vec::new();
-    let mut stack: Vec<(usize, Mat4)> = scene_roots
+    let mut stack: Vec<(usize, Mat4, Vec<(usize, String)>)> = scene_roots
         .into_iter()
         .rev()
-        .map(|i| (i, Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER))))
+        .map(|i| (i, Mat4::from_scale(Vec3::splat(GLTF_STUDS_PER_METER)), Vec::new()))
         .collect();
 
-    while let Some((node_idx, parent_xform)) = stack.pop() {
+    while let Some((node_idx, parent_xform, mut node_path)) = stack.pop() {
+        if node_path.iter().any(|(ancestor, _)| *ancestor == node_idx) || node_path.len() >= 128 {
+            return Err("glTF node graph contains a cycle or excessive depth".into());
+        }
         let Some(node) = nodes.get(node_idx) else {
             continue;
         };
@@ -643,6 +714,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             .and_then(|n| n.as_str())
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        node_path.push((node_idx, node_name.clone().unwrap_or_else(|| format!("Node_{node_idx}"))));
 
         if let Some(mesh_idx) = node.get("mesh").and_then(|v| v.as_u64()).map(|v| v as usize) {
             if let Some(m) = meshes.get(mesh_idx) {
@@ -796,9 +868,17 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                         } else {
                             format!("{mesh_name}_{pi}")
                         };
+                        // Serialize just this primitive and release its expanded geometry
+                        // before decoding the next one. Retain only compact asset IDs and transforms.
+                        let geom = fbx::Geometry { positions, normals, uvs };
+                        let (centre, size) = bounds_of(&geom.positions);
+                        let mesh_uri = register_uri(&format!("gltf_{}.mesh", out_prims.len()), fbx::mesh_v2(&geom));
                         out_prims.push(PrimOut {
                             name: prim_name,
-                            geom: fbx::Geometry { positions, normals, uvs },
+                            node_path: node_path.clone(),
+                            mesh_uri,
+                            centre,
+                            size,
                             color,
                             // glTF 2.0 OPAQUE (also the default) ignores
                             // baseColorFactor.a, even when it is zero.
@@ -819,7 +899,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
             for c in children.iter().rev() {
                 if let Some(ci) = c.as_u64() {
-                    stack.push((ci as usize, world));
+                    stack.push((ci as usize, world, node_path.clone()));
                 }
             }
         }
@@ -840,15 +920,22 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
         return Ok(dom);
     }
 
-    let container = if out_prims.len() > 1 || !animations.is_empty() {
+    let keep_hierarchy = out_prims.len() > 1 || out_prims.iter().any(|p| p.node_path.len() > 1);
+    let container = if keep_hierarchy || !animations.is_empty() {
         dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()))
     } else {
         root
     };
 
-    for (i, p) in out_prims.into_iter().enumerate() {
-        let mesh_uri = register_uri(&format!("gltf_{i}.mesh"), fbx::mesh_v2(&p.geom));
-        let (centre, size) = bounds_of(&p.geom.positions);
+    let mut groups: HashMap<usize, Ref> = HashMap::new();
+    for p in out_prims {
+        let mut parent = container;
+        if keep_hierarchy {
+            for (node, name) in &p.node_path {
+                parent = *groups.entry(*node).or_insert_with(|| dom.insert(parent,
+                    InstanceBuilder::new("Model").with_name(name.clone())));
+            }
+        }
         let needs_sa = p.normal_tex.is_some()
             || p.rough_tex.is_some()
             || p.metal_tex.is_some()
@@ -856,8 +943,8 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
             || (p.base_tex.is_some() && p.alpha_mode != 0);
         let direct_tex = (!needs_sa).then_some(p.base_tex.as_deref()).flatten();
         let part_ref = dom.insert(
-            container,
-            mesh_part_builder(&p.name, &mesh_uri, direct_tex, centre, size, p.color, 1.0 - p.alpha),
+            parent,
+            mesh_part_builder(&p.name, &p.mesh_uri, direct_tex, p.centre, p.size, p.color, 1.0 - p.alpha),
         );
         if needs_sa {
             let mut sa = InstanceBuilder::new("SurfaceAppearance")
@@ -904,7 +991,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
 }
 
 fn gltf_read_scalars(
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -922,7 +1009,7 @@ fn gltf_read_scalars(
 }
 
 fn gltf_read_quat(
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -986,7 +1073,7 @@ fn gltf_node_rest_tr(node: &serde_json::Value) -> (Vec3, Quat) {
 fn gltf_parse_animations(
     json: &serde_json::Value,
     nodes: &[serde_json::Value],
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     stem: &str,
@@ -1225,7 +1312,8 @@ fn parse_glb(bytes: &[u8]) -> Result<(serde_json::Value, Option<&[u8]>), String>
         return Err(format!("GLB: unsupported version {version}"));
     }
     let total = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-    let end = total.min(bytes.len());
+    if total != bytes.len() { return Err("GLB: declared length does not match file".into()); }
+    let end = total;
     let mut off = 12usize;
     let mut json_chunk: Option<&[u8]> = None;
     let mut bin_chunk: Option<&[u8]> = None;
@@ -1301,7 +1389,7 @@ fn gltf_node_matrix(node: &serde_json::Value) -> Mat4 {
 }
 
 fn gltf_buffer_view_slice<'a>(
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     views: &[serde_json::Value],
     idx: usize,
 ) -> Option<&'a [u8]> {
@@ -1313,7 +1401,7 @@ fn gltf_buffer_view_slice<'a>(
 }
 
 fn gltf_accessor_layout<'a>(
-    buffers: &'a [Vec<u8>],
+    buffers: &'a [Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -1340,7 +1428,7 @@ fn gltf_accessor_layout<'a>(
 }
 
 fn gltf_read_vec3(
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -1361,7 +1449,7 @@ fn gltf_read_vec3(
 }
 
 fn gltf_read_vec2(
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -1396,7 +1484,7 @@ fn gltf_read_vec2(
 }
 
 fn gltf_read_indices(
-    buffers: &[Vec<u8>],
+    buffers: &[Cow<'_, [u8]>],
     views: &[serde_json::Value],
     accessors: &[serde_json::Value],
     idx: usize,
@@ -2302,7 +2390,7 @@ mod tests {
         };
         let glb = make_glb(&json);
 
-        let dom = import_local_bytes("Cape.glb", &glb, None, TargetKind::Workspace).unwrap();
+        let dom = import_local_preview_glb("Cape.glb", &glb).unwrap();
         let mp = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
         let mesh_uri = doc::content_string(mp.properties.get(&"MeshId".into()).cloned()).unwrap();
         let tex_uri = doc::content_string(mp.properties.get(&"TextureID".into()).cloned()).unwrap();
@@ -2320,6 +2408,19 @@ mod tests {
         assert_eq!(model.len(), 2);
         assert_eq!(assets::generated(&tex_uri).unwrap().as_slice(), png);
         assert_eq!(mesh::parse(&assets::generated(&mesh_uri).unwrap()).unwrap().positions.len(), 3);
+
+        // 89 instances sharing the same embedded texture under a translated parent.
+        let mut scene = json.clone();
+        scene["nodes"] = serde_json::Value::Array(std::iter::once(serde_json::json!({"name":"BridgeAndWorkshop","children":(1..=89).collect::<Vec<_>>()}))
+            .chain((0..89).map(|i| serde_json::json!({"name":format!("Mesh_{i}"),"mesh":0,"translation":[i as f32 * 0.28,0,0]}))).collect());
+        let scene_dom = import_local_preview_glb("V38_fixture.glb", &make_glb(&scene)).unwrap();
+        let parts: Vec<_> = scene_dom.descendants().filter(|i| i.class == "MeshPart").collect();
+        assert_eq!(parts.len(), 89);
+        assert!(scene_dom.descendants().any(|i| i.name == "BridgeAndWorkshop" && i.class == "Model"));
+        assert!(parts.iter().all(|i| doc::content_string(i.properties.get(&"TextureID".into()).cloned()).as_deref() == Some(tex_uri.as_str())));
+        let mut bad = json.clone();
+        bad["images"][0]["uri"] = "external.png".into();
+        assert!(import_local_preview_glb("bad.glb", &make_glb(&bad)).is_err());
 
         let mut blend = json;
         blend["materials"][0]["alphaMode"] = "BLEND".into();

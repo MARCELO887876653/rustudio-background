@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 #[serde(default)]
 pub struct BackgroundPermissions {
     pub private_checkpoint: bool,
+    /// Separate local opt-in: only regular .rbxl/.rbxlx in private MCP-Tests.
+    pub private_test_places: bool,
     pub staged_visual_import: bool,
     pub experimental_remote_preview: bool,
     pub local_play_input_authorized: bool,
@@ -145,6 +147,7 @@ impl SessionGrant {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProjectScope {
     LocalFile(PathBuf),
+    LocalTestFolder(PathBuf),
     TeamCreate { universe: u64, place: u64 },
 }
 
@@ -152,6 +155,7 @@ impl ProjectScope {
     fn matches_context(&self, ctx: &LocalContext) -> bool {
         match self {
             Self::LocalFile(path) => path.is_absolute() && ctx.local_document && ctx.team_create_ids.is_none(),
+            Self::LocalTestFolder(path) => path.is_absolute() && ctx.local_document && ctx.team_create_ids.is_none() && ctx.permissions.private_test_places,
             Self::TeamCreate { universe, place } => *universe != 0 && *place != 0
                 && ctx.team_create_ids == Some((*universe, *place))
                 && ctx.permissions.live_team_create_authorized,
@@ -161,6 +165,7 @@ impl ProjectScope {
     pub fn label(&self) -> String {
         match self {
             Self::LocalFile(path) => path.display().to_string(),
+            Self::LocalTestFolder(path) => format!("Local test folder: {}", path.display()),
             Self::TeamCreate { universe, place } => format!("Team Create: universo {universe}, place {place}"),
         }
     }
@@ -272,6 +277,7 @@ pub fn allows_tool_in_context(
         match name {
             "join_team_create"
             | "open_place"
+            | "close_place"
             | "open_roblox_place"
             | "save_place"
             | "upload_asset"
@@ -319,6 +325,7 @@ pub fn allows_tool_in_context(
         };
     }
     match name {
+        "open_place" | "save_place" | "close_place" => permissions.private_test_places,
         "checkpoint_list" | "checkpoint_create" => permissions.private_checkpoint,
         "recovery_list" | "recovery_export" => permissions.private_recovery_export,
         "insert_model" | "file_transfer_begin" | "file_transfer_chunk"
@@ -386,6 +393,7 @@ mod tests {
             authenticated: true,
             permissions: BackgroundPermissions {
                 private_checkpoint: true,
+                private_test_places: false,
                 staged_visual_import: true,
                 experimental_remote_preview: true,
                 local_play_input_authorized: false,
@@ -852,6 +860,23 @@ mod tests {
         PersistentApproval::store(&file, None).unwrap();
         assert!(PersistentApproval::load(&file).unwrap().is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v38_test_folder_scope_requires_explicit_local_approval() {
+        let mut ctx = context();
+        let scope = ProjectScope::LocalTestFolder(PathBuf::from("/private/MCP-Tests"));
+        assert!(PersistentApproval::authorize_local(scope.clone(), &ctx).is_none());
+        ctx.permissions.private_test_places = true;
+        let approval = PersistentApproval::authorize_local(scope.clone(), &ctx).unwrap();
+        for tool in ["open_place", "save_place", "close_place"] {
+            assert!(allows_tool(tool, false, ctx.permissions));
+            assert!(!allows_tool(tool, true, ctx.permissions));
+            assert!(!allows_tool_in_context(tool, false, true, ctx.permissions));
+        }
+        assert!(approval.restore(Some(&scope), &LocalContext { document_id: 100, ..ctx }).is_some());
+        assert!(approval.restore(Some(&ProjectScope::LocalFile(PathBuf::from("/private/other.rbxl"))), &ctx).is_none());
+        assert!(approval.restore(Some(&scope), &LocalContext { token_digest: [8; 32], ..ctx }).is_none());
     }
 
     #[test]

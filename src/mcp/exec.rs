@@ -348,6 +348,8 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             #[cfg(not(target_arch = "wasm32"))]
+            "close_place" => self.mcp_close_place().map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
             "checkpoint_create" | "checkpoint_list" | "checkpoint_restore" =>
                 self.mcp_checkpoint(tool, a).map(Into::into),
             "open_roblox_place" => self.mcp_open_roblox(a),
@@ -1239,7 +1241,7 @@ impl Editor {
             "bytes": done.bytes,
             "sha256": done.sha256,
             "path": done.path.display().to_string(),
-            "next_action": if place_file { "open_place (foreground)" } else { "import_uploaded_file" },
+            "next_action": if place_file { "open_place (foreground, or approved MCP-Tests with upload_id)" } else { "import_uploaded_file" },
             "note": "Arquivo verificado e salvo no armazenamento privado do app; nenhuma requisição HTTP do jogo foi usada."
         })))
     }
@@ -1277,9 +1279,21 @@ impl Editor {
             None => self.paste_target(false),
         };
         let target = self.import_target_kind(parent);
-        let dom = rustudio_core::asset_import::import_local_bytes(
-            &verified.filename, &bytes, verified.path.parent(), target
-        )?;
+        // Self-contained GLB preview uses the bounded, local-only native importer.
+        // No EditableMesh atlas reconstruction or cloud upload is required.
+        let dom = if ext == "glb" && self.app_suspended {
+            if self.mcp_is_live() || self.game.doc.cloud.is_some() {
+                return Err("GLB local preview is unavailable in live projects.".into());
+            }
+            if target != rustudio_core::asset_import::TargetKind::Workspace {
+                return Err("GLB preview must be inserted into the 3D scene.".into());
+            }
+            rustudio_core::asset_import::import_local_preview_glb(&verified.filename, &bytes)?
+        } else {
+            rustudio_core::asset_import::import_local_bytes(
+                &verified.filename, &bytes, verified.path.parent(), target
+            )?
+        };
         let (count, scripts) = super::staged_import::instance_counts(&dom);
         if count == 0 {
             return Err("O arquivo não contém instâncias importáveis.".into());
@@ -1302,7 +1316,8 @@ impl Editor {
             "filename": verified.filename,
             "bytes": verified.bytes,
             "sha256_verified": true,
-            "instances": refs.len(),
+            "instances": count,
+            "top_level_instances": refs.len(),
             "script_instances": scripts,
             "inserted": refs.iter().map(|r| tree::path(&self.game.doc, *r)).collect::<Vec<_>>(),
             "visual_only": self.app_suspended
@@ -2425,6 +2440,44 @@ impl Editor {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn mcp_open_place(&mut self, a: &J) -> R<Step> {
+        #[cfg(target_os = "android")]
+        if self.app_suspended {
+            if self.game.play.is_some() || self.game.is_play_starting() || self.mcp_is_live() || self.game.doc.cloud.is_some() || self.project.is_some() {
+                return Err("Only local test places may be opened in background Edit mode.".into());
+            }
+            if !self.start.visible && self.game.doc.dirty() {
+                return Err("Save the current test place before opening another.".into());
+            }
+            if !self.mcp.pending.is_empty() {
+                return Err("Wait for pending MCP operations before switching places.".into());
+            }
+            if rustudio_core::platform::low_memory()
+                || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024) {
+                return Err("Insufficient free RAM for local place open.".into());
+            }
+            let root = super::test_places::root(&rustudio_core::paths::home().join("MCP-Tests"))?;
+            let upload = s(a, "upload_id");
+            let file = super::test_places::path(&root, req(a, "file")?, upload.is_some())?;
+            if let Some(id) = upload {
+                if !self.mcp.background_permissions.staged_visual_import {
+                    return Err("Copying a verified upload also requires the staged-import opt-in.".into());
+                }
+                let (info, bytes) = super::file_transfer::read_complete(&Self::mcp_transfer_root(), id)?;
+                if info.bytes > super::file_transfer::MAX_BACKGROUND_BYTES ||
+                    !info.path.extension().zip(file.extension()).is_some_and(|(a,b)| a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())) {
+                    return Err("Upload must be a matching .rbxl/.rbxlx within the background transfer limit.".into());
+                }
+                super::test_places::write_new(&file, &bytes)?;
+            }
+            let doc = rustudio_core::doc::Document::open(&file)?;
+            self.set_document(doc);
+            self.start.visible = false;
+            self.background_grant_valid();
+            return Ok(Step::Done(self.mcp_session_info()));
+        }
+        if s(a, "upload_id").is_some() {
+            return Err("upload_id is supported only in an approved Android background test folder.".into());
+        }
         let file = path_arg(a, "file")?;
         if !file.exists() {
             return Err(format!("{} doesn't exist", file.display()));
@@ -2469,7 +2522,37 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_close_place(&mut self) -> R<ToolResult> {
+        if self.start.visible || self.game.play.is_some() || self.game.is_play_starting() || self.mcp_is_live() || self.game.doc.cloud.is_some()
+            || self.project.is_some() || self.game.doc.path.is_none() || self.game.doc.dirty() {
+            return Err("Close requires a saved, clean local place in Edit mode.".into());
+        }
+        if !self.mcp.pending.is_empty() {
+            return Err("Wait for pending MCP operations before closing the place.".into());
+        }
+        self.set_document(rustudio_core::doc::Document::new_place());
+        self.start.visible = true;
+        #[cfg(target_os = "android")]
+        if self.app_suspended { self.background_grant_valid(); }
+        Ok(ToolResult::text("Local place closed. Reopen its saved file with open_place."))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn mcp_save_place(&mut self, a: &J) -> R<ToolResult> {
+        #[cfg(target_os = "android")]
+        let file = if self.app_suspended {
+            if self.start.visible || self.mcp_is_live() || self.game.doc.cloud.is_some() || self.project.is_some() {
+                return Err("Only local test places may be saved in background.".into());
+            }
+            if rustudio_core::platform::low_memory()
+                || !rustudio_core::platform::memory_stats_mb().is_some_and(|(_, available)| available >= 1024) {
+                return Err("Insufficient free RAM for local place save.".into());
+            }
+            let root = super::test_places::root(&rustudio_core::paths::home().join("MCP-Tests"))?;
+            self.game.sync_camera_to_doc();
+            super::test_places::path(&root, req(a, "file")?, true)?
+        } else { path_arg(a, "file")? };
+        #[cfg(not(target_os = "android"))]
         let file = path_arg(a, "file")?;
         if self.game.play.is_some() {
             return Err("Play is running: stop first (the edit DataModel is put away while Play runs)".into());
@@ -3314,7 +3397,19 @@ impl Editor {
             ctx.request_repaint();
             return None;
         }
-        let ready = self.game.draw_cache.waiting.is_empty()
+        #[cfg(target_os = "android")]
+        if background_capture && self.game.play.is_some() {
+            if rustudio_core::platform::low_memory() {
+                return Some(ToolResult::error("Game capture paused under Android memory pressure."));
+            }
+            // A hidden Play client has no UI frames to drain draw/upload budgets.
+            // Advance one bounded pass per MCP poll; never report a partial image.
+            if !rustudio_player::offscreen::prepare_game_capture(&mut self.game, ctx) {
+                if asked.elapsed() < Duration::from_secs(12) { ctx.request_repaint(); return None; }
+                return Some(ToolResult::error(format!("Game geometry not settled: {} pending draws; retry after assets finish.", self.game.draw_cache.capture_pending())));
+            }
+        }
+        let ready = self.game.draw_cache.capture_pending() == 0
             && rustudio_core::assets::content_queue_size() == 0
             && !self.game.assets.busy() && !self.game.textures.decoding();
         if !ready && asked.elapsed() < Duration::from_secs(10) {
@@ -3388,7 +3483,7 @@ impl Editor {
         if !*requested {
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
-                && self.game.draw_cache.waiting.is_empty()
+                && self.game.draw_cache.capture_pending() == 0
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
                 && !self.game.textures.decoding();

@@ -33,6 +33,8 @@ mod play_lifecycle;
 #[cfg(any(target_os = "android", test))]
 mod background_session;
 #[cfg(any(target_os = "android", test))]
+mod test_places;
+#[cfg(any(target_os = "android", test))]
 mod remote_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod staged_import;
@@ -864,7 +866,7 @@ impl crate::app::Editor {
             play_document_id: self.game.play.as_ref().map(|_| edit_doc.id),
             team_create_ids,
             token_digest: Sha256::digest(self.mcp.settings.token.as_bytes()).into(),
-            local_document: !self.start.visible && !self.place_loading()
+            local_document: (!self.start.visible || self.mcp.background_permissions.private_test_places) && !self.place_loading()
                 && edit_doc.cloud.is_none() && self.game.doc.cloud.is_none()
                 && self.live_team_create_ids().is_none()
                 && !self.mcp_live_activity().is_some_and(|l| l.joined)
@@ -881,7 +883,15 @@ impl crate::app::Editor {
     #[cfg(target_os = "android")]
     fn background_project_scope(&self, context: &background_session::LocalContext) -> Option<background_session::ProjectScope> {
         use background_session::ProjectScope;
-        if self.start.visible || self.place_loading() { return None; }
+        if self.place_loading() { return None; }
+        if context.local_document && context.permissions.private_test_places {
+            let root = test_places::root(&rustudio_core::paths::home().join("MCP-Tests")).ok()?;
+            let edit_doc = self.game.play_saved_doc().unwrap_or(&self.game.doc);
+            if (self.start.visible && edit_doc.path.is_none()) || (!self.start.visible && edit_doc.path.as_ref().and_then(|p| p.to_str()).is_some_and(|p| test_places::path(&root, p, false).is_ok())) {
+                return Some(ProjectScope::LocalTestFolder(root));
+            }
+        }
+        if self.start.visible { return None; }
         if let Some((universe, place)) = context.team_create_ids {
             if universe != 0 && place != 0 {
                 return Some(ProjectScope::TeamCreate { universe, place });
@@ -1157,7 +1167,15 @@ impl crate::app::Editor {
                 }
                 return Err("Background scope unavailable: verify the approved project, token and permission settings in Rustudio.".into());
             }
-            let team_create = self.background_context().team_create_ids.is_some();
+            let context = self.background_context();
+            let team_create = context.team_create_ids.is_some();
+            let test_scope = matches!(self.background_project_scope(&context), Some(background_session::ProjectScope::LocalTestFolder(_)));
+            if matches!(job.tool.as_str(), "open_place" | "save_place" | "close_place") && !test_scope {
+                return Err("Local place lifecycle requires explicit approval of private MCP-Tests, not an individual place or Team Create.".into());
+            }
+            if self.start.visible && (!test_scope || !matches!(job.tool.as_str(), "open_place" | "session_info" | "file_transfer_begin" | "file_transfer_chunk" | "file_transfer_finish")) {
+                return Err("No test place is open: only open_place, session_info and authorized file transfer are available.".into());
+            }
             if !background_session::allows_tool_in_context(
                 &job.tool,
                 self.game.play.is_some(),
