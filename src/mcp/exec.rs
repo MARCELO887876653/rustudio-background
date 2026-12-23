@@ -2216,6 +2216,8 @@ impl Editor {
             text: Some(text.to_string()),
             cursor: Some(text.chars().count().saturating_add(1).min(i32::MAX as usize) as i32),
             selection: Some(-1),
+            // Direct runtime dispatch has no optimistic viewport edit to acknowledge.
+            seq: 0,
         });
         if flag(a, "submit", false) {
             events.push(GuiEvent::Fire(r, "FocusLost", vec![GuiArg::Bool(true)]));
