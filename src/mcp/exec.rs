@@ -268,6 +268,8 @@ impl Editor {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
                         settled: false, asked: Instant::now(), after: self.game.frame_no,
+                        #[cfg(target_arch = "wasm32")]
+                        readback: None,
                     }, Duration::from_secs(20)))
                 } else if self.start.visible || self.place_loading() {
                     Err("Open a visible place to capture a preview.".into())
@@ -275,6 +277,8 @@ impl Editor {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
                         settled: false, asked: Instant::now(), after: self.game.frame_no,
+                        #[cfg(target_arch = "wasm32")]
+                        readback: None,
                     }, Duration::from_secs(20)))
                 }
                 #[cfg(not(target_os = "android"))]
@@ -284,6 +288,8 @@ impl Editor {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
                         settled: false, asked: Instant::now(), after: self.game.frame_no,
+                        #[cfg(target_arch = "wasm32")]
+                        readback: None,
                     }, Duration::from_secs(20)))
                 }
             }
@@ -358,6 +364,7 @@ impl Editor {
                 self.mcp_frame_shot(a)?;
                 Ok(Step::Wait(
                     Op::Shot {
+                        preview_doc: None,
                         save,
                         requested: false,
                         settled: false,
@@ -3350,7 +3357,7 @@ impl Editor {
                     if self.game.doc.id != doc_id {
                         return Some(ToolResult::error("Preview cancelled: document changed"));
                     }
-                    let result = self.mcp_poll_preview(ctx, requested, settled, *asked)?;
+                    let result = self.mcp_poll_preview(ctx, requested, settled, *asked, *after)?;
                     // A queued background screenshot must not write after its grant changes.
                     #[cfg(target_os = "android")]
                     if save.is_some() && (!self.background_grant_valid()
@@ -3378,7 +3385,7 @@ impl Editor {
                     || !self.game.play.as_ref().is_some_and(|p| p.showing == Side::Client) {
                     return Some(ToolResult::error("Play remote-view cancelled: client changed"));
                 }
-                let mut result = self.mcp_poll_preview(ctx, requested, settled, *asked)?;
+                let mut result = self.mcp_poll_preview(ctx, requested, settled, *asked, 0)?;
                 if !result.is_error {
                     let rect = self.game.viewport_rect;
                     let ppp = ctx.pixels_per_point();
@@ -3736,7 +3743,7 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_preview(&mut self, ctx: &egui::Context, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+    fn mcp_poll_preview(&mut self, ctx: &egui::Context, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
         // Edit previews use the isolated 3D target. Play captures instead
         // compose the current game client, including its GUI layers.
         #[cfg(target_os = "android")]
@@ -3809,7 +3816,7 @@ impl Editor {
                 });
             }
             // The foreground compositor already paints all game GUI layers.
-            return self.mcp_poll_shot(ctx, None, requested, settled, asked);
+            return self.mcp_poll_shot(ctx, None, requested, settled, asked, after);
         }
         let direct = self.game.renderer.as_ref().zip(self.game.render_state.as_ref())
             .and_then(|(r, rs)| {
