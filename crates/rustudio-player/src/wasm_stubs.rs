@@ -582,8 +582,8 @@ pub mod play_worker {
     pub struct ThreadedPlay;
     pub struct PendingPlayStart;
 
-    #[derive(Default)]
-    pub(crate) struct PlayView {
+    #[derive(Clone, Default)]
+    pub struct PlayView {
         pub(crate) has_character: bool,
         pub(crate) skip: rustc_hash::FxHashSet<Ref>,
         pub(crate) chat_on: bool,
@@ -593,6 +593,7 @@ pub mod play_worker {
         pub(crate) hotbar: Vec<(String, String, bool)>,
         pub(crate) status: String,
         pub(crate) settings: Option<crate::play::game::game_menu::MenuSettings>,
+        pub(crate) sim_steps: Option<u64>,
     }
 
     impl Game {
@@ -600,6 +601,9 @@ pub mod play_worker {
             false
         }
         pub fn has_play_worker(&self) -> bool {
+            false
+        }
+        pub fn is_parallel_play(&self) -> bool {
             false
         }
         pub fn is_play_starting(&self) -> bool {
@@ -655,6 +659,7 @@ pub mod play_worker {
             _host: &mut dyn crate::game::GameHost,
         ) {
         }
+        pub fn drain_play_clients_for_render(&mut self, _target_idx: Option<usize>) {}
         pub(crate) fn threaded_luau(
             &mut self,
             _side: rustudio_engine::runtime::Side,
@@ -673,6 +678,9 @@ pub mod play_worker {
         }
         pub(crate) fn threaded_status(&self) -> Option<String> {
             self.play.as_ref()?.presentation.as_ref().map(|view| view.status.clone())
+        }
+        pub(crate) fn threaded_sim_steps(&self) -> Option<u64> {
+            self.play.as_ref()?.presentation.as_ref()?.sim_steps
         }
         pub(crate) fn play_worker_step(
             &mut self,
@@ -773,7 +781,7 @@ pub mod run_harness {
         pub shot_lines: Vec<String>,
         pub from_play: bool,
         pub play_started: Option<rustudio_core::time::Instant>,
-        pub play_game_time: Option<f32>,
+        pub play_game_time: Option<f64>,
         pub frame_ms: Vec<f32>,
         pub last_frame: Option<rustudio_core::time::Instant>,
         pub no_ui: bool,
@@ -793,6 +801,14 @@ pub mod run_harness {
     }
 
     impl RunHarness {
+        pub fn advance_play_game_time(&mut self, step: f32, fixed_dt: Option<f32>) {
+            let dt = match (fixed_dt, rustudio_core::sim_clock::dt_f64()) {
+                (Some(f), Some(exact)) if (step - f).abs() <= f32::EPSILON => exact,
+                _ => f64::from(step),
+            };
+            *self.play_game_time.get_or_insert(0.0) += dt;
+        }
+
         pub fn unheld_now(&self) -> f32 {
             rustudio_core::sim_clock::since(self.started).as_secs_f32()
         }

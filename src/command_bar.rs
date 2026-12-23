@@ -1,18 +1,17 @@
-//! Modular [`NativePlugin`] implementing Roblox Studio 0.748's **Command Bar**.
+//! Modular [`NativePlugin`] implementing the **Command Bar**.
 //!
-//! Reverse-engineered directly from Studio 0.748 (`checks/ui/studio/window-output.png`
-//! and `STUDIO-PANELS.md`):
+//! Layout and behaviour (`STUDIO-PANELS.md`):
 //! - Full-width slim bottom strip (36 px default, vertically resizable for multi-line
-//!   snippets) docked directly above the status bar and below all dock panes.
+//!  snippets) docked directly above the status bar and below all dock panes.
 //! - Left 3-dot grip (`rgb(100, 102, 110)`), dark input well (`rgb(32, 34, 39)`)
-//!   with monospace Luau syntax highlighting (`crate::script_editor::highlight`),
-//!   and right pill cluster (`rgb(19, 19, 22)`) holding:
-//!   1. Saved commands (bookmark) popup
-//!   2. Command history (clock-arrow) popup
-//!   3. Run button (play triangle + "Run", disabled muted state when blank)
+//!  with monospace Luau syntax highlighting (`crate::script_editor::highlight`),
+//!  and right pill cluster (`rgb(19, 19, 22)`) holding:
+//!  1. Saved commands (bookmark) popup
+//!  2. Command history (clock-arrow) popup
+//!  3. Run button (play triangle + "Run", disabled muted state when blank)
 //! - Shortcuts: `Ctrl+9` opens & focuses; `Enter` (single-line) or `Ctrl+Enter`
-//!   (always) runs at `security::COMMAND` identity; `Shift+Enter` inserts newline;
-//!   `Ctrl+Up/Down` (or `Up/Down` on single-line) cycles command history.
+//!  (always) runs at `security::COMMAND` identity; `Shift+Enter` inserts newline;
+//!  `Ctrl+Up/Down` (or `Up/Down` on single-line) cycles command history.
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
@@ -210,7 +209,7 @@ impl CommandBarPlugin {
             return;
         }
         self.initialized = true;
-        if interactive && std::env::var_os("RUSTUDIO_DETERMINISTIC").is_none() {
+        if interactive && !rustudio_core::deterministic() {
             let path = Self::default_state_path();
             let loaded = load_state(&path);
             self.open = loaded.open;

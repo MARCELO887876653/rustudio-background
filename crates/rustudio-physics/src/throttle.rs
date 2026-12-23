@@ -8,7 +8,7 @@
 //!
 //! Frame loop Studio (public Windows build): one decision per 60 Hz frame,
 //! from the mode or, for Default, from the adaptive level 0..8
-//! (world) through table Studio = [1e8, 8, 4, 3, 2, −3, −4, −8, −16]:
+//! (world) through table = [1e8, 8, 4, 3, 2, −3, −4, −8, −16]:
 //! N > 0 throttles one frame in N, N < 0 all frames but one in |N|. A throttled
 //! frame steps only the bodies of solver set S (Studio: body clear).
 //! The adaptive level moves one step per frame: up when
@@ -18,9 +18,9 @@
 
 /// Table Studio.
 const TABLE: [i32; 9] = [100_000_000, 8, 4, 3, 2, -3, -4, -8, -16];
-/// PhysicsImprovedCyclicExecutiveThrottleThresholdTenth (Studio = 8) / 10.
+/// PhysicsImprovedCyclicExecutiveThrottleThresholdTenth (default 8) / 10.
 const BUDGET: f32 = 0.8;
-/// Steps owed at which the level rises when physics cost is elevated (Studio = 2).
+/// Steps owed at which the level rises when physics cost is elevated (default 2).
 const LATE_STEPS: u32 = 2;
 /// Ignore the first few unthrottled 60 Hz frames so cold-start hitches (shader/asset
 /// init, OS scheduling) don't seed `full_ms` with a spike and rocket throttle to level 8.

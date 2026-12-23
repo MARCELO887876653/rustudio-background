@@ -4,7 +4,7 @@ What real games touch that rustudio doesn't implement, counted by the gap
 telemetry (`RUSTUDIO_GAPS=FILE`, crates/rustudio-core/src/telemetry.rs) while playing the
 fidelity corpus: **Place A** (lobby, START GAME, 60 s of a Map 1 match with
 walking and firing), the **demo** scene and the **control** place (Play,
-walking, jumping, clicking). Every member is checked against Studio's own API
+walking, jumping, clicking). Every member is checked against Roblox's API
 dump (app/api-dump.json), so only real Roblox members are counted.
 
 Gap kinds:
@@ -52,7 +52,7 @@ The generated mesh follows live edits. The mesh implementation also
 handles bones, FACS, MergeVertices, Triangulate and attribute queries.
 Projected image sampling and drawing are in `editable_project.rs`.
 
-[Editable asset creation and lifetime](../checks/parity/editable-budget.md)
+[Editable asset creation and lifetime](../
 covers client-side memory limits, FixedSize topology checks, image dimensions,
 and release on destruction or collection. Limits in Team Create, independent
 Wrap API allocations and non-Linux memory detection still need verification.
@@ -90,8 +90,7 @@ were false, PreferredInput KeyboardAndMouse, IsTenFootInterface false,
 CurrentScreenOrientation LandscapeLeft, ViewportDisplaySize Medium, and the
 ScreenInsets only knew the top bar. With Test > Device Simulator (or
 `--device ID`) they now answer for the simulated device, with the numbers
-measured in Studio's Play for each of its 43 presets (docs/MECHANICS.md,
-Device Simulator):
+measured in Studio's Play for each of its 43 presets:
 
 | Member | Status |
 |---|---|
@@ -122,7 +121,7 @@ separate limb IK pass and precise per-channel weights are still open.
 The [legacy blending option](../checks/parity/animation-blending.md) has
 independent priority and tie tests.
 
-[Editable asset checks](../checks/parity/editable-budget.md) cover
+[Editable asset checks](../ cover
 Linux memory budgets, signed threshold boundaries, fixed topology and
 WrapDeformer output lifetime. Windows and Android memory detection
 has compile checks only.
@@ -138,14 +137,13 @@ non-Linux quota selection need further comparison.
 | [Networked Play](../checks/parity/network-play.md) | Native Rustudio hosts and guests support separate-process joins, ReplicatedFirst startup, DataModel.Loaded, avatar readiness through respawn, remotes, live replication, input, scripted teleports, streaming and physics. The private QUIC protocol does not connect to Roblox game servers. |
 | [Streaming](../checks/parity/streaming-focus.md) | Additional foci, [queued requests, timeouts and low-memory cancellation](../checks/parity/streaming-requests.md), delivered-region pauses, effective radius limits, connected focus bounds, terrain updates, [held references through eviction and return](../checks/parity/streaming-parked.md), and wasm32 streaming. Velocity and latency buffers, adaptive quotas and Safari pressure remain unverified. |
 | [Physics replay](../checks/parity/rollback-physics.md) | Replay steps predicted physics, Humanoids and supported animation clocks with historical inputs, including speed and fade edits during fixed callbacks. Reconciliation includes implicit defaults on predicted keys. Conveyor and turntable motion survives replay. Nonpredicted colliders use current poses and solver caches are not rewound. |
-| [ProximityPrompt](../checks/parity/proximity-prompt.md) | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side as in the inspected Studio build. |
+| ProximityPrompt | Server checks the sending player and activation distance. Enabled and hold timing follow rollout flags. Line of sight stays client-side. |
 
 ## Server Authority
 
 Workspace.AuthorityMode was loaded and saved and nothing read it: a Server
 Authority place played as a classic one. Measured against Studio 0.749 with
-small test places (details in docs/MECHANICS.md, Server
-Authority):
+small test places:
 
 | Member | Status |
 |---|---|
@@ -156,12 +154,12 @@ Authority):
 | Simulation access errors in BindToSimulation / BindToAnimation callbacks | **done**: Studio 0.749's rule and messages (measured) |
 | InputAction state replication (actions under the Player) | **done**: client → server each simulation frame; the server copy's events fire on a change (estimate) |
 | ControlState replication (Owner = the player) | **done**: the owner's fields become the server's state each simulation frame, no extra frame of delay |
-| Player:GetCameraState | **done** (1:1 Studio RE, exact error strings and defaults) |
-| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (1:1 Studio RE, : warnings, assembly propagation, snapshot history, exact physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
+| Player:GetCameraState | **done** (matching error strings and defaults) |
+| RunService:GetPredictionStatus / SetPredictionMode / IsResimulating / Misprediction / Rollback | **done** (warnings, assembly propagation, snapshot history, physics tolerances, `Misprediction` & `Rollback` events, `IsResimulating`, and forward resimulation with speculative stitch recycling) |
 | Automatic NetworkOwnership in classic Play | Nearby players can acquire loose assemblies and connected free mechanisms. Network guests simulate eligible primitives, fully mapped welded groups, standalone MeshParts with verified box collision and matching mass properties, and eligible articulated mechanisms. Loaded-client radius changes are unverified. |
-| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` 1:1 RE); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` exact Studio SA errors |
+| The default character under Server Authority | **done**: the server's Humanoid moves it (Roblox's PlayerModule through the ControlState); the server-authority Animate (`MoodsEnabled` parity); client physics/joint/request leaks blocked; `SetNetworkOwner`/`SetNetworkOwnershipAuto`/`CanSetNetworkOwnership` Studio SA errors |
 | Instance stitching (Instance.new / Clone / fromExisting in simulation callbacks) | **done**: deterministic GUID hash, same-frame chained stitching, default-reset + `Attributes`/`Tags` reconciliation, rollback preservation, resimulation recycling, and confirmed-frame expiry |
-| Attribute limits under NextGenerationReplication | **done** on the server (1:1 Studio RE, : UTF-8 byte limits, exact type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
+| Attribute limits under NextGenerationReplication | **done** on the server (UTF-8 byte limits, type sizes incl. `CFrame = 49`, sequences, Edit/internal/`TestService` exemptions) |
 | Workspace.AuthorityMode read by game scripts | **done**: readable on both sides (measured; the API dump still says RobloxScriptSecurity), not writable |
 
 ## Round 19: the whole corpus, and what was wrong rather than missing
@@ -188,12 +186,12 @@ members that existed but behaved wrongly, found by the diff against Studio:
 Render fixes from the same places: Neon bloom (rings → Studio's smooth
 two-Gaussian halo, self-test `bloom-smooth`), see-through parts drawn from
 inside (Place B's white wash), Technology ShadowMap → Soft, a script
-camera's roll. Measurements and sources: MECHANICS.md, round 19.
+camera's roll.
 
 Open, by how much they block the corpus: Realistic local lights close to
 the light (`lightcap-real`: Studio 2–4× brighter within a few studs);
 water in terrain rays; WriteVoxels / ReadVoxels; Place C's `animation`
-area reads 0 from an offline-Studio artifact (MECHANICS.md, round 19), and
+area reads 0 from an offline-Studio artifact, and
 Place B's walk / jump facts differ because offline Studio's meshes around its
 spawn never load and collide as boxes.
 
@@ -294,6 +292,11 @@ Jumping (Seated, Dead, FallingDown, GettingUp, Ragdoll, Physics, the
 walking states), Seat:Sit / VehicleSeat:Sit, client-side HealthChanged /
 Died from a replicated Health, Lighting.ClockTime / TimeOfDay /
 SetMinutesAfterMidnight as one value.
+
+**NPC seating follow-up:** Server NPCs can sit via `Seat:Sit`,
+`VehicleSeat:Sit` or a `SeatWeld` to the root. The `npc_seat_*` Play tests
+cover `Seated` on both sides, seat reuse after removal, and replacing a weld
+without ejecting the new occupant. Touch-to-sit remains player-only.
 
 ### Place A as a game: why Round read nil and no one scored
 
@@ -448,8 +451,7 @@ not implemented.
 ## Next (open, by how much they block real games)
 
 1. **Soft spot lights** (render): Studio spreads a SpotLight's light well
-   outside its cone in LightingStyle Soft (night calibration, MECHANICS.md
-   round 13); the Place A chapel's darkness comes mostly from this.
+   outside its cone in LightingStyle Soft; the Place A chapel's darkness comes mostly from this.
    **ForceField visual**: Studio draws the spawn bubble at 10 s in demo and
    control; rustudio draws none. Terrain editing from scripts (FillBlock …).
 2. ~~PathfindingService:CreatePath / Path:ComputeAsync / GetWaypoints~~
@@ -464,3 +466,42 @@ not implemented.
 ### UIBlur (Studio 0.750)
 
 UIBlur and UIBlurStrength round-trip in places. File → Beta Features enables insertion and ScreenGui backdrop rendering on native wgpu. CanvasGroup and world-space UI are excluded.
+
+### Collision group notifications
+
+Studio reflection and script captures expose `PhysicsService.CollisionGroupCollidableChanged`
+even though it is absent from the public API dump. Scripts can connect, but changing
+a collision pair does not deliver a notification to game scripts.
+
+## API dump 0.750.0.7502041
+
+`api-dump.json` is the public Roblox `API-Dump.json` for 0.750.0.7502041,
+the Studio users run; it was 0.744's with hand-added members. 970 classes,
+3909 properties, 3725 functions, 871 events, 670 enums.
+`tools/gen_stubs.py` regenerated `api_stubs.rs` (7458 members); its
+`KNOWN_DEFAULTS` keeps the defaults that differ from the typed empty value
+(the tracker's Full-API-Dump "Default"), and a `Content` stub reads
+`Content.none`. ReflectionService's hidden classes are Studio 0.750's
+measured `GetClasses()` taken against this dump.
+
+Closed with it:
+
+- **ParticleEmitter Detail & Warp** (DetailEnabled … AlphaErosion): read
+  their Studio defaults, refuse a value of another DataType, cast a bool,
+  and go with a Clone (stub writes are copied).
+- **HandleAdornment.DoubleSided**, **Humanoid.UsesAvatarCollider**, the
+  0.748 capability changes (REE `capability_0748`), the Player members the
+  runtime used to add by hand (AgeChecked, DeviceTrustLevel,
+  FrustumStreaming, HasRobloxSubscription, User).
+- **SecurityCapabilities**: Studio's names (AssetRequire is
+  LoadUnownedAsset, Avatar AvatarAppearance) and print order; Add / Remove
+  answer a new set; only SecurityCapability items are taken.
+
+What 0.750 changes against the 0.747 REE captures (not gaps: the dump is
+what users run): WrapLayer.RotateScaleDeformationMap /
+ScaleOnlyDeformationMap, HttpRbxApiService.GetDocumentationUrl, three
+AnimatedImageService functions, Workspace.ReplicateInstanceDestroySetting,
+DomainType EXPERIENCE / OAUTH and nine ModerationResultLabel items are gone;
+WrapLayer.TargetShaping is writable; HttpService.RequestAccessTokenScopesAsync
+and InstanceRegistryService.GetIdentity need PluginOrOpenCloud;
+InputActionType gains CFrame and KeyCode nine items.

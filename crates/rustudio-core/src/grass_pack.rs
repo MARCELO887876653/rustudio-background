@@ -1,4 +1,4 @@
-/// Studio: mulss, cvttss2si, low signed word; no clamp.
+/// Studio: float op, float op, low signed word; no clamp.
 /// Call with chunk-local coordinates, before adding the chunk translation.
 pub fn quantize(value: f32) -> f32 {
     ((value * 512.0).trunc() as i32 as i16) as f32 / 512.0

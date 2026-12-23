@@ -60,7 +60,7 @@ and GUIs, without Wine.
   materials, meshes, and terrain tuned against Studio.
 - **Plugins, Addons & Toolbox:** Studio plugins run in the editor (local or
   from the Creator Store, with two-way Roblox cloud plugin sync and Web
-  support), a built-in Addons & Themes system (Studio Dark/Light, Catppuccin
+  support), a built-in [Addons & Themes](docs/EDITOR-THEMES.md) system (Studio Dark/Light, Catppuccin
   Mocha, One Dark, Rosé Pine, Monokai, High Contrast, Retro 2013, Modern &
   Classic Studio Icon packs, Modern Color Picker, and custom Luau/declarative
   addons), and Toolbox search for the Creator Store and your inventory.
@@ -68,9 +68,13 @@ and GUIs, without Wine.
   sub-places), load assets and avatars, use DataStores, and join live Team
   Create with two-way 3D comments (`AnnotationsService`, `C`).
 - **AI Assistant & MCP server:** built-in AI Assistant (Roblox Studio Assistant
-  and BYOK providers), plus an MCP server so external AI agents can read and
-  edit an open place, run Luau, inspect bytecode, capture profiles, upload
-  assets, press Play and send input (`rustudio mcp`).
+  and BYOK providers) that loads your own skills from
+  `rustudio/skills/<name>/SKILL.md` in your local data folder (on Linux
+  `~/.local/share`) the way Studio's Assistant does (turn each on or off, or
+  open the folder, from the Assistant's ⋯ menu), plus an MCP server so
+  external AI agents can read and edit an open place, run Luau, inspect
+  bytecode, capture profiles, upload assets, press Play and send input
+  (`rustudio mcp`).
 - **Profiler:** MicroProfiler window (`Ctrl+F6`), Pixel Path Inspector (GPU
   passes, 3D ray stack, and 2D GUI inspection), and command-line captures
   ([docs/PROFILING.md](docs/PROFILING.md)).
@@ -116,8 +120,8 @@ On Debian/Ubuntu, install `pkg-config`, `libasound2-dev`, and `libudev-dev`.
 git clone https://github.com/rustudio-org/rustudio
 cd rustudio
 cargo build --release
-./target/release/rustudio --demo           # sample scene
-./target/release/rustudio my_place.rbxl    # open a place
+./target/release/rustudio --demo # sample scene
+./target/release/rustudio my_place.rbxl # open a place
 ```
 
 - **Linux:** `./install.sh` builds and installs for your user (`--no-build`
@@ -186,7 +190,6 @@ keeps the session in your system keyring (the Keychain on macOS); on hosted
 - [WEB.md](docs/WEB.md): browser build (WASM), self-hosting, and `web.rustudio.org` architecture
 - [DEVELOPING.md](docs/DEVELOPING.md): workspace layout, command-line options and tests
 - [AUTH.md](docs/AUTH.md): Roblox sign-in, session storage, and publishing
-- [MECHANICS.md](docs/MECHANICS.md): every tuning number and where it comes from
 - [ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing
 - [TEAMCREATE.md](docs/TEAMCREATE.md): Team Create
 - [PROFILING.md](docs/PROFILING.md): profiler captures and the CLI that reads them

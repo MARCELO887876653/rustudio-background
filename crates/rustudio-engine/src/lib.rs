@@ -28,6 +28,7 @@ pub mod audio_scene;
 pub mod audio_capture;
 pub mod avatar;
 pub mod fallback;
+pub mod float_mode;
 pub mod gui;
 pub mod font_enum;
 pub mod gui_modal;
@@ -41,6 +42,7 @@ pub mod prediction;
 pub mod stitch;
 pub mod rig;
 pub mod runtime;
+pub mod spatial_grid;
 pub mod play_teleport;
 pub mod tool_grip;
 pub mod script_profiler;
@@ -50,6 +52,8 @@ pub mod theme;
 pub mod ti;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod luau_bench;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gui_perf_bench;
 
 #[cfg(target_arch = "wasm32")]
 mod wasm_stubs;

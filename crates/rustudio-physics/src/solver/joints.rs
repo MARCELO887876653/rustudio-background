@@ -13,7 +13,7 @@
 //! What the batch (dual.rs, lane CORE) gets per active connector, in `JointList`'s flat
 //! per-tick arrays: its two body slots (`a`, `b`; NONE = not in the solve: anchored,
 //! the world, or a no-reaction B), `n_rows`, the LDL row count / mask (conn /
-//! ), the compliance floors (conn / ) and the DUAL type (conn.vtbl[1]).
+//! ), the compliance floors (conn / ) and the DUAL type (connector dispatch).
 //! It calls `build_rows` (D1.1) with the body records and poses, and `write_back`
 //! (slot 7, D1.3) with the solved impulses.
 
@@ -77,7 +77,7 @@ impl Pose {
 }
 
 /// Solver-config fields the joint rows and the write-back read (JOINT D4, values from
-/// ITER §5: ctor Studio, re-derived per batch by Studio with L = dt·240).
+/// ITER §5: constructor, re-derived per batch by Studio with L = dt·240).
 #[derive(Debug, Clone)]
 pub struct JointCfg {
     pub level: u8,
@@ -176,7 +176,7 @@ pub struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    /// p9[k] += m (Studio) or −= m (Studio).
+    /// p9[k] += m or −= m .
     pub fn gs_add(&self, k: usize, m: Mat3, add: bool) {
         if let Some(c) = self.gs {
             let mut g = c.get();
@@ -190,7 +190,7 @@ impl Ctx<'_> {
 // The scratch row (DUAL §2.3 / JOINT D1.2, 0xb0 bytes)
 
 /// The scratch row is CORE's `rows::DualRow` (DUAL §2.3 / JOINT D1.2, 0xb0 bytes):
-/// λ (, f64 pair), rhs = (b, e) (), lo / hi per lane ( / ), ω (),
+/// λ (, f64 pair), rhs = (b, e) , lo / hi per lane ( / ), ω ,
 /// `jv` (: A.lin, A.ang, B.lin, B.ang) and `jp` (the second copy, ..).
 pub use super::rows::DualRow;
 
@@ -204,7 +204,7 @@ pub trait RowExt {
 }
 
 impl RowExt for DualRow {
-    /// D1.1 step 1 (Studio @Studio): bounds ±∞; warm start h·K.λ and ω = K.c
+    /// D1.1 step 1 : bounds ±∞; warm start h·K.λ and ω = K.c
     /// when cfg, else 0 and (1, 1). b, e and J start at 0 (as `DualBatch::begin`).
     fn prepare(&mut self, k: &Kept, h: f32, cfg: &JointCfg) {
         *self = DualRow::default();
@@ -307,7 +307,7 @@ impl Kept {
             self.lam = [l0, l1];
             return;
         }
-        const E: f32 = 1e-5; // .rdata Studio
+        const E: f32 = 1e-5;
         let f0 = l0 as f32;
         let f1 = l1 as f32;
         let (s0, s1, c0, c1);
@@ -332,7 +332,7 @@ impl Kept {
         }
         self.lam = [l0, l1s];
         self.c = [c0, c1];
-        // history (f32 of the stored λ), then a += (1 − a)·0.1 (.rdata Studio)
+        // history (f32 of the stored λ), then a += (1 − a)·0.1
         for k in 0..2 {
             let lf = self.lam[k] as f32;
             let d = lf - self.p[k];
@@ -431,8 +431,8 @@ impl Kind {
         }
     }
 
-    /// The connector type, vtbl[1] (DUAL §2.1): Triple Studio = 2 iff & 3 == 3,
-    /// Double Studio = 1 iff & 3 == 3 (force-limited, magnitude mode); else 0.
+    /// The connector type, dispatch (DUAL §2.1): Triple default 2 iff & 3 == 3,
+    /// Double default 1 iff & 3 == 3 (force-limited, magnitude mode); else 0.
     pub fn ctype(&self) -> u8 {
         match self {
             Kind::TripleLinVel(c) if c.bits & 3 == 3 => 2,
@@ -449,7 +449,7 @@ pub struct Conn {
     pub mask: u8,
     pub n_ldl: u8,
     pub kept: [Kept; MAX_ROWS],
-    /// conn / compliance floors (v / p): 0 from the base ctor Studio
+    /// conn / compliance floors (v / p): 0 from the base constructor
     /// (`param_1[0xb] = 0`, the qword at ; JOINT §1.1 [J2]), so max(cfg, floor) = cfg's.
     pub floor: [f32; 2],
     /// conn bit 1: B is not in the solve (ReactionForce/TorqueEnabled false, I.0).
@@ -474,7 +474,7 @@ impl Conn {
         self.n_ldl = (mask & ((1u8 << n) - 1)).count_ones() as u8;
     }
 
-    /// conn.vtbl[1]: the DUAL group (0 = ordinary joints, DUAL §2.1).
+    /// connector dispatch: the DUAL group (0 = ordinary joints, DUAL §2.1).
     pub fn dual_type(&self) -> u8 {
         0
     }
@@ -584,9 +584,9 @@ pub fn spring_level(k: f32, d: f32, m: f32) -> u8 {
 // Solver::Force items (JOINT I.14): VectorForce, LineForce (ForceLinear) and Torque
 // (ForceAngular), applied by Studio before the solve
 
-/// RocketPropulsion binary constants (Studio).
-pub const ROCKET_MAX_SPEED_CAP: f32 = 10000.0; // .rdata Studio
-pub const ROCKET_TURN_SCALE: f32 = 1.0 / 19.0; // .rdata Studio
+/// RocketPropulsion binary constants .
+pub const ROCKET_MAX_SPEED_CAP: f32 = 10000.0;
+pub const ROCKET_TURN_SCALE: f32 = 1.0 / 19.0;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Force {
@@ -612,7 +612,7 @@ pub enum Force {
     },
 }
 
-/// Evaluates `RBX::Rocket` force + turn torque (`Studio` + `Studio`).
+/// Evaluates `RocketPropulsion` force + turn torque .
 /// Returns `None` if already within `target_radius` (reached target), else `Some((F, out_torque))`
 /// to add into the root body's `/` accumulator.
 #[allow(clippy::too_many_arguments)]
@@ -977,7 +977,7 @@ impl JointList {
         &mut self.insts[i as usize].as_mut().unwrap().conns[k as usize]
     }
 
-    /// SLEEP §2.1 [L2]: edge vtbl[0x78] of connector `c`'s Instance.
+    /// SLEEP §2.1 [L2]: edge dispatch of connector `c`'s Instance.
     pub fn conn_actuated(&self, c: usize) -> bool {
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *ALL.get_or_init(|| std::env::var("RUSTUDIO_SOLVER_ACTUATED").is_ok_and(|v| v == "all")) {
@@ -1164,7 +1164,7 @@ impl JointList {
 
     /// The rope winches' callback Studio (JOINT I.7 [J2]) for every active Winch
     /// connector whose island is solved this tick, with dt = h (lab J3); also steps
-    /// BodyGyro (Studio) and RotateP (Studio).
+    /// BodyGyro and RotateP .
     pub fn winch_callbacks(&mut self, bodies: &BodySet, islands: &Islands, h: f32) {
         for k in 0..self.conn.len() {
             let (ii, ci) = self.conn[k];
@@ -1188,7 +1188,7 @@ impl JointList {
                 }
                 match &mut inst.conns[ci as usize].kind {
                     Kind::Winch(w) => dual_rows::winch_step(w, h),
-                    // [J3] BodyGyro's slot 78 (Studio), on the body's own solve tick: the
+                    // [J3] BodyGyro's slot 78 , on the body's own solve tick: the
                     // part's pose / ω at the step start and the diagonal of the body's inertia
                     Kind::BodyAngVel(c) if c.gyro.is_some() && self.a[k] != NONE => {
                         let s = self.a[k] as usize;
@@ -1317,7 +1317,7 @@ impl JointList {
                         groups.len() - 1
                     }
                 };
-                // [2] → B's accumulator, [3] → A's (Studio..Studio with Studio..)
+                // [2] → B's accumulator, [3] → A's (reference with Studio..)
                 let (ia, ib) = if ka < kb { (0, 1) } else { (1, 0) };
                 groups[gi].1[ib] += g[2];
                 groups[gi].1[ia] += g[3];

@@ -1,5 +1,5 @@
 //! EditableImage:DrawImageProjected / SampleImageProjected: a decal
-//! projected along a box onto an EditableMesh's UV layout, and the reverse
+//! projected along a box onto an EditableMesh's UV layout, and the
 //! (the mesh's texture seen through the box). Parameter checks and errors
 //! are Studio's (strings in Studio; measured: a 1×1 box over
 //! a 2×2 quad mapped to an 8×8 image paints its middle 4×4 texels).

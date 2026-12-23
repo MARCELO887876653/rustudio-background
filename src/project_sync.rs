@@ -51,6 +51,10 @@ pub struct ProjectState {
     events: Option<mpsc::Receiver<notify::Result<notify::Event>>>,
     /// Changes seen on disk, applied once quiet for the debounce.
     pending: HashSet<PathBuf>,
+    /// Paths that experienced structural filesystem events (create, remove,
+    /// rename) during the current debounce window so rapid delete→recreate
+    /// cycles are never filtered out by byte comparison.
+    pending_structural: HashSet<PathBuf>,
     pending_since: Option<std::time::Instant>,
     /// A non-synced instance changed since load / save (Ctrl+S writes the place).
     pub place_dirty: bool,
@@ -109,6 +113,7 @@ pub fn open(file: &Path) -> Result<(Document, ProjectState), String> {
         watcher: None,
         events: None,
         pending: HashSet::new(),
+        pending_structural: HashSet::new(),
         pending_since: None,
         place_dirty: false,
         reapply_after_play: false,
@@ -164,6 +169,7 @@ pub fn attach(file: &Path, doc: &Document) -> Result<(ProjectState, Snap), Strin
         watcher: None,
         events: None,
         pending: HashSet::new(),
+        pending_structural: HashSet::new(),
         pending_since: None,
         place_dirty: false,
         reapply_after_play: false,
@@ -361,9 +367,18 @@ impl ProjectState {
                 if matches!(ev.kind, notify::EventKind::Access(_)) {
                     continue;
                 }
+                let is_structural = matches!(
+                    ev.kind,
+                    notify::EventKind::Create(_)
+                        | notify::EventKind::Remove(_)
+                        | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+                );
                 for p in ev.paths {
                     if p.components().any(|c| c.as_os_str() == ".git") {
                         continue;
+                    }
+                    if is_structural {
+                        self.pending_structural.insert(p.clone());
                     }
                     self.pending.insert(p);
                     self.pending_since = Some(std::time::Instant::now());
@@ -375,9 +390,13 @@ impl ProjectState {
             return None;
         }
         self.pending_since = None;
+        let structural = std::mem::take(&mut self.pending_structural);
         let changed: HashSet<PathBuf> = std::mem::take(&mut self.pending)
             .into_iter()
             .filter(|p| {
+                if structural.contains(p) {
+                    return true;
+                }
                 let now = std::fs::read(p).ok();
                 let known = self.disk.get(p);
                 match (now, known) {

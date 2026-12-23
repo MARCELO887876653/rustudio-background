@@ -132,7 +132,7 @@ impl LocalIndex {
 }
 
 /// The scratch row record of the legacy path (0xb0 bytes, DUAL §2.3 / DUALROWS §1.2),
-/// what connector vtbl[10] fills; `dual::DualBatch::begin` pre-fills it.
+/// what connector dispatch fills; `dual::DualBatch::begin` pre-fills it.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DualRow {
     /// kept impulse × dt (v, p), the warm start (DUAL §5.2).

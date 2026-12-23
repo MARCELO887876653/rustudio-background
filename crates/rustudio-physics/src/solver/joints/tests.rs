@@ -1,5 +1,5 @@
 //! Unit tests of the joint rows and the dual LDL against Studio lab recordings
-//! (checks/humanoid-physics/ticks/solver/labs/JOINT-L1.txt) and against a dense solve.
+//!  and against a dense solve.
 
 use glam::{Mat3, Vec3};
 

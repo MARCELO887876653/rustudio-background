@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sync rustudio-web with upstream rippelz/rustudio (https://github.com/rippelz/rustudio.git).
-#
+
 # Usage:
 #   ./scripts/sync-upstream.sh              # fetch + merge upstream/main + check wasm32
 #   ./scripts/sync-upstream.sh --check      # fetch + preview incoming commits without merging

@@ -29,7 +29,7 @@ use super::body::{flag, BodySet, NONE};
 const BUFFER: i32 = 15;
 /// AssemblyHistorySkipSize = 8 (§4.1).
 const SKIP: i32 = 8;
-/// SimSolverImprovedPartialSleepTolerance 5 · 0.01 (.rdata Studio) (§2.1, §4).
+/// SimSolverImprovedPartialSleepTolerance 5 · 0.01 (§2.1, §4).
 const F: f32 = 5.0 * 0.01;
 /// SimSolverImprovedPartialSleepAngularWeight 80 · 0.01 (§4.2 step 6).
 const ANG_W: f32 = 80.0 * 0.01;
@@ -37,7 +37,7 @@ const ANG_W: f32 = 80.0 * 0.01;
 const K_ANG: f32 = 10.0;
 /// SimActuatedJointSleepToleranceDivider = 20 (§2.1).
 const DIVIDER: f32 = 20.0;
-/// SimSolverWakeDisplacementMultiplier 10 · 0.001 (.rdata Studio) (§6).
+/// SimSolverWakeDisplacementMultiplier 10 · 0.001 (§6).
 const WAKE_C: f32 = 10.0 * 0.001;
 /// SimSolverWakeDisplacementScalingNoContacts = 50 (§6).
 const WAKE_NC: f32 = 50.0;
@@ -78,7 +78,7 @@ pub struct Hist {
 }
 
 impl Default for Hist {
-    /// The constructor Studio: s = 0, q̄ = identity, countdown 15.
+    /// The constructor: s = 0, q̄ = identity, countdown 15.
     fn default() -> Self {
         Hist { s: [Vec3::ZERO; 2], idx: 0, qbar: Quat::IDENTITY, skip: 0, countdown: BUFFER, var: 0.0, ang: 0.0 }
     }
@@ -689,7 +689,7 @@ fn neighbour_test(b: &BodySet, w: &World, s: u32) -> u8 {
                 return Some(3);
             }
         }
-        // Studio: `!Studio(H_a, f²/D²) && e.vtbl[15](e)`, in that order.
+        // Studio: `!(H_a, f²/D²) && joint edge check`, in that order.
         if !quiet_self && actuated() {
             return Some(3);
         }

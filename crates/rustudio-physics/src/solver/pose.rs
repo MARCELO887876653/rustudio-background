@@ -1,10 +1,10 @@
 //! Studio's rotation update (GEOM2 §B, [P]): Studio as called from the integration
-//! Studio at Studio (the gyro byte is 1 on the legacy Finalize path, Studio).
+//! Studio (the gyro byte is 1 on the legacy Finalize path, Studio).
 //! All f64, each sum grouped as Studio 0.744 does (C left to right); results rounded
 //! to f32. Helpers transcribed: Studio (the Newton solve on the rotation vector),
 //! Studio (one Newton–Schulz step), Studio (A + B), Studio (A − B),
 //! Studio (Mᵀ·v, three sum orders). Reference:
-//! checks/humanoid-physics/solver/geom2/gyro.py (same transcription, Python).
+//!  (same transcription, Python).
 
 use glam::Vec3;
 
@@ -12,14 +12,14 @@ use glam::Vec3;
 pub type M3 = [f32; 9];
 type D9 = [f64; 9];
 
-const DBL_MIN: f64 = 2.2250738585072014e-308; // .rdata Studio
-const SMALL: f64 = 1e-4; // .rdata Studio
-const TAYLOR: f64 = 0.09; // .rdata Studio
-const SIXTH: f64 = 0.16666666666666666; // .rdata Studio
-const TWENTYFOURTH: f64 = 0.041666666666666664; // .rdata Studio
+const DBL_MIN: f64 = 2.2250738585072014e-308;
+const SMALL: f64 = 1e-4;
+const TAYLOR: f64 = 0.09;
+const SIXTH: f64 = 0.16666666666666666;
+const TWENTYFOURTH: f64 = 0.041666666666666664;
 
-/// cfg: L = dt·240, tol = (L·5)/100, f32 (.rdata Studio = 240,
-/// Studio = 5, Studio = 100). Studio's fifth argument is the batch cfg
+/// cfg: L = dt·240, tol = (L·5)/100, f32 (,
+/// default 5, default 100). Studio's fifth argument is the batch cfg
 /// (Studio passes closure slot 6 = Studio's param_11, the cfg whose the
 /// same loop reads), not the body.
 pub fn tol_of(dt: f32) -> f32 {
@@ -164,7 +164,7 @@ pub fn solve_r(a: [f64; 3], p: &[f64; 6], tol: f64) -> [f64; 3] {
     [rx, ry, rz]
 }
 
-/// Studio: R' = M·E, E = (MᵀM − 3I)·(−½) (.rdata Studio = 3, Studio = −½).
+/// Studio: R' = M·E, E = (MᵀM − 3I)·(−½) .
 pub fn newton_schulz(mm: &D9) -> D9 {
     let [m0, m1, m2, m3, m4, m5, m6, m7, m8] = *mm;
     let h = -0.5;
@@ -188,7 +188,7 @@ pub fn newton_schulz(mm: &D9) -> D9 {
 }
 
 /// Studio(R, ω, I = body (row-major, body frame), dt, cfg): returns (R', ω').
-/// 1 widen, symmetrise I (½ = .rdata Studio); 2 ω_b = Rᵀω; 3 a = dt·ω_b;
+/// 1 widen, symmetrise I (½ = ); 2 ω_b = Rᵀω; 3 a = dt·ω_b;
 /// 4 r = Studio(a, I, cfg); 5 Q = exp([r]×) by the three branches; 6 M = R·Q;
 /// 7 R' = Studio(M); 8 R' to f32; 9 ω' = R'·I⁻¹·R'ᵀ·(R·I·ω_b) (adjugate / det), to f32.
 pub fn gyro_step(r: &M3, w: Vec3, inertia: &M3, dt: f32, tol: f32) -> (M3, Vec3) {

@@ -1,9 +1,9 @@
 #!/bin/sh
 # Builds Rustudio for iOS as an unsigned sideloadable .ipa (or a Simulator .app).
-#
+
 #   tools/ios/bundle.sh              # aarch64-apple-ios -> target/ios/rustudio-<version>-ios.ipa
 #   tools/ios/bundle.sh --sim        # aarch64-apple-ios-sim -> target/ios/Rustudio-sim.app
-#
+
 # Requires macOS with Xcode, rustup target aarch64-apple-ios (or -sim), and xcodegen.
 set -eu
 

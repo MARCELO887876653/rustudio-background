@@ -7,7 +7,7 @@
 //!   own HACD, tuned by fast-ints read from Studio:
 //!   HACDConcavityMillionth 10 000 000 against HACDNormalizationDistanceMillionth
 //!   1 000 000 000, i.e. pieces may be at most 1% of the mesh's size concave;
-//!   rustudio decomposes at that concavity (docs/MECHANICS.md, "Collision").
+//!  rustudio decomposes at that concavity .
 //!
 //! Hulls are kept in the mesh's unit box (−0.5..0.5, the same space as
 //! assets::mesh_triangles), so one decomposition serves every part using the

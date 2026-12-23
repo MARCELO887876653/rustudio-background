@@ -1,5 +1,5 @@
 //! `rustudio --solver-ticks SCENE.json [--out FILE]`: builds a compiled scene
-//! (checks/humanoid-physics/ticks/solver/scene.py) in a fresh place, steps the
+//!  in a fresh place, steps the
 //! physics one 240 Hz tick at a time with whichever solver RUSTUDIO_SOLVER picks,
 //! and prints after every tick, per tracked body, the columns Studio's
 //! `workspace:StepPhysics(1/240, parts)` lab prints:

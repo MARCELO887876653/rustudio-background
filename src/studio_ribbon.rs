@@ -1,6 +1,6 @@
 //! Studio's top row (run type, Play / Pause / Stop, the ribbon tabs, the
 //! account) and the ribbon tabs' buttons, as in an offline Studio
-//! (checks/ui/studio/ribbon-*.png).
+//! .
 
 use egui::{Color32, Rect, Sense, Vec2};
 
@@ -48,9 +48,82 @@ fn icons_only(ui: &egui::Ui) -> bool {
     ui.max_rect().height() <= ICON_STRIP + 0.1
 }
 
+const LABELED_STRIP: f32 = 38.0;
+
+fn short_strip(ui: &egui::Ui) -> bool {
+    ui.max_rect().height() <= LABELED_STRIP + 0.1
+}
+
+// Built-in, plugin and addon tools share the same icon and caption geometry.
+fn tool_cell(ui: &mut egui::Ui, label: &str, dropdown: bool, enabled: bool)
+    -> (egui::Response, Rect, Option<egui::FontId>)
+{
+    let short = short_strip(ui);
+    let captions = !icons_only(ui);
+    let font = captions.then(|| egui::FontId::proportional(if short { 10.0 } else { 11.5 }));
+    let text_w = font.as_ref().map_or(0.0, |font| {
+        ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x)
+    });
+    let min_w = match (short, dropdown) {
+        (true, true) => 44.0,
+        (true, false) => 36.0,
+        (false, true) => 54.0,
+        (false, false) => 48.0,
+    };
+    let w = (text_w + if short { 6.0 } else { 10.0 }).max(min_w);
+    let h = if !captions { ICON_STRIP } else if short { LABELED_STRIP } else { 50.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    let x = if dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
+    let size = if !captions { 21.0 } else if short { 19.0 } else { 24.0 };
+    let center = r.center() - Vec2::new(x, icon_offset(h));
+    (resp, Rect::from_center_size(center, Vec2::splat(size)), font)
+}
+
+// In the short ribbon the caption sits immediately below the icon.
+// Highlight the whole cell so the fill never crosses the text baseline.
+fn paint_tool_background(
+    ui: &egui::Ui, response: &egui::Response, icon: Rect,
+    active: bool, enabled: bool, dropdown: bool,
+) {
+    let p = ui.painter();
+    use rustudio_addons::chrome::Role;
+    let role = if enabled && response.is_pointer_button_down_on() {
+        Some(Role::Pressed)
+    } else if active {
+        Some(Role::Selection)
+    } else if enabled && response.hovered() {
+        Some(Role::Hover)
+    } else {
+        None
+    };
+    if role.is_some_and(|role| crate::editor_chrome::paint(p, response.rect, role)) {
+        return;
+    }
+    if active && response.rect.height() == LABELED_STRIP {
+        let fill = theme::panel().lerp_to_gamma(theme::accent(), 0.22);
+        let edge = fill.lerp_to_gamma(theme::accent(), 0.35);
+        p.rect_filled(response.rect, 5.0, fill);
+        p.rect_stroke(response.rect, 5.0, (1.0, edge), egui::StrokeKind::Inside);
+    } else if active {
+        let fill = if theme::is_dark() {
+            theme::active_tab().gamma_multiply(1.5)
+        } else {
+            theme::select_bg()
+        };
+        p.rect_filled(icon.expand(if dropdown { 4.5 } else { 5.0 }), 4.0, fill);
+    } else if enabled && response.hovered() {
+        p.rect_filled(response.rect, 4.0, theme::hover_bg());
+    }
+}
+
+fn icon_offset(height: f32) -> f32 {
+    if height <= ICON_STRIP { 0.0 } else if height <= LABELED_STRIP { 6.0 } else { 8.0 }
+}
+
 fn divider(ui: &mut egui::Ui) {
     ui.add_space(4.0);
-    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, if icons_only(ui) { 24.0 } else { 46.0 }), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(1.0, if short_strip(ui) { 24.0 } else { 46.0 }), Sense::hover());
     ui.painter().rect_filled(r, 0.0, theme::divider());
     ui.add_space(4.0);
 }
@@ -62,7 +135,7 @@ const RIBBON_DROPDOWN_ICON_SHIFT_X: f32 = 8.0;
 /// Dropdown chevron rect positioned beside the left-shifted 24px ribbon icon.
 fn ribbon_dropdown_arrow_rect(button_rect: Rect) -> Rect {
     let icon_center_x = button_rect.center().x - RIBBON_DROPDOWN_ICON_SHIFT_X;
-    let icon_center_y = button_rect.center().y - if button_rect.height() <= ICON_STRIP { 0.0 } else { 8.0 };
+    let icon_center_y = button_rect.center().y - icon_offset(button_rect.height());
     Rect::from_center_size(egui::pos2(icon_center_x + 21.5, icon_center_y), Vec2::splat(11.0))
 }
 
@@ -119,27 +192,10 @@ fn ribbon_button_impl(
     enabled: bool,
     has_dropdown: bool,
 ) -> egui::Response {
-    let font = egui::FontId::proportional(11.5);
-    let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x);
-    let min_w = if has_dropdown { 54.0 } else { 48.0 };
-    let compact = icons_only(ui);
-    let w = if compact { if has_dropdown { 44.0 } else { 36.0 } } else { (tw + 10.0).max(min_w) };
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if compact { ICON_STRIP } else { 50.0 }), sense);
+    let (resp, icon_r, font) = tool_cell(ui, label, has_dropdown, enabled);
+    let r = resp.rect;
     let p = ui.painter();
-    let shift_x = if has_dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
-    let icon_r = Rect::from_center_size(r.center() - Vec2::new(shift_x, if compact { 0.0 } else { 8.0 }), Vec2::splat(if compact { 21.0 } else { 24.0 }));
-    if active {
-        let active_bg = if theme::is_dark() {
-            theme::active_tab().gamma_multiply(1.5)
-        } else {
-            theme::select_bg()
-        };
-        let expand = if has_dropdown { 4.5 } else { 5.0 };
-        p.rect_filled(icon_r.expand(expand), 4.0, active_bg);
-    } else if enabled && resp.hovered() {
-        p.rect_filled(r, 4.0, theme::hover_bg());
-    }
+    paint_tool_background(ui, &resp, icon_r, active, enabled, has_dropdown);
     let col = if !enabled {
         theme::text_dim().gamma_multiply(0.8)
     } else if active {
@@ -152,21 +208,22 @@ fn ribbon_button_impl(
         theme::text()
     };
     let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
-    let painted = studio_action.is_some_and(|act| crate::addons::paint_studio_ribbon_icon(p, icon_r, act, tint));
+    let painted = studio_action.is_some_and(|act| crate::addons::paint_studio_ribbon_icon(p, icon_r, act, tint))
+        || crate::addons::paint_command_icon(p, icon_r, "tool", icon, tint);
     if !painted {
         let icon_color = icon_tint.unwrap_or_else(|| ribbon_icon_color(icon));
         let icon_color = if enabled { icon_color } else { icon_color.gamma_multiply(0.55) };
         rustudio_engine::ti::paint(p, icon_r, icon, icon_color);
     }
-    if compact {
+    let Some(font) = font else {
         if resp.long_touched() { egui::Tooltip::for_widget(&resp).show(|ui| { ui.label(label); }); }
         return resp.on_hover_text(label);
-    }
+    };
     p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
     resp
 }
 
-/// Palette audited against ../checks/ui/studio/ribbon-{Home,Model,Avatar,UI,Script,Plugins}.png.
+/// Palette audited against ../
 /// Neutral tools follow the active theme's text contrast; light themes deepen accent hues for legibility.
 fn ribbon_icon_color(icon: &str) -> Color32 {
     let dark = theme::appearance() == theme::Appearance::Dark;
@@ -230,7 +287,11 @@ fn top_icon(ui: &mut egui::Ui, icon: &str, color: Color32, enabled: bool) -> egu
         ui.painter().rect_filled(r, 3.0, theme::hover_bg());
     }
     let col = if enabled { color } else { color.gamma_multiply(0.35) };
-    rustudio_engine::ti::paint(ui.painter(), r.shrink2(Vec2::new(4.0, 4.0)), icon, col);
+    let ir = r.shrink(4.0);
+    let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(110) };
+    if !crate::addons::paint_command_icon(ui.painter(), ir, "strip", icon, tint) {
+        rustudio_engine::ti::paint(ui.painter(), ir, icon, col);
+    }
     resp
 }
 
@@ -246,28 +307,48 @@ fn tool_key(t: Tool) -> &'static str {
     }
 }
 
-/// Computes `(tab, width)` for each ribbon tab, total width of tabs only, and total width including `+`.
-fn measure_ribbon_tabs(ui: &egui::Ui) -> (Vec<(RibbonTab, f32)>, f32, f32) {
+/// Computes built-in `(tab, width)`, custom tab widths, total width of tabs only, and total width including `+`.
+fn measure_ribbon_tabs(
+    ui: &egui::Ui,
+    custom_tabs: &[crate::studio_import::CustomRibbonTab],
+) -> (Vec<(RibbonTab, f32)>, Vec<f32>, f32, f32) {
     let font = egui::FontId::proportional(13.0);
     let gap = 4.0;
     let mut widths = Vec::with_capacity(RibbonTab::ALL.len());
+    let mut custom_widths = Vec::with_capacity(custom_tabs.len());
     let mut tabs_only = 0.0_f32;
-    for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
+    let mut count = 0usize;
+    for t in RibbonTab::ALL {
         let tw = ui
             .painter()
             .layout_no_wrap(t.label().into(), font.clone(), theme::text())
             .size()
             .x;
         let w = (tw + 30.0).max(60.0);
-        if i > 0 {
+        if count > 0 {
             tabs_only += gap;
         }
         tabs_only += w;
         widths.push((t, w));
+        count += 1;
+    }
+    for ct in custom_tabs {
+        let tw = ui
+            .painter()
+            .layout_no_wrap(ct.name.clone(), font.clone(), theme::text())
+            .size()
+            .x;
+        let w = (tw + 30.0).max(60.0);
+        if count > 0 {
+            tabs_only += gap;
+        }
+        tabs_only += w;
+        custom_widths.push(w);
+        count += 1;
     }
     // Gap + "+" button.
     let total_with_plus = tabs_only + 8.0 + 24.0;
-    (widths, tabs_only, total_with_plus)
+    (widths, custom_widths, tabs_only, total_with_plus)
 }
 
 /// Paints a smooth horizontal alpha fade-out from transparent on the left to
@@ -366,10 +447,11 @@ impl Editor {
             }
             return;
         }
-        let (widths, tabs_only_w, total_with_plus) = measure_ribbon_tabs(ui);
+        let (widths, custom_widths, tabs_only_w, total_with_plus) = measure_ribbon_tabs(ui, &self.ui.custom_tabs);
         let gap = 4.0;
         let y = row_rect.min.y;
         let h = row_rect.height().min(24.0);
+        let mut remove_custom: Option<usize> = None;
 
         if total_with_plus <= slot_w + 0.5 {
             // Wide / normal: centered until hitting the left limit (`slot_left`), then stays pinned there.
@@ -378,7 +460,34 @@ impl Editor {
             for (i, (t, w)) in widths.into_iter().enumerate() {
                 let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
                 let resp = ui.interact(r, egui::Id::new(("ribbon_tab", i)), Sense::click());
-                let active = self.ui.tab == t;
+                let active = self.ui.active_custom_tab.is_none() && self.ui.tab == t;
+                let bg = if active {
+                    theme::active_tab()
+                } else if resp.hovered() {
+                    theme::hover_bg()
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let role = if active { rustudio_addons::chrome::Role::Caption } else { rustudio_addons::chrome::Role::Hover };
+                if bg != Color32::TRANSPARENT && !crate::editor_chrome::paint(ui.painter(), r, role) {
+                    ui.painter().rect_filled(r, 4.0, bg);
+                }
+                let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
+                let font = egui::FontId::proportional(13.0);
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
+                self.ui_rects.insert(tab_rect_key(t), r);
+                if resp.clicked() {
+                    self.ui.active_custom_tab = None;
+                    self.ui.space.pick_tab(self.ui.tab, t);
+                    self.ui.tab = t;
+                }
+                x += w + gap;
+            }
+            for (ci, w) in custom_widths.into_iter().enumerate() {
+                let name = self.ui.custom_tabs[ci].name.clone();
+                let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                let resp = ui.interact(r, egui::Id::new(("ribbon_custom_tab", ci)), Sense::click());
+                let active = self.ui.active_custom_tab == Some(ci);
                 let bg = if active {
                     theme::active_tab()
                 } else if resp.hovered() {
@@ -389,19 +498,39 @@ impl Editor {
                 ui.painter().rect_filled(r, 4.0, bg);
                 let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
                 let font = egui::FontId::proportional(13.0);
-                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
-                self.ui_rects.insert(tab_rect_key(t), r);
+                ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, &name, font, col);
                 if resp.clicked() {
-                    self.ui.space.pick_tab(self.ui.tab, t);
-                    self.ui.tab = t;
+                    self.ui.active_custom_tab = Some(ci);
                 }
+                resp.context_menu(|ui| {
+                    if ui.button("Remove Imported Tab").clicked() {
+                        remove_custom = Some(ci);
+                        ui.close();
+                    }
+                });
                 x += w + gap;
             }
+            if let Some(ci) = remove_custom {
+                self.remove_custom_ribbon_tab(ci);
+            }
             let plus = Rect::from_min_size(egui::pos2(x + 4.0, y), egui::vec2(24.0, h));
+            let plus_resp = ui
+                .interact(plus, egui::Id::new("ribbon_tab_add"), Sense::click())
+                .on_hover_text("Import Roblox Studio tool tabs & settings…");
+            if plus_resp.hovered() {
+                ui.painter().rect_filled(plus, 4.0, theme::hover_bg());
+            }
             let font = egui::FontId::proportional(15.0);
-            ui.painter().text(plus.center(), egui::Align2::CENTER_CENTER, "+", font, theme::text_dim());
-            ui.interact(plus, egui::Id::new("ribbon_tab_add"), Sense::hover())
-                .on_hover_text("Custom tabs: not in rustudio yet");
+            ui.painter().text(
+                plus.center(),
+                egui::Align2::CENTER_CENTER,
+                "+",
+                font,
+                if plus_resp.hovered() { theme::text() } else { theme::text_dim() },
+            );
+            if plus_resp.clicked() {
+                self.ui.studio_import.open_dialog();
+            }
             return;
         }
 
@@ -427,7 +556,39 @@ impl Editor {
                 } else {
                     child.interact(Rect::NOTHING, egui::Id::new(("ribbon_tab", i)), Sense::hover())
                 };
-                let active = self.ui.tab == t;
+                let active = self.ui.active_custom_tab.is_none() && self.ui.tab == t;
+                let bg = if active {
+                    theme::active_tab()
+                } else if resp.hovered() {
+                    theme::hover_bg()
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let role = if active { rustudio_addons::chrome::Role::Caption } else { rustudio_addons::chrome::Role::Hover };
+                if bg != Color32::TRANSPARENT && !crate::editor_chrome::paint(child.painter(), r, role) {
+                    child.painter().rect_filled(r, 4.0, bg);
+                }
+                let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
+                let font = egui::FontId::proportional(13.0);
+                child.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
+                self.ui_rects.insert(tab_rect_key(t), vis);
+                if resp.clicked() {
+                    self.ui.active_custom_tab = None;
+                    self.ui.space.pick_tab(self.ui.tab, t);
+                    self.ui.tab = t;
+                }
+                x += w + gap;
+            }
+            for (ci, w) in custom_widths.into_iter().enumerate() {
+                let name = self.ui.custom_tabs[ci].name.clone();
+                let r = Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+                let vis = r.intersect(tabs_clip);
+                let resp = if vis.width() > 2.0 {
+                    child.interact(vis, egui::Id::new(("ribbon_custom_tab", ci)), Sense::click())
+                } else {
+                    child.interact(Rect::NOTHING, egui::Id::new(("ribbon_custom_tab", ci)), Sense::hover())
+                };
+                let active = self.ui.active_custom_tab == Some(ci);
                 let bg = if active {
                     theme::active_tab()
                 } else if resp.hovered() {
@@ -438,11 +599,9 @@ impl Editor {
                 child.painter().rect_filled(r, 4.0, bg);
                 let col = if active { theme::text() } else { theme::text().gamma_multiply(0.75) };
                 let font = egui::FontId::proportional(13.0);
-                child.painter().text(r.center(), egui::Align2::CENTER_CENTER, t.label(), font, col);
-                self.ui_rects.insert(tab_rect_key(t), vis);
+                child.painter().text(r.center(), egui::Align2::CENTER_CENTER, &name, font, col);
                 if resp.clicked() {
-                    self.ui.space.pick_tab(self.ui.tab, t);
-                    self.ui.tab = t;
+                    self.ui.active_custom_tab = Some(ci);
                 }
                 x += w + gap;
             }
@@ -504,7 +663,7 @@ impl Editor {
                 let font = egui::FontId::proportional(13.0);
                 for (i, t) in RibbonTab::ALL.into_iter().enumerate() {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::click());
-                    let active = self.ui.tab == t;
+                    let active = self.ui.active_custom_tab.is_none() && self.ui.tab == t;
                     let bg = if active {
                         theme::active_tab()
                     } else if resp.hovered() {
@@ -523,26 +682,76 @@ impl Editor {
                         theme::text(),
                     );
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.ui.active_custom_tab = None;
                         self.ui.space.pick_tab(self.ui.tab, t);
                         self.ui.tab = t;
                         ui.close();
                     }
                     let _ = i;
                 }
+                let custom_names: Vec<String> = self.ui.custom_tabs.iter().map(|c| c.name.clone()).collect();
+                for (ci, name) in custom_names.iter().enumerate() {
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::click());
+                    let active = self.ui.active_custom_tab == Some(ci);
+                    let bg = if active {
+                        theme::active_tab()
+                    } else if resp.hovered() {
+                        theme::hover_bg()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if bg != Color32::TRANSPARENT {
+                        ui.painter().rect_filled(r, 4.0, bg);
+                    }
+                    ui.painter().text(
+                        egui::pos2(r.min.x + 10.0, r.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        font.clone(),
+                        theme::text(),
+                    );
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.ui.active_custom_tab = Some(ci);
+                        ui.close();
+                    }
+                }
                 ui.add_space(2.0);
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(116.0, 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_r.shrink2(Vec2::new(4.0, 0.0)), 0.0, theme::divider());
                 ui.add_space(2.0);
-                let (add_r, add_resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::hover());
+                let (add_r, add_resp) = ui.allocate_exact_size(Vec2::new(116.0, 26.0), Sense::click());
+                if add_resp.hovered() {
+                    ui.painter().rect_filled(add_r, 4.0, theme::hover_bg());
+                }
                 ui.painter().text(
                     egui::pos2(add_r.min.x + 10.0, add_r.center().y),
                     egui::Align2::LEFT_CENTER,
-                    "Add",
+                    "Import Tabs…",
                     font,
-                    theme::text_dim(),
+                    theme::text(),
                 );
-                add_resp.on_hover_text("Custom tabs: not in rustudio yet");
+                if add_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Import Roblox Studio tool tabs & settings…")
+                    .clicked()
+                {
+                    self.ui.studio_import.open_dialog();
+                    ui.close();
+                }
             });
+    }
+
+    fn remove_custom_ribbon_tab(&mut self, idx: usize) {
+        if idx >= self.ui.custom_tabs.len() {
+            return;
+        }
+        self.ui.custom_tabs.remove(idx);
+        self.ui.active_custom_tab = match self.ui.active_custom_tab {
+            Some(cur) if cur == idx => None,
+            Some(cur) if cur > idx => Some(cur - 1),
+            other => other,
+        };
+        self.ui.layout_dirty = true;
     }
 
     /// Under the menus: run type, Play / Pause / Stop, the ribbon tabs in
@@ -702,7 +911,7 @@ impl Editor {
                 })
             {
                 use rustudio_engine::runtime::Side;
-                if multi_window || multi_client || client_count > 1 {
+                if multi_client || client_count > 1 {
                     let active_label = if multi_window {
                         match focused_client {
                             Some(idx) => client_names
@@ -906,24 +1115,13 @@ impl Editor {
                     self.ui_rects.insert("test.client_server", combo_resp.rect);
                     if focus_server {
                         if multi_window {
-                            if let Some(p) = self.game.play.as_mut() {
-                                p.focused_client = None;
-                                p.inspected_client = None;
-                            }
-                            self.switch_to_viewport = true;
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.activate_play_server_viewport(ui.ctx());
                         } else if showing != Side::Server {
                             self.show_play_side(Side::Server);
                         }
                     } else if let Some(idx) = focus_client {
                         if multi_window {
-                            if let Some(p) = self.game.play.as_mut() {
-                                if let Some(w) = p.client_windows.get_mut(idx) {
-                                    w.open = true;
-                                    w.focus_requested = true;
-                                }
-                                p.focused_client = Some(idx);
-                            }
+                            self.activate_play_client_tab(ui.ctx(), idx);
                         } else {
                             self.show_play_client(idx);
                         }
@@ -959,7 +1157,9 @@ impl Editor {
                     }
                     if add_client {
                         if let Some(new_idx) = self.add_play_client() {
-                            if let Some(w) = self
+                            if multi_window {
+                                self.activate_play_client_tab(ui.ctx(), new_idx);
+                            } else if let Some(w) = self
                                 .game
                                 .play
                                 .as_mut()
@@ -971,7 +1171,11 @@ impl Editor {
                         }
                     }
                 } else {
-                    let is_server = showing == Side::Server;
+                    let is_server = if multi_window {
+                        focused_client.is_none()
+                    } else {
+                        showing == Side::Server
+                    };
                     let label = if is_server { "Server" } else { "Client" };
                     let fill = if is_server {
                         Color32::from_rgb(38, 128, 72)
@@ -991,12 +1195,34 @@ impl Editor {
                     let resp = ui.add_sized([92.0, 22.0], btn).on_hover_text(tip);
                     self.ui_rects.insert("test.client_server", resp.rect);
                     if resp.clicked() {
-                        let next = if is_server { Side::Client } else { Side::Server };
-                        self.show_play_side(next);
+                        if multi_window {
+                            if is_server {
+                                if client_count > 0 {
+                                    self.activate_play_client_tab(ui.ctx(), 0);
+                                }
+                            } else {
+                                self.activate_play_server_viewport(ui.ctx());
+                            }
+                        } else {
+                            let next = if is_server { Side::Client } else { Side::Server };
+                            self.show_play_side(next);
+                        }
                     }
                 }
             }
-            if self.ui.space.compact && ui.available_width() < 350.0 {
+            if rustudio_core::rustudio_settings::touch_device() {
+                for (key, action, icon, label) in [
+                    ("test.undo", "undo", "arrow-back-up", "Undo"),
+                    ("test.redo", "redo", "arrow-forward-up", "Redo"),
+                ] {
+                    let enabled = self.action_state(action).0;
+                    let resp = top_icon(ui, icon, theme::text(), enabled).on_hover_text(label);
+                    self.ui_rects.insert(key, resp.rect);
+                    if resp.clicked() {
+                        self.ui_action(ui.ctx(), action);
+                    }
+                }
+            } else if self.ui.space.compact && ui.available_width() < 350.0 {
                 let button = top_icon(ui, "adjustments-horizontal", theme::text(), true).on_hover_text("Device controls");
                 egui::Popup::menu(&button).show(|ui| {
                     ui.horizontal(|ui| self.device_controls(ui));
@@ -1008,7 +1234,7 @@ impl Editor {
 
             // Compact Assistant / File Sync / MCP (and then Collaborate) the moment
             // the right controls start touching the full middle ribbon tabs.
-            let (_, _, tabs_full_w) = measure_ribbon_tabs(ui);
+            let (_, _, _, tabs_full_w) = measure_ribbon_tabs(ui, &self.ui.custom_tabs);
             let tabs_slot_need = tabs_full_w + 24.0; // gap_l (12) + tabs + '+' + gap_r (8) + small cushion
             let right_full_w = self.right_controls_width(ui, false, false);
             let right_compact_extras_w = self.right_controls_width(ui, true, false);
@@ -1105,17 +1331,7 @@ impl Editor {
         )
         .on_hover_text("Movement Gizmos");
         self.ui_rects.insert("test.fly_pad", fly_resp.rect);
-        if rustudio_core::rustudio_settings::touch_device() {
-            egui::Popup::menu(&fly_resp).show(|ui| {
-                ui.spacing_mut().interact_size.y = 30.0;
-                if ui.selectable_label(fly_on, "Show Movement Gizmos").clicked() {
-                    self.ui_action(ui.ctx(), "fly_pad");
-                }
-                if ui.button("Customize Movement Gizmos…").clicked() {
-                    self.ui_action(ui.ctx(), "customize_fly_pad");
-                }
-            });
-        } else if fly_resp.clicked() {
+        if fly_resp.clicked() {
             self.ui_action(ui.ctx(), "fly_pad");
         } else if fly_resp.secondary_clicked() {
             self.ui_action(ui.ctx(), "customize_fly_pad");
@@ -1235,7 +1451,7 @@ impl Editor {
         self.rb(ui, "transform", "Transform", "transform", self.tool == Tool::Transform, act);
         divider(ui);
         self.movement_mode_button(ui);
-        if icons_only(ui) {
+        if short_strip(ui) {
             let snap = ribbon_button(ui, "grid-3x3", "Snapping", self.game.snap_move || self.game.snap_rotate, true);
             egui::Popup::menu(&snap)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1264,7 +1480,13 @@ impl Editor {
             };
         }
 
-        let strip_h = if self.ui.space.icons_only() { ICON_STRIP } else { 50.0 };
+        let strip_h = if self.ui.space.icons_only() {
+            ICON_STRIP
+        } else if self.ui.space.compact {
+            LABELED_STRIP
+        } else {
+            50.0
+        };
         let strip_rect = Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), strip_h));
         self.hud.ribbon_rect = Some(strip_rect);
         self.hud.ribbon_layer = Some(ui.layer_id());
@@ -1382,6 +1604,29 @@ impl Editor {
         let ui_inner = &mut ribbon_ui;
         {
             let ui = ui_inner;
+            if let Some(ci) = self.ui.active_custom_tab {
+                if let Some(ctab) = self.ui.custom_tabs.get(ci).cloned() {
+                    for ctrl in &ctab.controls {
+                        match crate::studio_import::map_studio_control(ctrl) {
+                            crate::studio_import::MappedControl::Separator => divider(ui),
+                            crate::studio_import::MappedControl::Action { icon, label, action } => {
+                                if action == "color" {
+                                    self.color_quick_button(ui);
+                                } else {
+                                    let (_, on) = self.action_state(action);
+                                    self.rb(ui, icon, label, action, on == Some(true), a);
+                                }
+                            }
+                            crate::studio_import::MappedControl::Unmapped => {
+                                let _ = ribbon_button_tinted(ui, "puzzle", None, &ctrl.label, false, false)
+                                    .on_hover_text(format!("Studio control not mapped yet: {}", ctrl.id));
+                            }
+                        }
+                    }
+                } else {
+                    self.ui.active_custom_tab = None;
+                }
+            } else {
             match self.ui.tab {
                 RibbonTab::Home => {
                     self.ribbon_tools(ui, a);
@@ -1435,6 +1680,10 @@ impl Editor {
                     divider(ui);
                     self.material_quick_button(ui, a);
                     self.color_quick_button(ui);
+                    let mat_gen_on = self.ui.panels_open.contains("Material Generator");
+                    self.rb(ui, "palette", "Mat Gen", "material_generator", mat_gen_on, a);
+                    self.rb(ui, "cube", "Mesh", "generate_mesh", self.generator.mesh_popover_open, a);
+                    self.rb(ui, "sparkles", "Gen Tex", "generate_texture", self.generator.tex_popover_open, a);
                     self.rb(ui, "photo", "Texture", "texture_tool", false, a);
                     self.group_button(ui, a);
                     self.lock_button(ui, a);
@@ -1554,6 +1803,7 @@ impl Editor {
                     }
                 }
             }
+            }
         }
         let content_w = ribbon_ui.min_rect().width();
         let next_max_scroll = (content_w - strip_rect.width()).max(0.0);
@@ -1657,7 +1907,7 @@ impl Editor {
         self.ribbon_color_popup(&ctx);
         if let Some(a) = act {
             if let Some(btn_id) = a.strip_prefix("addon_toolbar:") {
-                if let Some(panel_id) = self.ui.addon_host.invoke_toolbar_button(btn_id) {
+                if let Some(panel_id) = self.with_addon_host(|h| h.invoke_toolbar_button(btn_id)) {
                     let tab = crate::app::Tab::Addon(crate::addons::intern_panel_id(&panel_id));
                     self.ui.panel_requests.push((tab, None));
                 }
@@ -1760,28 +2010,11 @@ impl Editor {
         enabled: bool,
         has_dropdown: bool,
     ) -> egui::Response {
-        let font = egui::FontId::proportional(11.5);
-        let tw = ui.fonts_mut(|f| f.layout_no_wrap(label.into(), font.clone(), theme::text()).size().x);
-        let min_w = if has_dropdown { 54.0 } else { 48.0 };
-        let compact = icons_only(ui);
-        let w = if compact { if has_dropdown { 44.0 } else { 36.0 } } else { (tw + 10.0).max(min_w) };
-        let sense = if enabled { Sense::click() } else { Sense::hover() };
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, if compact { ICON_STRIP } else { 50.0 }), sense);
+        let (resp, icon_r, font) = tool_cell(ui, label, has_dropdown, enabled);
+        let r = resp.rect;
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
-        let shift_x = if has_dropdown { RIBBON_DROPDOWN_ICON_SHIFT_X } else { 0.0 };
-        let icon_r = Rect::from_center_size(r.center() - Vec2::new(shift_x, if compact { 0.0 } else { 8.0 }), Vec2::splat(if compact { 21.0 } else { 24.0 }));
-        if active {
-            let active_bg = if theme::is_dark() {
-                theme::active_tab().gamma_multiply(1.5)
-            } else {
-                theme::select_bg()
-            };
-            let expand = if has_dropdown { 4.5 } else { 5.0 };
-            p.rect_filled(icon_r.expand(expand), 4.0, active_bg);
-        } else if enabled && resp.hovered() {
-            p.rect_filled(r, 4.0, theme::hover_bg());
-        }
+        paint_tool_background(ui, &resp, icon_r, active, enabled, has_dropdown);
         let col = if !enabled {
             theme::text_dim().gamma_multiply(0.8)
         } else if active {
@@ -1796,6 +2029,7 @@ impl Editor {
         let tint = if enabled { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.45) };
         let painted = studio_action
             .is_some_and(|act| crate::addons::paint_studio_ribbon_icon(&p, icon_r, act, tint))
+            || crate::addons::paint_command_icon(&p, icon_r, "tool", fallback_icon, tint)
             || plugin_icon.is_some_and(|uri| self.paint_builtin_icon(&ctx, &p, icon_r, uri, tint));
         if !painted {
             let icon_color = ribbon_icon_color(fallback_icon);
@@ -1807,10 +2041,10 @@ impl Editor {
             };
             rustudio_engine::ti::paint(&p, icon_r, fallback_icon, icon_color);
         }
-        if compact {
+        let Some(font) = font else {
             if resp.long_touched() { egui::Tooltip::for_widget(&resp).show(|ui| { ui.label(label); }); }
             return resp.on_hover_text(label);
-        }
+        };
         p.text(egui::pos2(r.center().x, r.max.y - 7.0), egui::Align2::CENTER_CENTER, label, font, col);
         resp
     }
@@ -2400,7 +2634,7 @@ impl Editor {
         });
     }
 
-    /// Part: inserts a block; the arrow beside it lists the shapes (Studio).
+    /// Part: inserts a block; the arrow beside it lists the shapes .
     fn part_button(&mut self, ui: &mut egui::Ui, act: &mut Option<String>) {
         let enabled = self.action_state("part").0;
         let resp = ribbon_button_dropdown_for(ui, "cube", Some("part"), "Part", false, enabled);
@@ -3025,5 +3259,71 @@ mod tests {
                 "unimplemented action {action:?} should say 'not in rustudio yet', got: {tip:?}"
             );
         }
+    }
+
+    #[test]
+    fn ribbon_tab_strip_add_button_reserves_width_and_opens_studio_import() {
+        let ctx = egui::Context::default();
+        rustudio_engine::theme::apply(&ctx);
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let ed = &mut app.ed;
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0))),
+            ..Default::default()
+        };
+        let mut tabs_only_w = 0.0;
+        let mut total_w = 0.0;
+        let mut out = ctx.run_ui(input, |ui| {
+            let (_, _, a, b) = super::measure_ribbon_tabs(ui, &ed.ui.custom_tabs);
+            tabs_only_w = a;
+            total_w = b;
+            egui::Panel::top("testbar_with_plus").show(ui, |ui| {
+                ed.studio_top_row(ui);
+            });
+        });
+        out.textures_delta.clear();
+
+        assert!(
+            ((total_w - tabs_only_w) - 32.0).abs() < 0.01,
+            "ribbon tab measurement should reserve exact '+' width ({tabs_only_w} vs {total_w})"
+        );
+        let plus_rect = ctx
+            .read_response(egui::Id::new("ribbon_tab_add"))
+            .expect("implemented ribbon '+' button must be rendered")
+            .rect;
+        let center = plus_rect.center();
+        for pressed in [true, false] {
+            let click = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 400.0))),
+                events: vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::PointerButton {
+                        pos: center,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(click, |ui| {
+                egui::Panel::top("testbar_with_plus").show(ui, |ui| {
+                    ed.studio_top_row(ui);
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert!(
+            ed.ui.studio_import.open,
+            "clicking ribbon '+' must open the Import Roblox Studio Settings dialog"
+        );
     }
 }

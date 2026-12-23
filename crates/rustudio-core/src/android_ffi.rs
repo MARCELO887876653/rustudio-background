@@ -66,6 +66,7 @@ static HAS_PENDING_OPEN: AtomicBool = AtomicBool::new(true);
 static HAS_HARDWARE_KEYBOARD: AtomicBool = AtomicBool::new(false);
 static HARDWARE_KEYBOARD_CHECKED: AtomicBool = AtomicBool::new(false);
 static HAS_CLIPBOARD_TEXT: AtomicBool = AtomicBool::new(false);
+static DISPLAY_REFRESH_HZ_BITS: AtomicU32 = AtomicU32::new(60.0_f32.to_bits());
 
 /// Initializes (or re-initializes on Activity recreation) the Android runtime
 /// bridge from `android_main`.
@@ -146,6 +147,43 @@ pub fn resource_dir() -> Option<PathBuf> {
 
 pub fn set_low_memory(low: bool) {
     LOW_MEMORY.store(low, Ordering::Relaxed);
+}
+
+/// Push-updated by `RustudioActivity.applyPreferredRefreshRate` whenever the
+/// active display mode changes.
+pub fn on_display_refresh_hz(hz: f32) {
+    if hz.is_finite() && (24.0..=240.0).contains(&hz) {
+        DISPLAY_REFRESH_HZ_BITS.store(hz.to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Latest display refresh rate in Hz reported by Android (defaults to 60 Hz).
+pub fn display_refresh_hz() -> f32 {
+    let hz = f32::from_bits(DISPLAY_REFRESH_HZ_BITS.load(Ordering::Relaxed));
+    if hz.is_finite() && (24.0..=240.0).contains(&hz) {
+        hz
+    } else {
+        60.0
+    }
+}
+
+/// API 30 fallback for `PowerManager.getThermalHeadroom(forecastSeconds)` when
+/// NDK `AThermal_getThermalHeadroom` (API 31+) is unavailable.
+pub fn thermal_headroom(forecast_seconds: i32) -> Option<f32> {
+    let sig = c"(I)F";
+    let val = with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallFloatMethod) else {
+            return f32::NAN;
+        };
+        let mid = get_mid(env, cls, c"getThermalHeadroom".as_ptr(), sig.as_ptr());
+        if mid.is_null() || clear_exc(env) {
+            return f32::NAN;
+        }
+        let v = call(env, act, mid, forecast_seconds as jint);
+        if clear_exc(env) { f32::NAN } else { v }
+    })
+    .unwrap_or(f32::NAN);
+    (val.is_finite() && val >= 0.0).then_some(val)
 }
 
 unsafe fn clear_exc(env: *mut JNIEnv) -> bool {
@@ -239,6 +277,22 @@ fn call_void(method: &str) {
             return;
         }
         call(env, act, mid);
+        clear_exc(env);
+    });
+}
+
+fn call_void_bool(method: &str, arg: bool) {
+    let Ok(m) = CString::new(method) else { return };
+    let sig = c"(Z)V";
+    let _ = with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallVoidMethod) else {
+            return;
+        };
+        let mid = get_mid(env, cls, m.as_ptr(), sig.as_ptr());
+        if mid.is_null() || clear_exc(env) {
+            return;
+        }
+        call(env, act, mid, jni_sys::jint::from(arg));
         clear_exc(env);
     });
 }
@@ -499,6 +553,10 @@ pub fn hide_keyboard() {
 
 pub fn reset_ime_composition() {
     call_void("resetImeComposition");
+}
+
+pub fn set_keyboard_autocorrect(enabled: bool) {
+    call_void_bool("setKeyboardAutocorrect", enabled);
 }
 
 /// Engages or releases Android API 26+ hardware pointer capture on `RustudioActivity`.
@@ -823,4 +881,60 @@ pub fn install_apk(apk_path: &std::path::Path) -> Result<(), String> {
         Some(other) => Err(other.to_string()),
         None => Err("Android installer bridge unavailable".into()),
     }
+}
+
+/// Calls a `String -> String` method on `RustudioActivity`.
+fn call_string_with_string(method: &str, arg: &str) -> Option<String> {
+    let Ok(m) = CString::new(method) else {
+        return None;
+    };
+    with_activity(|env, act, cls| unsafe {
+        let (Some(get_mid), Some(call)) = ((**env).GetMethodID, (**env).CallObjectMethod) else {
+            return None;
+        };
+        let mid = get_mid(
+            env,
+            cls,
+            m.as_ptr(),
+            c"(Ljava/lang/String;)Ljava/lang/String;".as_ptr(),
+        );
+        if mid.is_null() || clear_exc(env) {
+            return None;
+        }
+        let ja = new_jstring(env, arg);
+        let out = if !ja.is_null() {
+            let obj = call(env, act, mid, ja);
+            if clear_exc(env) {
+                None
+            } else {
+                take_jstring(env, obj as jstring)
+            }
+        } else {
+            None
+        };
+        delete_local_ref(env, ja);
+        out
+    })
+    .flatten()
+}
+
+/// Opens an exposed Rustudio folder or file in Android's Files app via
+/// `RustudioDocumentsProvider`.
+pub fn open_path(path: &std::path::Path) -> Result<(), String> {
+    let Some(path_str) = path.to_str() else {
+        return Err("invalid path".into());
+    };
+    match call_string_with_string("openLocalPath", path_str).as_deref() {
+        Some("OK") => Ok(()),
+        Some(s) if s.starts_with("ERR:") => Err(s[4..].to_string()),
+        Some(other) => Err(other.to_string()),
+        None => Err("Android file manager bridge unavailable".into()),
+    }
+}
+
+/// Copies a saved PNG screenshot into Android's shared `Pictures/Rustudio`
+/// gallery via `MediaStore` (API 29+). Returns the gallery path when published.
+pub fn save_screenshot_to_gallery(path: &std::path::Path) -> Option<String> {
+    let path_str = path.to_str()?;
+    call_string_with_string("saveScreenshotToGallery", path_str)
 }

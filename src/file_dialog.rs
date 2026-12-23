@@ -21,6 +21,8 @@ pub enum Purpose {
     OpenPlace,
     OpenFolder,
     SaveAs,
+    #[cfg(not(target_arch = "wasm32"))]
+    SaveScript { document: u64, script: Ref },
     InsertModel,
     #[cfg(target_os = "android")]
     AndroidStorageImport { document: u64 },
@@ -58,6 +60,8 @@ pub enum Purpose {
     GameSettingsThumbnail,
     /// AI Assistant > Attach photo(s) or text/code file(s) to the prompt.
     AssistantAttach,
+    /// AI Generator > Attach a reference image for 3D Mesh / Procedural / Texture generation.
+    GeneratorImage,
 }
 
 pub enum Kind {
@@ -117,6 +121,15 @@ impl Dialogs {
     /// Returns true if a single-file dialog is currently pending for `purpose`.
     pub fn pending_is(&self, purpose: &Purpose) -> bool {
         self.pending.as_ref().is_some_and(|(p, _)| p == purpose)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_for_test(
+        &mut self,
+        purpose: Purpose,
+        rx: Receiver<Option<PathBuf>>,
+    ) {
+        self.pending = Some((purpose, rx));
     }
 
     /// Opens `dialog`; false (and nothing happens) while another is open.

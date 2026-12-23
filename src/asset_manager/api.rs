@@ -1,11 +1,20 @@
 //! Web API helpers for the Asset Manager: universe places, user/group
 //! inventories and creations, single-asset lookup, and file upload.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 
+use rustc_hash::FxHashSet;
 use rustudio_account::cloud::{AssetUploadRequest, CloudApi, CloudPlace, Endpoints, UploadedAsset};
 use rustudio_account::session::Session;
+
+#[cfg(not(target_arch = "wasm32"))]
+const INVENTORY_CONCURRENCY: usize = 4;
 
 use super::{AssetEntry, AssetKind, ImportItem, ImportStatus};
 #[cfg(not(target_arch = "wasm32"))]
@@ -73,39 +82,81 @@ pub async fn rename_place_async(session: &Session, place_id: u64, name: &str) ->
 }
 
 /// Fetches the first page of a user's or group's creations + inventory across
-/// the core Asset Manager asset kinds.
+/// the core Asset Manager asset kinds in parallel (up to 4 concurrent requests).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn fetch_inventory_first_page(
     h: &dyn Http,
     group_id: Option<u64>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursors = HashMap::new();
-    let mut first_err: Option<Failure> = None;
-
+    let mut tasks = Vec::new();
     for &kind in &AssetKind::INVENTORY_KINDS {
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
         for is_creation in [true, false] {
-            if cancel() {
-                return (items, cursors, Some(Failure::Cancelled));
-            }
-            let source = if is_creation {
-                Source::Creations { group: group_id }
-            } else {
-                Source::Inventory { group: group_id }
-            };
-            let req = ListReq {
-                source,
-                kind: tb_kind,
-                query: String::new(),
-                category_path: None,
-                sub_type: None,
-                filters: Filters::default(),
-            };
-            match tb_api::fetch_page(h, &req, None, cancel) {
-                Ok(page) => {
+            tasks.push((tasks.len(), kind, tb_kind, is_creation));
+        }
+    }
+    let total = tasks.len();
+    let queue = Mutex::new(VecDeque::from(tasks));
+    let results: Mutex<Vec<Option<Result<crate::toolbox::model::Page, Failure>>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let signed_out = AtomicBool::new(false);
+    let workers = INVENTORY_CONCURRENCY.min(total.max(1));
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            let queue = &queue;
+            let results = &results;
+            let signed_out = &signed_out;
+            s.spawn(move || {
+                let stop = || cancel.load(Ordering::Relaxed) || signed_out.load(Ordering::Relaxed);
+                loop {
+                    if stop() {
+                        break;
+                    }
+                    let task = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((slot, _kind, tb_kind, is_creation)) = task else { break };
+                    let source = if is_creation {
+                        Source::Creations { group: group_id }
+                    } else {
+                        Source::Inventory { group: group_id }
+                    };
+                    let req = ListReq {
+                        source,
+                        kind: tb_kind,
+                        query: String::new(),
+                        category_path: None,
+                        sub_type: None,
+                        filters: Filters::default(),
+                    };
+                    let res = tb_api::fetch_page(h, &req, None, &stop);
+                    if matches!(res, Err(Failure::SignedOut)) {
+                        signed_out.store(true, Ordering::Relaxed);
+                    }
+                    if let Ok(mut guard) = results.lock() {
+                        guard[slot] = Some(res);
+                    }
+                }
+            });
+        }
+    });
+
+    let mut items = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut cursors = HashMap::new();
+    let mut first_err: Option<Failure> = None;
+
+    let mut slot = 0usize;
+    let mut settled = results.into_inner().unwrap_or_default();
+    for &kind in &AssetKind::INVENTORY_KINDS {
+        if kind.to_toolbox_kind().is_none() {
+            continue;
+        }
+        for is_creation in [true, false] {
+            let res = settled.get_mut(slot).and_then(Option::take);
+            slot += 1;
+            match res {
+                Some(Ok(page)) => {
                     cursors.insert((kind, is_creation), page.next);
                     for a in &page.assets {
                         if seen.insert(a.id) {
@@ -113,17 +164,31 @@ pub fn fetch_inventory_first_page(
                         }
                     }
                 }
-                Err(Failure::SignedOut) => return (items, cursors, Some(Failure::SignedOut)),
-                Err(Failure::Cancelled) => return (items, cursors, Some(Failure::Cancelled)),
-                Err(e) => {
+                Some(Err(Failure::SignedOut)) => return (items, cursors, Some(Failure::SignedOut)),
+                Some(Err(Failure::Cancelled)) => {
+                    if signed_out.load(Ordering::Relaxed) {
+                        return (items, cursors, Some(Failure::SignedOut));
+                    }
+                    if cancel.load(Ordering::Relaxed) {
+                        return (items, cursors, Some(Failure::Cancelled));
+                    }
+                }
+                Some(Err(e)) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
                 }
+                None => {}
             }
         }
     }
 
+    if signed_out.load(Ordering::Relaxed) {
+        return (items, cursors, Some(Failure::SignedOut));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return (items, cursors, Some(Failure::Cancelled));
+    }
     let err = if items.is_empty() { first_err } else { None };
     (items, cursors, err)
 }
@@ -137,7 +202,7 @@ pub async fn fetch_inventory_first_page_async(
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
     use std::sync::atomic::Ordering;
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut cursors = HashMap::new();
     let mut first_err: Option<Failure> = None;
 
@@ -190,33 +255,64 @@ pub fn fetch_inventory_next_page(
     h: &dyn Http,
     group_id: Option<u64>,
     prev_cursors: &HashMap<(AssetKind, bool), Option<String>>,
-    cancel: &dyn Fn() -> bool,
+    cancel: &AtomicBool,
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
-    let mut items = Vec::new();
-    let mut seen = HashSet::new();
-    let mut next_cursors = prev_cursors.clone();
-    let mut first_err = None;
-
+    let mut tasks = Vec::new();
     for (&(kind, is_creation), cursor) in prev_cursors {
         let Some(cur) = cursor.as_deref() else { continue };
         let Some(tb_kind) = kind.to_toolbox_kind() else { continue };
-        if cancel() {
-            return (items, next_cursors, Some(Failure::Cancelled));
-        }
-        let source = if is_creation {
-            Source::Creations { group: group_id }
-        } else {
-            Source::Inventory { group: group_id }
-        };
-        let req = ListReq {
-            source,
-            kind: tb_kind,
-            query: String::new(),
-            category_path: None,
-            sub_type: None,
-            filters: Filters::default(),
-        };
-        match tb_api::fetch_page(h, &req, Some(cur), cancel) {
+        tasks.push((tasks.len(), kind, tb_kind, is_creation, cur.to_string()));
+    }
+    let total = tasks.len();
+    let queue = Mutex::new(VecDeque::from(tasks));
+    let results: Mutex<Vec<Option<(AssetKind, bool, Result<crate::toolbox::model::Page, Failure>)>>> =
+        Mutex::new((0..total).map(|_| None).collect());
+    let workers = INVENTORY_CONCURRENCY.min(total.max(1));
+
+    if total > 0 {
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let queue = &queue;
+                let results = &results;
+                s.spawn(move || {
+                    let stop = || cancel.load(Ordering::Relaxed);
+                    loop {
+                        if stop() {
+                            break;
+                        }
+                        let task = queue.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some((slot, kind, tb_kind, is_creation, cur)) = task else { break };
+                        let source = if is_creation {
+                            Source::Creations { group: group_id }
+                        } else {
+                            Source::Inventory { group: group_id }
+                        };
+                        let req = ListReq {
+                            source,
+                            kind: tb_kind,
+                            query: String::new(),
+                            category_path: None,
+                            sub_type: None,
+                            filters: Filters::default(),
+                        };
+                        let res = tb_api::fetch_page(h, &req, Some(&cur), &stop);
+                        if let Ok(mut guard) = results.lock() {
+                            guard[slot] = Some((kind, is_creation, res));
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let mut items = Vec::new();
+    let mut seen = FxHashSet::default();
+    let mut next_cursors = prev_cursors.clone();
+    let mut first_err = None;
+
+    for entry in results.into_inner().unwrap_or_default().into_iter().flatten() {
+        let (kind, is_creation, res) = entry;
+        match res {
             Ok(page) => {
                 next_cursors.insert((kind, is_creation), page.next);
                 for a in &page.assets {
@@ -225,6 +321,7 @@ pub fn fetch_inventory_next_page(
                     }
                 }
             }
+            Err(Failure::Cancelled) => return (items, next_cursors, Some(Failure::Cancelled)),
             Err(e) => {
                 next_cursors.insert((kind, is_creation), None);
                 if first_err.is_none() {
@@ -234,6 +331,9 @@ pub fn fetch_inventory_next_page(
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return (items, next_cursors, Some(Failure::Cancelled));
+    }
     let err = if items.is_empty() { first_err } else { None };
     (items, next_cursors, err)
 }
@@ -248,7 +348,7 @@ pub async fn fetch_inventory_next_page_async(
 ) -> (Vec<AssetEntry>, HashMap<(AssetKind, bool), Option<String>>, Option<Failure>) {
     use std::sync::atomic::Ordering;
     let mut items = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut next_cursors = prev_cursors.clone();
     let mut first_err = None;
 
@@ -394,6 +494,8 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
     use rbx_dom_weak::types::Variant;
     let mut ids = Vec::new();
     let mut packs = Vec::new();
+    let mut seen_ids = FxHashSet::default();
+    let mut seen_packs = FxHashSet::default();
     for inst in dom.descendants() {
         for (k, v) in &inst.properties {
             let uri = match v {
@@ -405,11 +507,11 @@ pub fn extract_dom_asset_ids(dom: &rbx_dom_weak::WeakDom) -> (Vec<u64>, Vec<u64>
             let Some(uri) = uri else { continue };
             let Some(a) = rustudio_core::assets::asset_ref(uri) else { continue };
             if a.id != 0 {
-                if !ids.contains(&a.id) {
+                if seen_ids.insert(a.id) {
                     ids.push(a.id);
                 }
                 if matches!(k.as_str(), "TexturePack" | "TexturePackContent")
-                    && !packs.contains(&a.id)
+                    && seen_packs.insert(a.id)
                 {
                     packs.push(a.id);
                 }
@@ -514,4 +616,28 @@ pub async fn upload_import_item_ex_async(
     })
     .await
     .map_err(|e| e.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbx_dom_weak::{types::ContentId, InstanceBuilder, WeakDom};
+
+    #[test]
+    fn extract_dom_asset_ids_deduplicates_linearly() {
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        for i in 0..20_000 {
+            let id = (i % 500) + 1;
+            let mut b = InstanceBuilder::new("SurfaceAppearance")
+                .with_property("ColorMap", ContentId::from(format!("rbxassetid://{id}")));
+            if i % 10 == 0 {
+                b = b.with_property("TexturePack", ContentId::from(format!("rbxassetid://{}", 100_000 + ((i / 10) % 50))));
+            }
+            dom.insert(root, b);
+        }
+        let (ids, packs) = extract_dom_asset_ids(&dom);
+        assert_eq!(ids.len(), 550);
+        assert_eq!(packs.len(), 50);
+    }
 }

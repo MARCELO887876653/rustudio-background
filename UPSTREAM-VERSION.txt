@@ -1,9 +1,6 @@
 Upstream repository: https://github.com/rustudio-org/rustudio
-Upstream release: v0.11.2
-Upstream commit: bf65533fee50b2aa4f6a172b92237b16b1100588
-Previous upstream release: v0.11.1
-Previous upstream commit: 4bdf6d21be877aee411adc5fcb5c9e8f5bab42a5
-Three-way base tree: 50d6993a48ffbe00e9e66872ccf9d4612cdff030
-Android build number: 15
-Android versionCode: 1102015
-Project migration: V33 background MCP and Android import features retained
+Upstream release: v0.11.4
+Upstream commit: db1f50fe04122b291e009fc3f898bcf535b52cac
+Previous recorded upstream: bf65533fee50b2aa4f6a172b92237b16b1100588
+V38 source: 6f33aa14d0f8fef02b6f79a1759938e1ef18f445
+Android custom versionCode: 1104020

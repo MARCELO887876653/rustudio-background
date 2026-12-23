@@ -13,7 +13,7 @@
 //!  2 every manifold point with sep < −margin (margin 0.0: STEP §1.2a, Studio)
 //!    takes the inactive connector with its feature pair;
 //!  3 an unmatched point: with 8 connectors already, the first inactive one or
-//!    connector 7, kept impulses NOT reset; else a new connector (ctor Studio:
+//!  connector 7, kept impulses NOT reset; else a new connector (constructor:
 //!    kept impulses zero, s = 1.0);
 //!  4 slot 9: a connector still inactive is removed from the solver and deleted.
 //! So a connector lives while its feature pair penetrates, and its kept impulses
@@ -418,7 +418,7 @@ fn collider_phys(
 
 /// μ and e of a pair (CONTACT §3, mix Studio): each the weighted mean,
 /// friction with FrictionWeight, elasticity with ElasticityWeight, 0 when the
-/// weights sum to ≤ 1e-6 (.rdata Studio). f32.
+/// weights sum to ≤ 1e-6 . f32.
 pub fn mix(c1: &rp::Collider, c2: &rp::Collider) -> (f32, f32) {
     let ((fw1, ew1), (fw2, ew2)) = (weights_of(c1), weights_of(c2));
     let wf = fw1 + fw2;
@@ -954,7 +954,7 @@ impl ContactStore {
                 }
                 c
             } else {
-                // A new connector (Studio + ctor Studio): zero kept impulses,
+                // A new connector (Studio + constructor): zero kept impulses,
                 // key conn = 0 until it is registered (below).
                 st.conns[n] = Conn::default();
                 st.n += 1;
@@ -1221,6 +1221,28 @@ impl ContactStore {
     pub fn external_touching(&self) -> usize {
         self.slots.iter().filter(|m| m.stamp != 0 && m.external && m.touching).count()
     }
+
+    /// Whether collider pair `(c1, c2)` already has an active touching manifold
+    /// this tick (including external pairs that bypass parry manifolds).
+    pub fn has_active_pair(&self, c1: rp::ColliderHandle, c2: rp::ColliderHandle) -> bool {
+        let (i1, i2) = (cidx(c1), cidx(c2));
+        for key in [
+            ManifoldKey { c1: i1, c2: i2, sub1: 0, sub2: 0 },
+            ManifoldKey { c1: i2, c2: i1, sub1: 0, sub2: 0 },
+        ] {
+            if let Some(&slot) = self.map.get(&key) {
+                let st = &self.slots[slot as usize];
+                if st.touching
+                    && st.list_tick == self.tick
+                    && ((st.col1 == Some(c1) && st.col2 == Some(c2))
+                        || (st.col1 == Some(c2) && st.col2 == Some(c1)))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The order new connectors of one manifold update are created in (their keys).
@@ -1338,7 +1360,7 @@ pub const T8C: [f32; 6] = [0.05, 0.01, 1.9, 1.0, 1e-4, 0.2];
 /// DUAL §5.4 step 5, DUALROWS §4): `lam[r]` = the row's (λ_v, λ_p) after the
 /// solve, `s_in[r]` = the row's ω pair the solve used, `h_b` = the batch's L·h.
 pub fn write_back_contact(c: &mut Conn, lam: &[[f64; 2]; 3], s_in: &[[f32; 2]; 3], h_b: f32) {
-    // 1: impulse → force, (1.0 / (f64)h)·λ (.rdata Studio = 1.0).
+    // 1: impulse → force, (1.0 / (f64)h)·λ .
     let inv = 1.0 / h_b as f64;
     for r in 0..3 {
         let b = &mut c.kept[r];
@@ -1359,7 +1381,7 @@ pub fn write_back_contact(c: &mut Conn, lam: &[[f64; 2]; 3], s_in: &[[f32; 2]; 3
         b.s_p = adapt_f(s_in[r][1], rp, &T8C);
         b.lv = dv;
         b.lp = dp;
-        // 4: history (v), 5: age weights (.rdata Studio = 0.1), 6: history (p).
+        // 4: history (v), 5: age weights , 6: history (p).
         let d = (b.lv as f32) - b.prev_v;
         b.prev_v = b.lv as f32;
         let dd = d - b.d_v;

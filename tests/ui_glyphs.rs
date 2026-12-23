@@ -34,6 +34,10 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                     if ch == '🦀' && path.ends_with("bee_animate/tests.rs") {
                         continue;
                     }
+                    // Vim tests use multibyte script and clipboard text, not UI labels.
+                    if matches!(ch, '日' | '外') && path.ends_with("addons/host.rs") {
+                        continue;
+                    }
                     if matches!(
                         (file, ch),
                         // Unicode transport/segmentation test data.
@@ -48,6 +52,8 @@ fn collect(tokens: TokenStream, path: &Path, glyphs: &mut BTreeMap<char, BTreeSe
                             | ("script_editor.rs", '\u{200b}')
                         // DateTime ja-jp locale data (runtime script output, not editor UI text).
                             | ("ltypes.rs", '\u{4E00}'..='\u{9FFF}')
+                        // Roblox's breakable-space class in GUI text truncation (a character test, never drawn).
+                            | ("gui_walk.rs", '\u{3000}')
                     ) || (path.ends_with(Path::new("mcp").join("mod.rs"))
                         && matches!(ch, '\u{0E00}'..='\u{0E7F}'))
                     {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Package a clean, copyright-free `rustudio-web.tar.gz` release archive from `dist/`.
-#
+
 # Usage:
 #   tools/web/package.sh [dist-dir] [output-tar-gz]
 set -euo pipefail

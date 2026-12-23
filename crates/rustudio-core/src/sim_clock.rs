@@ -56,7 +56,12 @@ pub fn on() -> bool {
 }
 
 pub fn dt() -> Option<f32> {
-    on().then(|| FIXED.get().unwrap().dt as f32)
+    dt_f64().map(|dt| dt as f32)
+}
+
+/// Exact fixed frame duration in seconds (`--fixed-dt`), when active.
+pub fn dt_f64() -> Option<f64> {
+    on().then(|| FIXED.get().unwrap().dt)
 }
 /// One frame's step of simulated time (no-op on the wall clock).
 pub fn advance() {

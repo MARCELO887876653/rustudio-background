@@ -199,7 +199,7 @@ impl Planner {
 /// Studio's per-frame light update budget at quality `level` (1..=21):
 /// FInt RenderLocalLightUpdatesMin 2 to Max 8, linear in level / 21
 /// [verified: FrameRateManager::getShadowMapUpdatesPerFrame_INTERNAL;
-/// the flag defaults are in assets/engine-flag-defaults.json].
+/// the flag defaults are in crates/rustudio-core/src/engine_flags.rs].
 pub fn updates_per_frame(level: u8) -> usize {
     use rustudio_core::mech::{LSHADOW_UPDATES_MAX, LSHADOW_UPDATES_MIN};
     let lo = LSHADOW_UPDATES_MIN.min(8);

@@ -1,6 +1,6 @@
 //! The legacy solver (`RUSTUDIO_SOLVER=studio`): what Studio 0.747 runs while
 //! `workspace.NextGenerationPhysicsSolver` = Default. Every island goes to
-//! "Solve Batch" Studio (0.744 addresses): rows from connector vtbl[10]
+//! "Solve Batch" Studio: rows from connector dispatch
 //! (contacts Studio: rows.rs `contact_rows_dual`; joints: JOINT, slot 10),
 //! two lanes per row solved side by side in f64 (velocity v, position p),
 //! projected Gauss–Seidel over the PGS rows and one sparse-LDL correction of the
@@ -23,7 +23,7 @@ use super::rows::DualRow;
 /// Position-lane mass exponent (DUAL §0.5, cfg).
 pub(super) const POSITION_MASS_EXPONENT: f32 = 0.3;
 
-/// The per-batch config (cfg = batch; ctor Studio, rescaled for the
+/// The per-batch config (cfg = batch; constructor, rescaled for the
 /// batch's level by Studio). Fields used by the legacy path, with source.
 #[derive(Debug, Clone, Copy)]
 pub struct LevelCfg {
@@ -31,7 +31,7 @@ pub struct LevelCfg {
     pub level: u8,
     pub dt: f32,
     /// cfg+0 = 20 + round(L−1)·min(SimAdaptiveExtraIterations (live 6), 20)
-    /// (DUAL §3.6, Studio; base = .data int Studio = 20).
+    /// (DUAL §3.6, Studio; base = default 20).
     pub sweeps: u32,
     /// cfg+4 = cfg+0 − 2.
     pub sweeps_pre: u32,
@@ -41,7 +41,7 @@ pub struct LevelCfg {
     pub slop_max: f32,
     pub slop_min: f32,
     pub slop_spin: f32,
-    /// cfg = 1 − powf(0.3, 240·dt) (Studio; .rdata Studio).
+    /// cfg = 1 − powf(0.3, 240·dt) (Studio; ).
     pub depen: f32,
     /// cfg slip range top 20, slide/stick switch 1.0.
     pub slip_top: f32,
@@ -74,7 +74,7 @@ pub struct LevelCfg {
 impl LevelCfg {
     pub fn new(level: u8, h: f32, gravity: f32) -> Self {
         let dt = level as f32 * h;
-        // Studio: x = dt × 240 (.rdata Studio), cfg = 1 − powf(0.3, x).
+        // Studio: x = dt × 240 , cfg = 1 − powf(0.3, x).
         let x = dt * 240.0;
         let extra = 6u32.min(20); // FInt SimAdaptiveExtraIterations, live 6 (DUAL §7)
         let sweeps = 20 + ((x - 1.0).round().max(0.0) as u32) * extra;
@@ -133,7 +133,7 @@ pub struct MassRec {
     pub iw_p: Mat3,
 }
 
-/// Connector types (DUAL §2.1: conn.vtbl[1]): 0 ordinary joints, 1 / 2
+/// Connector types (DUAL §2.1: connector dispatch): 0 ordinary joints, 1 / 2
 /// double / triple-axis velocity constraints, 3 Levitation, 4 contacts.
 pub mod ctype {
     pub const JOINT: u8 = 0;

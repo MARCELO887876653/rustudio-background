@@ -154,7 +154,7 @@
     "rustudio_env": {
       "RUSTUDIO_MATPACKS": "0"
     },
-    "why_rustudio_env": "the offline Studio's Studio draws terrain without textures (it asks for each pack as a KTX2 transcode it can't get; docs/MECHANICS.md round 21), so rustudio is compared without packs too"
+    "why_rustudio_env": "the offline Studio's Studio draws terrain without textures (it asks for each pack as a KTX2 transcode it can't get), so rustudio is compared without packs too"
   },
   "terrain-probe": {
     "path": "corpus/terrain.rbxlx",
@@ -789,7 +789,7 @@
   "place-b-dome": {
     "path": "~/rustudio/places/Place B Newer.rbxl",
     "calibration": true,
-    "about": "round 26: Place B Newer's HallowsvilleSky dome (a 2048-stud sphere MeshPart with a SurfaceAppearance, which Studio draws plain Color: SurfaceAppearance.Color white or the SurfaceAppearance removed changed nothing) from the N5 spot (place_b_dome.luau): as saved, then shrunk to 300 studs 500 studs ahead, 1200, 2048; plain orange at every size: Studio can't fetch the SurfaceAppearance's TexturePack offline (docs/MECHANICS.md round 26); not in the default pass",
+    "about": "round 26: Place B Newer's HallowsvilleSky dome (a 2048-stud sphere MeshPart with a SurfaceAppearance, which Studio draws plain Color: SurfaceAppearance.Color white or the SurfaceAppearance removed changed nothing) from the N5 spot (place_b_dome.luau): as saved, then shrunk to 300 studs 500 studs ahead, 1200, 2048; plain orange at every size: Studio can't fetch the SurfaceAppearance's TexturePack offline ; not in the default pass",
     "times": [
       17,
       33,

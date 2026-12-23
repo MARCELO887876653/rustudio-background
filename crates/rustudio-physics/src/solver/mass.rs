@@ -1,5 +1,5 @@
 //! Part mass properties as Studio computes them (STEP §5b [L2]): volume, centre of mass and
-//! inertia tensor per shape from the unit table Studio, scaled to the part's size by
+//! inertia tensor per shape from the unit table, scaled to the part's size by
 //! Studio, times the density. f32 throughout, in the
 //! binary's order. Meshes / unions (Studio, their physics geometry) are not here.
 
@@ -66,7 +66,7 @@ fn unit(shape: u8) -> (f32, [f32; 3], [f32; 9]) {
 /// Studio (volume, centroid, unit-density inertia) and Studio's single-part
 /// case (mass = density·V, I = density·I).
 pub fn part(shape: u8, size: Vec3, density: f32) -> PartMass {
-    // each axis: 0.05 < s ? s : 0.05 (.rdata Studio..)
+    // each axis: 0.05 < s ? s : 0.05
     let cl = |s: f32| if 0.05 < s { s } else { 0.05 };
     let (sx, sy, sz) = (cl(size.x), cl(size.y), cl(size.z));
     let (v, c, i) = unit(shape);
@@ -98,7 +98,7 @@ pub fn part(shape: u8, size: Vec3, density: f32) -> PartMass {
 pub(crate) fn scale(v: f32, c: [f32; 3], i: [f32; 9], s: [f32; 3]) -> (f32, [f32; 3], [f32; 9]) {
     let [sx, sy, sz] = s;
     let vol = (sx * sy) * sz;
-    let h = 0.5f32; // .rdata Studio
+    let h = 0.5f32;
     let tr = (i[4] * h + i[0] * h) + i[8] * h;
     let qx = ((tr - i[0]) * sx) * sx;
     let qy = ((tr - i[4]) * sy) * sy;

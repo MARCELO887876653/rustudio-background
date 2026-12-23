@@ -1,19 +1,13 @@
-//! Roblox's Humanoid controller, ported literally from Studio
-//! 0.744.0.7441077 (the classic `HUMAN::` state machine; Studio's default
-//! character never uses the ControllerManager path, FFlag
-//! DebugHumanoidNewPhysicsEnabled = false). Every constant is Studio's;
-//! the measurements they were checked against are in
-//! checks/humanoid-physics/SPEC.md.
+//! Classic Humanoid physics controller state machine.
 //!
-//! Two halves, as in Studio:
-//! - per frame (`frame`, stepHumanoid Studio →
-//!   Studio): the sensors' results, the timers, the transition table,
-//!   the state's update (vtable slot 7) and the targets;
-//! - per 240 Hz world step (`force`, vtable slot 5): the force and torque on
-//!   the root assembly and the reaction on the floor's assembly.
+//! Two halves:
+//! - per frame (`frame`): sensors, timers, state transitions, state updates,
+//!   and velocity/orientation targets;
+//! - per 240 Hz world step (`force`): the force and torque on the root
+//!   assembly and the reaction on the floor's assembly.
 //!
 //! The character body itself is an ordinary dynamic rapier body (physics.rs
-//! `HumBody`); this module only does Studio's arithmetic on what it is given.
+//! `HumBody`); this module computes the controller forces on what it is given.
 
 use glam::{Mat3, Vec3};
 
@@ -21,106 +15,106 @@ use rustudio_core::body::State;
 
 // ---------------------------------------------------------------- constants
 
-/// RunningBase velocity gain, 1/s: Studio returns .rdata Studio.
+/// RunningBase velocity gain, 1/s: Studio returns .
 pub const VEL_GAIN: f32 = 150.0;
-/// Yaw servo gain, 1/s: .rdata Studio (also the /100 of the floor force %).
+/// Yaw servo gain, 1/s: (also the /100 of the floor force %).
 pub const YAW_GAIN: f32 = 100.0;
-/// Altitude PD gains: .rdata Studio.
+/// Altitude PD gains: .
 pub const PD_P: f32 = 3000.0;
 pub const PD_D: f32 = 110.0;
-/// The PD error's lower clamp, × the full hip: .rdata Studio.
+/// The PD error's lower clamp, × the full hip: .
 pub const PD_LOW_HIP: f32 = 0.1;
-/// FInt MaxAltitudePDHipHeightPercent (.data Studio; live 100).
+/// FInt MaxAltitudePDHipHeightPercent .
 pub const PD_HIGH_PCT: f32 = 100.0;
-/// FInt NewPDAltitudeWeakPushFinalDepressPercent (.data Studio; live 5).
+/// FInt NewPDAltitudeWeakPushFinalDepressPercent .
 pub const PD_WEAK_PUSH_PCT: f32 = 5.0;
-/// FInt NewPDAltitudeNoForceZonePercent (.data Studio; live 1).
+/// FInt NewPDAltitudeNoForceZonePercent .
 pub const PD_NO_FORCE_PCT: f32 = 1.0;
-/// Percent → fraction: .rdata Studio (0.01).
+/// Percent → fraction: (0.01).
 pub const PCT: f32 = 0.01;
-/// The PD force clamps scale with mass / 14.5 (.rdata Studio).
+/// The PD force clamps scale with mass / 14.5 .
 pub const PD_REF_MASS: f32 = 14.5;
-pub const PD_SOLID_MIN: f32 = -1.0e7; // .rdata Studio
-pub const PD_SOLID_MAX: f32 = 1.0e9; // .rdata Studio
-pub const PD_SOFT_MIN: f32 = -1.0e5; // .rdata Studio
-pub const PD_SOFT_MAX: f32 = 1.0e7; // .rdata Studio
-/// Acceleration ceiling (.data Studio = 1e6) and floor (.data Studio = 0).
+pub const PD_SOLID_MIN: f32 = -1.0e7;
+pub const PD_SOLID_MAX: f32 = 1.0e9;
+pub const PD_SOFT_MIN: f32 = -1.0e5;
+pub const PD_SOFT_MAX: f32 = 1.0e7;
+/// Acceleration ceiling (.data default 1e6) and floor (.data default 0).
 pub const ACCEL_MAX: f32 = 1.0e6;
 pub const ACCEL_Y_MIN: f32 = 0.0;
-/// Horizontal acceleration without a floor: .rdata Studio.
+/// Horizontal acceleration without a floor: .
 pub const AIR_ACCEL: f32 = 143.0;
-/// H ≠ 1 multiplies by this: .rdata Studio.
+/// H ≠ 1 multiplies by this: .
 pub const ACCEL_SCALE_MULT: f32 = 12.0;
-/// The friction limit's gravity, a constant (.data Studio), not Workspace.Gravity.
+/// The friction limit's gravity, a constant , not Workspace.Gravity.
 pub const FRICTION_G: f32 = 196.2;
-/// Epsilon of most tests: .rdata Studio.
+/// Epsilon of most tests: .
 pub const EPS: f32 = 1.0e-6;
 /// Floor force applied to the floor, %: FInt SolidFloorPercentForceApplication
-/// (.data Studio, 100) / NonSolidFloorPercentForceApplication (Studio, 10).
+///  / NonSolidFloorPercentForceApplication (Studio, 10).
 pub const FLOOR_PCT_SOLID: f32 = 100.0;
 pub const FLOOR_PCT_SOFT: f32 = 10.0;
 /// A movable floor is "solid" from this × the character's mass: FInt
-/// SolidFloorMassMultTenth (.data Studio, 50) / 10 (.rdata Studio).
+/// SolidFloorMassMultTenth / 10 .
 pub const SOLID_FLOOR_MASS_MULT: f32 = 5.0;
-/// Yaw servo prediction clamp (.rdata Studio):
+/// Yaw servo prediction clamp :
 /// only the substep prediction reads it; the torque uses the raw value.
 pub const YAW_ALPHA_MAX: f32 = 5000.0;
-/// Freefall yaw clamp (.rdata Studio).
+/// Freefall yaw clamp .
 pub const AIR_YAW_ALPHA_MAX: f32 = 160_000.0;
-/// Balancing: Balancing ctor Studio P 7000 / D 100 (Running, Climbing,
-/// GettingUp inherit it), Landed ctor Studio 7500 / 50, Freefall ctor
+/// Balancing: Balancing constructor P 7000 / D 100 (Running, Climbing,
+/// GettingUp inherit it), Landed constructor 7500 / 50, Freefall ctor
 /// Studio P 5000.
 pub const BAL_P: f32 = 7000.0;
 pub const BAL_D: f32 = 100.0;
 pub const BAL_P_LANDED: f32 = 7500.0;
 pub const BAL_D_LANDED: f32 = 50.0;
 pub const BAL_P_FREEFALL: f32 = 5000.0;
-/// Studio: below this |ω| (.rdata Studio) and upside down (up.y <
-/// −0.9, .rdata Studio) the axis is −0.25 × X (.rdata Studio).
+/// Studio: below this |ω| and upside down (up.y <
+/// −0.9, ) the axis is −0.25 × X .
 pub const BAL_W_MIN: f32 = 0.01;
 pub const BAL_UPSIDE_DOWN: f32 = -0.9;
 pub const BAL_FLIP_AXIS: f32 = 0.25;
-/// Balancing's angular acceleration cap: .rdata Studio.
+/// Balancing's angular acceleration cap: .
 pub const BAL_ALPHA_MAX: f32 = 4000.0;
-/// Turn-rate target gain: 8 × the heading error (.rdata Studio).
+/// Turn-rate target gain: 8 × the heading error .
 pub const TURN_GAIN: f32 = 8.0;
-/// CameraRelative's rate: H × 8 × 0.5 (.rdata Studio).
+/// CameraRelative's rate: H × 8 × 0.5 .
 pub const HALF: f32 = 0.5;
 /// Freefall carries the floor's velocity, decaying 1 − dt × 0.05 / 0.0333 a
-/// frame (.rdata Studio).
+/// frame .
 pub const CARRY_DECAY: f32 = 0.05;
 pub const CARRY_DECAY_DT: f32 = 0.033_333_335;
-/// Freefall's air yaw target needs |vAir|² over this (.rdata Studio).
+/// Freefall's air yaw target needs |vAir|² over this .
 pub const AIR_YAW_MIN_SQ: f32 = 0.01;
 /// Running's altitude nudge: (target − y) × 0.8, clamped to
-/// ±0.1, used when over 0.05 (.rdata Studio).
+/// ±0.1, used when over 0.05 .
 pub const NUDGE_GAIN: f32 = 0.8;
 pub const NUDGE_MAX: f32 = 0.1;
 pub const NUDGE_MIN: f32 = 0.05;
-/// Climbing: speed × 0.7 (.rdata Studio), under 0.1
+/// Climbing: speed × 0.7 , under 0.1
 /// creep 0.01, down when the move faces away by
 /// more than −0.2.
 pub const CLIMB_SPEED: f32 = 0.7;
 pub const CLIMB_MIN: f32 = 0.1;
 pub const CLIMB_CREEP: f32 = 0.01;
 pub const CLIMB_DOWN_DOT: f32 = -0.2;
-/// Slide direction ignored when nearly vertical: .rdata Studio.
+/// Slide direction ignored when nearly vertical: .
 pub const SLIDE_Y_MAX: f32 = 0.999_998_99;
-/// Unit-length window that skips normalising (.rdata Studio)
-/// and the zero guard (.rdata Studio).
+/// Unit-length window that skips normalising
+/// and the zero guard .
 pub const UNIT_LO: f32 = 0.999_99;
 pub const UNIT_HI: f32 = 1.000_01;
 pub const LEN_MIN: f32 = 1.0e-7;
-/// Event 12 (no floor for this long): .rdata Studio.
+/// Event 12 (no floor for this long): .
 pub const NO_FLOOR_S: f32 = 0.125;
-/// Jump refused after this long without a floor (event 2): .rdata Studio.
+/// Jump refused after this long without a floor (event 2): .
 pub const COYOTE_S: f32 = 0.13;
-/// Event 7 / 8: torso up.y under 0.7 / over 0.9 (.rdata Studio).
+/// Event 7 / 8: torso up.y under 0.7 / over 0.9 .
 pub const TIP_Y: f32 = 0.7;
 pub const UPRIGHT_Y: f32 = 0.9;
-/// Jumping leaves at 1.06 × GetJumpVelocity (.rdata Studio).
+/// Jumping leaves at 1.06 × GetJumpVelocity .
 pub const JUMP_FACTOR: f32 = 1.06;
-/// State timers (S): Jumping 0.5 (ctor Studio), Landed 0.05 (ctor
+/// State timers (S): Jumping 0.5 (constructor), Landed 0.05 (ctor
 /// Studio), FallingDown 3.0, Ragdoll 5.0 (FInt
 /// RagdollDefaultTimerTenthSecond 50 / 10).
 pub const JUMPING_S: f32 = 0.5;
@@ -158,7 +152,7 @@ pub const SWIM_VEL_EPS: f32 = 1.0e-5;
 /// Unstick (Studio; FInts MinimumFreefallMoveDistanceInTenths 5,
 /// MaximumFreefallMoveTimeInTenths 1, UnstickForceDecayInTenths 9,
 /// MaximumUnstickForceInGs 4, UnstickForceEpsilonInHundredths 1, live; growth
-/// 0.1 at .rdata Studio; checks/humanoid-physics/RE-OPEN-ITEMS.md §3).
+/// 0.1 at §3).
 pub const UNSTICK_MIN_FALL: f32 = 0.5;
 pub const UNSTICK_MAX_TIME: f32 = 0.1;
 pub const UNSTICK_GROWTH: f32 = 0.1;
@@ -167,7 +161,7 @@ pub const UNSTICK_DECAY: f32 = 0.9;
 pub const UNSTICK_EPS: f32 = 0.01;
 
 /// The timestep arbiter: its thresholds, live values.
-/// FInt SimTimestepMultiplierDebounceCount (.data Studio: compiled 100,
+/// FInt SimTimestepMultiplierDebounceCount (: compiled 100,
 /// live 60 in Studio 0.747): the 240 Hz ticks an assembly whose level was
 /// lowered must solve before it may rise again. The setter Studio arms
 /// the counter (assembly) when the level drops, each solve takes the
@@ -176,12 +170,12 @@ pub const UNSTICK_EPS: f32 = 0.01;
 /// at the level-1 rate (0.5444 a frame, level 2 would give 0.581) for the
 /// first 0.25 s (probe T5_sink03).
 pub const ARB_DEBOUNCE: i32 = 60;
-pub const ARB_PD_ERR: f32 = 0.2; // FInt HeightControllerHipHeightRelativeDeltaThresholdThou (.data Studio; compiled 100, live 200) / 1000 (.rdata Studio)
-pub const ARB_TURN: f32 = 17.0; // FInt TimestepArbiterHumanoidTurningVelThreshold (.data Studio; compiled 14, live 17)
-pub const ARB_LINEAR: f32 = 21.0; // FInt TimestepArbiterHumanoidLinearVelThreshold (.data Studio; compiled 17, live 21)
-pub const ARB_STD_MOI: f32 = 61.0; // FInt StandardHumanoidAssyMOIThou 61000 (.data Studio) / 1000
-pub const ARB_STD_MASS: f32 = 16.0; // FInt StandardHumanoidAssyMassThou 16000 (.data Studio) / 1000
-pub const ARB_SCALE_TOL: f32 = 1.0; // FInt HumanoidMassScaleThresholdThou / …Thou2 (.data Studio; compiled 500, live 1000) / 1000
+pub const ARB_PD_ERR: f32 = 0.2; // FInt HeightControllerHipHeightRelativeDeltaThresholdThou / 1000
+pub const ARB_TURN: f32 = 17.0; // FInt TimestepArbiterHumanoidTurningVelThreshold
+pub const ARB_LINEAR: f32 = 21.0; // FInt TimestepArbiterHumanoidLinearVelThreshold
+pub const ARB_STD_MOI: f32 = 61.0; // FInt StandardHumanoidAssyMOIThou 61000 / 1000
+pub const ARB_STD_MASS: f32 = 16.0; // FInt StandardHumanoidAssyMassThou 16000 / 1000
+pub const ARB_SCALE_TOL: f32 = 1.0; // FInt HumanoidMassScaleThresholdThou / …Thou2 / 1000
 
 /// A rotation by the vector `r` (axis × angle), as the force functions'
 /// prediction turns the orientation.
@@ -212,7 +206,7 @@ pub fn yaw_of_look(look: Vec3) -> f32 {
 /// averaged ray hits and the floor's physical facts.
 #[derive(Debug, Clone, Copy)]
 pub struct Floor {
-    /// Mean hit height (sensor), point (), normal ().
+    /// Mean hit height (sensor), point , normal .
     pub y: f32,
     pub point: Vec3,
     pub normal: Vec3,
@@ -316,7 +310,7 @@ pub struct Force {
 
 // ---------------------------------------------------------------- state
 
-/// HUMAN::HumanoidState and its subclasses' fields this port needs.
+/// Humanoid state fields used by the physics controller.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Humanoid {
     pub state: State,
@@ -327,11 +321,11 @@ pub struct Humanoid {
     pub air: f32,
     /// S: FallingDown blocked (set by a jump out of Swimming); carried.
     pub no_tip: bool,
-    /// S: the new altitude PD (base ctor Studio sets 1); carried.
+    /// S: the new altitude PD (base constructor sets 1); carried.
     pub new_pd: bool,
     /// S+9: Jumping's take-off reached.
     pub jump_done: bool,
-    /// Jumping's direction (ctor Studio: up; out of Climbing up − look).
+    /// Jumping's direction (constructor: up; out of Climbing up − look).
     pub jump_dir: Vec3,
     /// Balancing gains S / S.
     pub bal_p: f32,
@@ -364,7 +358,7 @@ pub struct Humanoid {
     pub swim_jump: bool,
     /// Parent Model scale (default 1.0).
     pub scale: f32,
-    // Unstick (Studio; Balancing ctor Studio starts them).
+    // Unstick (Studio; Balancing constructor starts them).
     /// S: root height when it last fell far enough.
     pub unstick_y: f32,
     /// S: the countdown then.
@@ -438,7 +432,7 @@ enum Ev {
     NoWater = 17,
 }
 
-/// The transition table (.rdata Studio, dumps/state-transition-table.txt):
+/// The transition table :
 /// per state, (event, target) in event order.
 fn row(s: State) -> &'static [(Ev, State)] {
     use Ev::*;
@@ -471,7 +465,7 @@ impl Humanoid {
     /// gains; `from` is the state left (Jumping out of Climbing / Swimming).
     fn enter(&mut self, to: State, from: State, inp: &FrameIn) {
         self.timer = 0.0;
-        // Balancing ctor Studio: saved root Y, saved countdown (0), Gs 0.
+        // Balancing constructor: saved root Y, saved countdown (0), Gs 0.
         self.unstick_y = inp.root_pos.y;
         self.unstick_t = 0.0;
         self.unstick_gs = 0.0;
@@ -505,7 +499,7 @@ impl Humanoid {
                 self.bal_d = BAL_D_LANDED;
             }
             State::Freefall => {
-                // Freefall ctor Studio: S..0x150 zeroed (the carried
+                // Freefall constructor: S..0x150 zeroed (the carried
                 // floor velocity starts at 0; nothing writes it afterwards).
                 self.bal_p = BAL_P_FREEFALL;
                 self.v_air = Vec3::ZERO;
@@ -517,7 +511,7 @@ impl Humanoid {
             _ => {}
         }
         if matches!(to, State::Running | State::Landed | State::Climbing) {
-            // RunningBase ctor Studio: target +inf, the rest zeroed.
+            // RunningBase constructor: target +inf, the rest zeroed.
             self.floor_target_y = f32::INFINITY;
             self.floor_v = Vec3::ZERO;
             self.floor_w = Vec3::ZERO;
@@ -682,7 +676,7 @@ impl Humanoid {
         }
     }
 
-    /// The state's update, vtable slot 7.
+    /// The state's update.
     fn update(&mut self, inp: &FrameIn) {
         match self.state {
             State::Running => {
@@ -798,7 +792,7 @@ impl Humanoid {
 
     // ------------------------------------------------------------ per step
 
-    /// The state's force function (vtable slot 5) for one solve of the root
+    /// The state's force function for one solve of the root
     /// assembly: `n` substeps of `hs` seconds (Studio: k = the
     /// assembly's 240 Hz ticks per solve, N = k > 1 ? k × FInt
     /// SimAdaptiveHumanoidPDControllerSubstepMultiplier (live 1) : k,

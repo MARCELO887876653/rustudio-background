@@ -171,6 +171,10 @@ pub struct UiState {
     pub viewport_group: Vec<Tab>,
     /// Another tab (a script) was in front of the 3D view last frame.
     pub viewport_hidden: bool,
+    /// The Client inspected in Explorer was pinned from its tab's context
+    /// menu, so clicking the Server Viewport leaves it inspected until an
+    /// explicit client/server switch or that client closes.
+    pub play_inspect_pinned: bool,
     /// How the panel windows were shown last frame (`Immediate`: real OS
     /// windows; `EmbeddedWindow`: the backend can't, so inside the main one).
     pub popped_class: Option<egui::ViewportClass>,
@@ -203,6 +207,12 @@ pub struct UiState {
     pub beta_features: Option<crate::beta_features::Dialog>,
     /// File > Studio Settings (src/studio_settings.rs).
     pub studio_settings: crate::studio_settings::Dialog,
+    /// File > Import Studio Settings… (src/studio_import.rs).
+    pub studio_import: crate::studio_import::ImportDialog,
+    /// Imported Roblox Studio custom tool tabs shown after the built-in ribbon tabs.
+    pub custom_tabs: Vec<crate::studio_import::CustomRibbonTab>,
+    /// Index into `custom_tabs` when an imported custom tool tab is currently active.
+    pub active_custom_tab: Option<usize>,
     /// File > Customize Shortcuts (src/shortcuts.rs).
     pub shortcuts: crate::shortcuts::ShortcutBindings,
     /// File > Manage Addons… (src/addons/ui.rs).
@@ -270,6 +280,7 @@ impl Default for UiState {
             popped: Vec::new(),
             viewport_group: Vec::new(),
             viewport_hidden: false,
+            play_inspect_pinned: false,
             popped_class: None,
             zoom: default_ui_zoom(),
             desktop_zoom: default_ui_zoom(),
@@ -288,6 +299,9 @@ impl Default for UiState {
             setup_open: false,
             beta_features: None,
             studio_settings: Default::default(),
+            studio_import: Default::default(),
+            custom_tabs: Vec::new(),
+            active_custom_tab: None,
             shortcuts: Default::default(),
             manage_addons: Default::default(),
             theme_customizer: Default::default(),
@@ -332,32 +346,42 @@ impl UiState {
     }
 }
 
+/// Maximum local files/folders kept in `recent.txt` for File > Recent and the
+/// Start Page's Recent Files section (enough to fill two wide rows + Show more).
+pub const MAX_RECENT_FILES: usize = 100;
+
 fn recent_file() -> PathBuf {
     let base = rustudio_core::paths::config();
     base.join("rustudio").join("recent.txt")
 }
 
-fn load_recent() -> Vec<PathBuf> {
-    std::fs::read_to_string(recent_file())
-        .unwrap_or_default()
-        .lines()
+fn parse_recent_lines(text: &str) -> Vec<PathBuf> {
+    text.lines()
         .filter(|l| !l.is_empty())
         .map(PathBuf::from)
-        .take(10)
+        .take(MAX_RECENT_FILES)
         .collect()
 }
 
-/// Remembers an opened file or folder for File > Recent (newest first).
+fn load_recent() -> Vec<PathBuf> {
+    parse_recent_lines(&std::fs::read_to_string(recent_file()).unwrap_or_default())
+}
+
+fn insert_recent(recent: &mut Vec<PathBuf>, p: PathBuf) -> Option<PathBuf> {
+    recent.retain(|r| *r != p);
+    recent.insert(0, p);
+    (recent.len() > MAX_RECENT_FILES).then(|| recent.remove(MAX_RECENT_FILES))
+}
+
+/// Remembers an opened file or folder for File > Recent and the Start Page's
+/// Recent Files section (newest first).
 /// Test runs (RUSTUDIO_NO_RECENT; the harness sets it) don't.
 /// Returns the displaced entry so its cached preview can be discarded.
 pub fn remember_recent(ui: &mut UiState, p: &std::path::Path) -> Option<PathBuf> {
     if std::env::var_os("RUSTUDIO_NO_RECENT").is_some() {
         return None;
     }
-    let p = p.to_path_buf();
-    ui.recent.retain(|r| *r != p);
-    ui.recent.insert(0, p);
-    let evicted = (ui.recent.len() > 10).then(|| ui.recent.remove(10));
+    let evicted = insert_recent(&mut ui.recent, p.to_path_buf());
     save_recent(ui);
     evicted
 }
@@ -416,6 +440,7 @@ pub const FILE: &[M] = &[
     I("Open Configs", "", "open_configs"),
     S,
     I("Studio Settings", "", "studio_settings"),
+    I("Import Studio Settings…", "", "import_studio_settings"),
     I("Beta Features", "", "beta_features"),
     I("Customize Shortcuts", "", "customize_shortcuts"),
     I("Customize Theme…", "", "customize_theme"),
@@ -571,6 +596,8 @@ pub const WINDOW: &[M] = &[
         I("Collision Groups", "", "collision_groups"),
         I("Material", "", "material_manager"),
         I("Material Generator", "", "material_generator"),
+        I("Generate Mesh", "", "generate_mesh"),
+        I("Generate Texture", "", "generate_texture"),
         I("Terrain", "", "terrain_editor"),
     ]),
     Sub("Avatar", &[I("Clip Editor+", "", "bee_animate"), I("Legacy Clip Editor", "", "clip_editor"), I("Accessory", "", "accessory_editor"), I("Setup", "", "avatar_setup")]),
@@ -807,5 +834,31 @@ mod tests {
         assert!(ui.sync_zoom_for_mode(false));
         assert!((ui.zoom - 0.72).abs() < 1e-5);
         assert!((ui.mobile_zoom - 1.16).abs() < 1e-5);
+    }
+
+    #[test]
+    fn recent_files_keep_more_than_ten_up_to_cap() {
+        let mut recent = Vec::new();
+        for i in 0..MAX_RECENT_FILES {
+            assert_eq!(insert_recent(&mut recent, PathBuf::from(format!("/tmp/place_{i}.rbxl"))), None);
+        }
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        assert!(MAX_RECENT_FILES > 25);
+        // Re-opening an existing file moves it to the front without eviction.
+        assert_eq!(insert_recent(&mut recent, PathBuf::from("/tmp/place_5.rbxl")), None);
+        assert_eq!(recent[0], PathBuf::from("/tmp/place_5.rbxl"));
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+        // One more distinct file evicts the oldest entry (place_0.rbxl).
+        assert_eq!(
+            insert_recent(&mut recent, PathBuf::from("/tmp/place_extra.rbxl")),
+            Some(PathBuf::from("/tmp/place_0.rbxl"))
+        );
+        assert_eq!(recent.len(), MAX_RECENT_FILES);
+
+        let lines: String = (0..(MAX_RECENT_FILES + 5))
+            .map(|i| format!("/tmp/file_{i}.rbxl\n"))
+            .collect();
+        let parsed = parse_recent_lines(&lines);
+        assert_eq!(parsed.len(), MAX_RECENT_FILES);
     }
 }

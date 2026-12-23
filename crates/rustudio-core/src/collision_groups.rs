@@ -110,7 +110,7 @@ impl CollisionGroups {
     /// count, then per group its id, the byte size of its mask (4), the mask
     /// (u32 LE, bit i set: collides with group i), a name length byte and
     /// the name [verified: Studio 0.748 `CollisionGroups::decodeBinaryString`
-    /// @0x1002671ec; a game server's 13 groups decode so]. Unreadable data
+    /// ; a game server's 13 groups decode so]. Unreadable data
     /// leaves the table as it was.
     pub fn load_data(&mut self, data: &[u8]) -> bool {
         let Some(&count) = data.get(1) else { return false };

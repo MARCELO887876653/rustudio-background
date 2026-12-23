@@ -50,12 +50,26 @@ pub fn rgba16f_renderable_and_filterable() -> bool {
         && flags.contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
 }
 
+/// True when `name` identifies an Imagination PowerVR A-Series or B-Series
+/// mobile GPU (e.g. PowerVR BXM-8-256 on MediaTek Dimensity 7020/7025/7060,
+/// PowerVR BXE/BXS/BXT/AXE/AXM).
+fn is_powervr_ab_series_gpu(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+        matches!(tok, "bxm" | "bxe" | "bxs" | "bxt" | "axe" | "axm")
+    })
+}
+
 /// True when `name` identifies an Imagination PowerVR mobile GPU (legacy
-/// PowerVR Rogue / GE8xxx on budget MediaTek Helio devices, or newer
-/// Imagination DXT/B-Series GPUs such as Google Tensor G5/G6).
+/// PowerVR Rogue / GE8xxx on budget MediaTek Helio devices, PowerVR A/B-Series
+/// such as BXM-8-256 on MediaTek Dimensity 7020/7025/7060, or newer
+/// Imagination DXT/E-Series GPUs such as Google Tensor G5/G6).
 pub fn is_powervr_gpu(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("powervr") || lower.contains("rogue") || lower.contains("ge8")
+    lower.contains("powervr")
+        || lower.contains("rogue")
+        || lower.contains("ge8")
+        || is_powervr_ab_series_gpu(&lower)
 }
 
 /// True when `name` identifies a legacy Imagination PowerVR Rogue / GE8xxx /
@@ -69,6 +83,15 @@ pub fn is_powervr_rogue_gpu(name: &str) -> bool {
         || lower.contains("gm9")
         || lower.contains("gx6")
         || lower.contains("sgx")
+}
+
+/// True when `name` identifies an Imagination PowerVR Rogue or A/B-Series
+/// mobile GPU (e.g. PowerVR Rogue GE8320, PowerVR BXM-8-256 on Moto G54/G55/G56
+/// 5G / MediaTek Dimensity 7020/7025/7060) running Imagination's Vulkan 1.1 PVR
+/// DDK, as opposed to flagship Imagination GPUs such as Google Tensor G5/G6
+/// (PowerVR DXT / E-Series).
+pub fn is_powervr_legacy_vulkan_gpu(name: &str) -> bool {
+    is_powervr_rogue_gpu(name) || is_powervr_ab_series_gpu(name)
 }
 
 /// Extracts the 3-digit Qualcomm Adreno model number from an adapter name
@@ -125,7 +148,7 @@ pub fn mali_driver_release(driver_info: &str) -> Option<u32> {
 ///   drivers work cleanly. Open-source Mesa Turnip/Freedreno drivers are excluded.
 /// - Legacy ARM Mali proprietary Vulkan drivers `r20p0` and earlier (e.g.
 ///   Mali-G72 MP3 `v1.r20p0-01rel0`) return `VK_ERROR_FRAGMENTED_POOL` from
-///   `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!()`
+///  `vkAllocateDescriptorSets` on identical layouts, tripping `unreachable!`
 ///   in `wgpu-hal`'s descriptor pool allocator; their OpenGL ES 3.2 drivers work.
 pub fn android_vulkan_blocklist_reason(info: &wgpu::AdapterInfo) -> Option<&'static str> {
     if info.backend != wgpu::Backend::Vulkan {
@@ -173,6 +196,23 @@ pub fn skip_pipeline_cache(info: &wgpu::AdapterInfo, limits: &wgpu::Limits) -> b
         || (cfg!(target_os = "android")
             && android_skip_pipeline_cache(usize::BITS, limits.max_sampled_textures_per_shader_stage))
         || crate::pipeline_cache::is_disabled_for(info)
+}
+
+/// Skip Vulkan timestamp queries (`TIMESTAMP_QUERY` /
+/// `TIMESTAMP_QUERY_INSIDE_ENCODERS`) on PowerVR Rogue and A/B-Series Vulkan
+/// drivers (e.g. PowerVR BXM-8-256), where per-frame query resolves and
+/// `"gpu timing read"` `map_async` readbacks add driver/queue-loss instability
+/// while TBDR encoder timestamps under-report tiled work anyway.
+pub fn skip_timestamp_queries(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&info.name)
+}
+
+/// Skip Vulkan `DEPTH_CLIP_CONTROL` (`depthClampEnable` / `unclipped_depth`)
+/// on PowerVR Rogue and A/B-Series Vulkan drivers, where hardware depth
+/// clamping on depth-only shadow passes can trigger TBDR firmware faults; the
+/// shadow vertex shaders fall back to `clip.z = max(clip.z, 0.0)`.
+pub fn skip_depth_clip_control(info: &wgpu::AdapterInfo) -> bool {
+    info.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&info.name)
 }
 
 const ANDROID_LOW_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -488,15 +528,11 @@ impl GpuCaps {
         self.backend != wgpu::Backend::Gl && self.downlevel.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
     }
 
-    /// Whether the opaque pass should run a biased `Depth32Float` depth prepass
-    /// before shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS,
-    /// Mali, Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES:
-    /// TBDR hardware already performs hidden-surface removal / forward pixel
-    /// kill in tile memory (so a prepass doubles vertex/tiler cost), and ARM
-    /// Mali (e.g. Mali-G52 on Vivo Y27) fails `CompareFunction::Greater`
-    /// against `SCENE_PREPASS_DEPTH_BIAS = -4` at `Depth32Float` exponent
-    /// boundaries (`z_ndc = 2^-8, 2^-9, 2^-10`), leaving black horizontal bands
-    /// on large grazing faces like the Baseplate.
+    /// Whether the opaque pass should run a `Depth32Float` depth prepass before
+    /// shading (`render.rs`). Disabled on mobile TBDR GPUs (Android/iOS, Mali,
+    /// Adreno, PowerVR, Immortalis, Xclipse, Maleoon) and OpenGL/GLES: TBDR
+    /// hardware already performs hidden-surface removal / forward pixel kill in
+    /// tile memory (so a prepass doubles vertex/tiler cost).
     pub fn use_depth_prepass(&self) -> bool {
         #[cfg(any(target_os = "ios", target_os = "android"))]
         {
@@ -506,6 +542,56 @@ impl GpuCaps {
         {
             self.backend != wgpu::Backend::Gl && !is_mobile_gpu_renderer(&self.name, "")
         }
+    }
+
+    /// Whether loaded meshes and streamed terrain chunks should be suballocated
+    /// into shared vertex/index slabs (`MeshPool` / `VertexSlabPool` in
+    /// `render.rs`). Disabled on PowerVR Rogue and A/B-Series Vulkan drivers
+    /// (e.g. GE8320, BXM-8-256), where creating multi-MiB slabs and writing to
+    /// suballocated buffers at non-zero `dstOffset` can trigger
+    /// `VK_ERROR_OUT_OF_DEVICE_MEMORY` / `DeviceLost`. Dedicated per-chunk /
+    /// per-mesh buffers avoid both.
+    pub fn use_mesh_pool(&self) -> bool {
+        !(self.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&self.name))
+    }
+
+    /// Whether `WorldGuiPass` should stream per-frame effect/GUI updates via
+    /// `wgpu::util::StagingBelt` (`world_gui.rs`). Disabled on `wasm32` (WebKit
+    /// WebGPU validation bug) and PowerVR Rogue / A/B-Series Vulkan drivers
+    /// (e.g. GE8320, BXM-8-256), where multi-offset staging copies and
+    /// `map_async` / `vkMapMemory` can trip `DeviceLost` or panic on staging
+    /// belt mapping.
+    pub fn use_world_gui_staging_belt(&self) -> bool {
+        !cfg!(target_arch = "wasm32")
+            && !(self.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&self.name))
+    }
+
+    /// Whether the backend reliably supports `Depth32Float` texture-to-texture
+    /// copies (`vkCmdCopyImage` followed by `LoadOp::Load` on a depth
+    /// attachment). Disabled on PowerVR Rogue and A/B-Series Vulkan drivers
+    /// (e.g. GE8320, BXM-8-256) where depth-attachment image copies can trigger
+    /// `VK_ERROR_DEVICE_LOST`.
+    pub fn use_depth_texture_copy(&self) -> bool {
+        !(self.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&self.name))
+    }
+
+    /// Whether `SunCache` should reuse static shadow cascades via
+    /// `Depth32Float` texture-to-texture copies (`render.rs`). Disabled on
+    /// OpenGL/GLES and PowerVR Rogue / A/B-Series Vulkan drivers (e.g. GE8320,
+    /// BXM-8-256), where `vkCmdCopyImage` + `LoadOp::Load` on `Depth32Float`
+    /// triggers `VK_ERROR_DEVICE_LOST` once Automatic quality enables shadows
+    /// (Level 4) in Play mode.
+    pub fn use_sun_cache(&self) -> bool {
+        self.backend != wgpu::Backend::Gl && self.use_depth_texture_copy()
+    }
+
+    /// Whether terrain decoration grass should also cast into sun shadow
+    /// cascades (`render.rs`). Disabled on PowerVR Rogue / A/B-Series Vulkan
+    /// drivers to avoid overflowing TBDR parameter buffers with hundreds of
+    /// thousands of sub-pixel grass blade triangles in shadow passes when
+    /// Automatic quality enables shadows and grass simultaneously at Level 4.
+    pub fn use_grass_shadows(&self) -> bool {
+        !(self.backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(&self.name))
     }
 
     /// Multisampled textures the shaders read (the 3D view's MSAA colour,
@@ -957,10 +1043,12 @@ pub fn decide_lowend(caps: &GpuCaps) -> bool {
     on
 }
 
-/// Rank for picking an adapter: a real GPU before a software one, a native
-/// API before OpenGL, discrete before integrated. With
-/// WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
-pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
+/// Rank for picking an adapter: a real GPU before a software one, then the
+/// one WGPU_ADAPTER_NAME names (`wanted`, lowercase), a native API before
+/// OpenGL, discrete before integrated: Studio runs on the high-performance
+/// GPU of a hybrid laptop (observed: it uses the discrete GPU by default).
+/// With WGPU_FORCE_FALLBACK_ADAPTER=1, software adapters rank first.
+pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool, wanted: Option<&str>) -> u32 {
     let cpu = info.device_type == wgpu::DeviceType::Cpu
         || info.name.contains("Microsoft Basic Render Driver")
         || info.name.to_ascii_lowercase().contains("llvmpipe");
@@ -973,7 +1061,8 @@ pub fn adapter_rank(info: &wgpu::AdapterInfo, force_fallback: bool) -> u32 {
     };
     let api = if info.backend == wgpu::Backend::Gl { 1 } else { 0 };
     let soft = if cpu != force_fallback { 1 } else { 0 };
-    soft * 100 + api * 10 + device
+    let other = if wanted.is_some_and(|w| !named(info, w)) { 1 } else { 0 };
+    soft * 1000 + other * 100 + api * 10 + device
 }
 
 /// WGPU_FORCE_FALLBACK_ADAPTER=1: pick the software adapter (WARP on
@@ -982,29 +1071,59 @@ pub fn force_fallback() -> bool {
     matches!(std::env::var("WGPU_FORCE_FALLBACK_ADAPTER").ok().as_deref(), Some("1" | "true"))
 }
 
+/// WGPU_ADAPTER_NAME (wgpu's own variable), lowercase: run on the adapter
+/// whose name contains it ("7700S" or "780M" on a hybrid laptop).
+pub fn wanted_adapter_name() -> Option<String> {
+    std::env::var("WGPU_ADAPTER_NAME").ok().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty())
+}
+
+/// Whether the adapter's name contains `wanted` (lowercase).
+fn named(info: &wgpu::AdapterInfo, wanted: &str) -> bool {
+    info.name.to_lowercase().contains(wanted)
+}
+
 /// The adapters in the order to try them: surface-compatible ones ranked
 /// by [`adapter_rank`] (so on Windows a real GPU through OpenGL beats WARP,
 /// the only DX12 adapter of an HD 4600 without a DX12 driver).
 pub fn rank_adapters(adapters: &[wgpu::Adapter], surface: Option<&wgpu::Surface<'_>>) -> Vec<wgpu::Adapter> {
     let fallback = force_fallback();
-    let mut ranked: Vec<(u32, usize, wgpu::Adapter)> = adapters
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| surface.is_none_or(|s| a.is_surface_supported(s)))
-        .map(|(i, a)| (adapter_rank(&a.get_info(), fallback), i, a.clone()))
-        .collect();
+    let wanted = wanted_adapter_name();
+    let wanted = wanted.as_deref();
+    let mut found = false;
+    let mut ranked: Vec<(u32, usize, wgpu::Adapter)> = Vec::with_capacity(adapters.len());
+    for (i, a) in adapters.iter().enumerate() {
+        if surface.is_some_and(|s| !a.is_surface_supported(s)) {
+            continue;
+        }
+        let info = a.get_info();
+        found |= wanted.is_some_and(|w| named(&info, w));
+        ranked.push((adapter_rank(&info, fallback, wanted), i, a.clone()));
+    }
+    if let Some(w) = wanted.filter(|_| !found) {
+        log::warn!(target: "rustudio::gpu", "WGPU_ADAPTER_NAME={w}: no adapter that can draw here has that name; taking the default one");
+    }
     ranked.sort_by_key(|(rank, i, _)| (*rank, *i));
     ranked.into_iter().map(|(_, _, a)| a).collect()
 }
 
-/// OpenGL (`wgpu::Backend::Gl`) serializes every call behind a single
-/// `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`) that panics
-/// after 1 s of contention on Windows WGL ("Could not lock adapter context").
-/// Off-thread `wgpu` work adds context-switch overhead with no parallelism
-/// and risks deadlocking/panicking against slow shader compiles or draws, so
-/// callers keep all `wgpu` calls on the main thread when this is true.
+/// Backends/drivers where all `wgpu` calls should stay serialized on the main
+/// thread (`render_thread::set_inline(true)`, no background `lightgrid-build`
+/// `mapped_at_creation` staging buffers, no background mip/pipeline threads):
+/// - OpenGL (`wgpu::Backend::Gl`): `wgpu-hal` guards the single GL context
+///   behind an `AdapterContext` lock (`wglMakeCurrent` / `eglMakeCurrent`)
+///   that panics after 1 s of cross-thread contention on Windows WGL.
+/// - PowerVR Rogue and A/B-Series Vulkan drivers (e.g. `PowerVR B-Series
+///   BXM-8-256` driver `25.1@6715691`): concurrent `render_thread` submits +
+///   main-thread/worker buffer allocations can trip `DeviceError::Unexpected`
+///   (`GPU device lost: Unexpected error variant`).
+pub fn single_context_backend_for(backend: wgpu::Backend, name: &str) -> bool {
+    backend == wgpu::Backend::Gl
+        || (backend == wgpu::Backend::Vulkan && is_powervr_legacy_vulkan_gpu(name))
+}
+
 pub fn single_context_backend(device: &wgpu::Device) -> bool {
-    device.adapter_info().backend == wgpu::Backend::Gl
+    let info = device.adapter_info();
+    single_context_backend_for(info.backend, &info.name)
 }
 
 /// OpenGL: GLSL has no `textureLoad` from depth textures (naga's GLSL
@@ -1021,6 +1140,34 @@ pub fn depth_loads_as_float(device: &wgpu::Device) -> bool {
 /// a second (unused) layer there.
 pub fn single_layer_arrays_break(device: &wgpu::Device) -> bool {
     device.adapter_info().backend == wgpu::Backend::Gl
+}
+
+/// OpenGL/GLES: `wgpu-hal` chooses a `D2` texture's GL target from its
+/// dimensions and layer count:
+/// - `layers == 1` -> `GL_TEXTURE_2D`
+/// - square texture with `layers % 6 == 0` -> `GL_TEXTURE_CUBE_MAP` (6) or
+///   `GL_TEXTURE_CUBE_MAP_ARRAY` (12, 18, 24, 48, ...).
+/// Neither can be bound as `TextureViewDimension::D2Array` (`GL_TEXTURE_2D_ARRAY`),
+/// so on `Backend::Gl` bump `1 -> 2` and multiples of 6 (`n -> n + 1`, within
+/// `max_texture_array_layers`).
+pub fn safe_d2_array_layers(device: &wgpu::Device, layers: u32) -> u32 {
+    safe_d2_array_layers_for(
+        device.adapter_info().backend,
+        layers,
+        device.limits().max_texture_array_layers,
+    )
+}
+
+pub fn safe_d2_array_layers_for(backend: wgpu::Backend, layers: u32, max_layers: u32) -> u32 {
+    if backend != wgpu::Backend::Gl {
+        return layers;
+    }
+    let layers = layers.max(2);
+    if layers.is_multiple_of(6) && layers < max_layers {
+        layers + 1
+    } else {
+        layers
+    }
 }
 
 /// The sample type for a depth texture binding read with `textureLoad`.
@@ -1300,9 +1447,27 @@ mod tests {
         let warp = info("Microsoft Basic Render Driver", B::Dx12, D::Cpu);
         let gl = info("Intel(R) HD Graphics 4600", B::Gl, D::IntegratedGpu);
         let dx = info("Intel(R) HD Graphics 4600", B::Dx12, D::IntegratedGpu);
-        assert!(adapter_rank(&gl, false) < adapter_rank(&warp, false));
-        assert!(adapter_rank(&dx, false) < adapter_rank(&gl, false));
-        assert!(adapter_rank(&warp, true) < adapter_rank(&gl, true));
+        assert!(adapter_rank(&gl, false, None) < adapter_rank(&warp, false, None));
+        assert!(adapter_rank(&dx, false, None) < adapter_rank(&gl, false, None));
+        assert!(adapter_rank(&warp, true, None) < adapter_rank(&gl, true, None));
+    }
+
+    /// A hybrid laptop: the discrete GPU by default, the integrated one when
+    /// WGPU_ADAPTER_NAME names it, but never a software adapter over a real
+    /// GPU, even a named one (WGPU_FORCE_FALLBACK_ADAPTER=1 picks that).
+    #[test]
+    fn a_named_adapter_ranks_first_among_real_gpus() {
+        use wgpu::{Backend as B, DeviceType as D};
+        let igpu = info("AMD Radeon 780M Graphics (RADV PHOENIX)", B::Vulkan, D::IntegratedGpu);
+        let dgpu = info("AMD Radeon RX 7700S (RADV NAVI33)", B::Vulkan, D::DiscreteGpu);
+        let dgpu_gl = info("AMD Radeon RX 7700S (radeonsi, navi33, LLVM 21.1.8, DRM 3.64)", B::Gl, D::DiscreteGpu);
+        let sw = info("llvmpipe (LLVM 21.1.8, 256 bits)", B::Vulkan, D::Cpu);
+        assert!(adapter_rank(&dgpu, false, None) < adapter_rank(&igpu, false, None));
+        assert!(adapter_rank(&igpu, false, Some("780m")) < adapter_rank(&dgpu, false, Some("780m")));
+        assert!(adapter_rank(&dgpu, false, Some("7700s")) < adapter_rank(&dgpu_gl, false, Some("7700s")));
+        assert!(adapter_rank(&dgpu_gl, false, Some("7700s")) < adapter_rank(&igpu, false, Some("7700s")));
+        assert!(adapter_rank(&igpu, false, Some("llvmpipe")) < adapter_rank(&sw, false, Some("llvmpipe")));
+        assert!(adapter_rank(&sw, true, Some("llvmpipe")) < adapter_rank(&dgpu, true, Some("llvmpipe")));
     }
 
     #[test]
@@ -1547,24 +1712,53 @@ mod tests {
         let sw = info("llvmpipe", B::Vulkan, D::Cpu);
         // Vulkan must always beat GLES, including on PowerVR (Android EGL
         // `create_window_surface` fails with BadSurface/BadAlloc on PowerVR).
-        assert!(adapter_rank(&pvr_vk, false) < adapter_rank(&pvr_gl, false));
-        assert!(adapter_rank(&dxt_vk, false) < adapter_rank(&dxt_gl, false));
-        assert!(adapter_rank(&pvr_gl, false) < adapter_rank(&sw, false));
+        assert!(adapter_rank(&pvr_vk, false, None) < adapter_rank(&pvr_gl, false, None));
+        assert!(adapter_rank(&dxt_vk, false, None) < adapter_rank(&dxt_gl, false, None));
+        assert!(adapter_rank(&pvr_gl, false, None) < adapter_rank(&sw, false, None));
         assert!(is_powervr_gpu("PowerVR Rogue GE8320"));
+        assert!(is_powervr_gpu("PowerVR B-Series BXM-8-256"));
+        assert!(is_powervr_gpu("PowerVR BXM-8-256"));
+        assert!(is_powervr_gpu("IMG BXM-8-256"));
         assert!(is_powervr_gpu("PowerVR DXT-48-1536"));
         assert!(is_powervr_gpu("Imagination GE8300"));
         assert!(!is_powervr_gpu("Mali-G57 MC2"));
         assert!(is_powervr_rogue_gpu("PowerVR Rogue GE8320"));
         assert!(is_powervr_rogue_gpu("Imagination GE8300"));
+        assert!(!is_powervr_rogue_gpu("PowerVR B-Series BXM-8-256"));
+        assert!(!is_powervr_rogue_gpu("PowerVR BXM-8-256"));
         assert!(!is_powervr_rogue_gpu("PowerVR DXT-48-1536"));
+        assert!(is_powervr_legacy_vulkan_gpu("PowerVR Rogue GE8320"));
+        assert!(is_powervr_legacy_vulkan_gpu("PowerVR B-Series BXM-8-256"));
+        assert!(is_powervr_legacy_vulkan_gpu("PowerVR BXM-8-256"));
+        assert!(is_powervr_legacy_vulkan_gpu("IMG BXM-8-256"));
+        assert!(is_powervr_legacy_vulkan_gpu("PowerVR BXE-4-32"));
+        assert!(!is_powervr_legacy_vulkan_gpu("PowerVR DXT-48-1536"));
+        assert!(!is_powervr_legacy_vulkan_gpu("Mali-G57 MC2"));
 
+        assert!(single_context_backend_for(B::Gl, "Mali-G57 MC2"));
+        assert!(single_context_backend_for(B::Vulkan, "PowerVR Rogue GE8320"));
+        assert!(single_context_backend_for(B::Vulkan, "PowerVR B-Series BXM-8-256"));
+        assert!(!single_context_backend_for(B::Vulkan, "PowerVR DXT-48-1536"));
+        assert!(!single_context_backend_for(B::Vulkan, "Mali-G57 MC2"));
+
+        let bxm_vk = info("PowerVR B-Series BXM-8-256", B::Vulkan, D::IntegratedGpu);
+        let bxm_gl = info("PowerVR B-Series BXM-8-256", B::Gl, D::IntegratedGpu);
         let vk_limits = wgpu::Limits {
             max_sampled_textures_per_shader_stage: 16,
             ..wgpu::Limits::downlevel_defaults()
         };
         assert!(skip_pipeline_cache(&pvr_vk, &vk_limits));
+        assert!(skip_pipeline_cache(&bxm_vk, &wgpu::Limits::default()));
         assert!(skip_pipeline_cache(&dxt_vk, &wgpu::Limits::default()));
         assert!(!skip_pipeline_cache(&pvr_gl, &vk_limits));
+        assert!(skip_timestamp_queries(&pvr_vk));
+        assert!(skip_timestamp_queries(&bxm_vk));
+        assert!(!skip_timestamp_queries(&bxm_gl));
+        assert!(!skip_timestamp_queries(&dxt_vk));
+        assert!(skip_depth_clip_control(&pvr_vk));
+        assert!(skip_depth_clip_control(&bxm_vk));
+        assert!(!skip_depth_clip_control(&bxm_gl));
+        assert!(!skip_depth_clip_control(&dxt_vk));
 
         let pvr_vk_caps = GpuCaps {
             name: "PowerVR Rogue GE8320".into(),
@@ -1578,6 +1772,26 @@ mod tests {
             vram_bytes: None,
         };
         assert!(pvr_vk_caps.tight_bindings());
+        assert!(!pvr_vk_caps.use_mesh_pool());
+        assert!(!pvr_vk_caps.use_world_gui_staging_belt());
+        assert!(!pvr_vk_caps.use_depth_texture_copy());
+        assert!(!pvr_vk_caps.use_sun_cache());
+        assert!(!pvr_vk_caps.use_grass_shadows());
+
+        let bxm_vk_caps = GpuCaps {
+            name: "PowerVR BXM-8-256".into(),
+            limits: wgpu::Limits {
+                max_sampled_textures_per_shader_stage: 64,
+                ..wgpu::Limits::default()
+            },
+            ..pvr_vk_caps.clone()
+        };
+        assert!(!bxm_vk_caps.tight_bindings());
+        assert!(!bxm_vk_caps.use_mesh_pool());
+        assert!(!bxm_vk_caps.use_world_gui_staging_belt());
+        assert!(!bxm_vk_caps.use_depth_texture_copy());
+        assert!(!bxm_vk_caps.use_sun_cache());
+        assert!(!bxm_vk_caps.use_grass_shadows());
 
         let dxt_vk_caps = GpuCaps {
             name: "PowerVR DXT-48-1536".into(),
@@ -1588,14 +1802,32 @@ mod tests {
             ..pvr_vk_caps.clone()
         };
         assert!(!dxt_vk_caps.tight_bindings());
+        assert!(dxt_vk_caps.use_mesh_pool());
+        assert!(dxt_vk_caps.use_world_gui_staging_belt());
+        assert!(dxt_vk_caps.use_depth_texture_copy());
+        assert!(dxt_vk_caps.use_sun_cache());
+        assert!(dxt_vk_caps.use_grass_shadows());
 
         let low_vk_caps = GpuCaps {
             name: "Mali-G52".into(),
             backend: wgpu::Backend::Vulkan,
             limits: vk_limits,
-            ..pvr_vk_caps
+            ..pvr_vk_caps.clone()
         };
         assert!(low_vk_caps.tight_bindings());
+        assert!(low_vk_caps.use_mesh_pool());
+        assert!(low_vk_caps.use_world_gui_staging_belt());
+        assert!(low_vk_caps.use_sun_cache());
+        assert!(low_vk_caps.use_grass_shadows());
+
+        let pvr_gl_caps = GpuCaps {
+            backend: wgpu::Backend::Gl,
+            ..pvr_vk_caps
+        };
+        assert!(pvr_gl_caps.use_mesh_pool());
+        assert!(pvr_gl_caps.use_world_gui_staging_belt());
+        assert!(!pvr_gl_caps.use_sun_cache());
+        assert!(pvr_gl_caps.use_grass_shadows());
     }
 
     #[test]
@@ -1665,5 +1897,22 @@ mod tests {
                 "{name} should remain on Vulkan"
             );
         }
+    }
+
+    #[test]
+    fn safe_d2_array_layers_avoids_single_layer_and_cube_multiples_on_gl() {
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 1, 256), 2);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 4, 256), 4);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 6, 256), 7);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 8, 256), 8);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 12, 256), 13);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 16, 256), 16);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 18, 256), 19);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 256), 25);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 48, 256), 49);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 256, 256), 256);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Gl, 24, 24), 24);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 1, 2048), 1);
+        assert_eq!(safe_d2_array_layers_for(wgpu::Backend::Vulkan, 24, 2048), 24);
     }
 }

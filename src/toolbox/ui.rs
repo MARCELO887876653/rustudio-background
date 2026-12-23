@@ -97,7 +97,7 @@ pub struct Layout {
     pub grid_cell: f32,
 }
 
-/// Category tiles / subcategory pills: 2 a row at Studio's ~280 px panel
+/// Category tiles / subcategory pills: 2 a row 's ~280 px panel
 /// (checks/toolbox/ref/NOTES.md), more as it widens, each at least this wide.
 const TILE_MIN: f32 = 120.0;
 /// Swimlane cards: 3 a row at ~280 px (NOTES.md), more as it widens.

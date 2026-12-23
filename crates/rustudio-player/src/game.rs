@@ -23,6 +23,11 @@ pub struct Game {
     pub phys: crate::keys::PhysicalKeys,
     pub fullscreen: bool,
     pub keep_game_settings: bool,
+    /// Whether Play puts Roblox's default player scripts (PlayerModule,
+    /// PlayerScriptsLoader, RbxCharacterSounds) in StarterPlayerScripts, as
+    /// Studio does. The REE parity harness runs without them, as REE's
+    /// captures do (loopback/clients_private "PlayerScripts={}").
+    pub default_player_scripts: bool,
     pub log_cleared: bool,
     pub log_drained: usize,
     pub viewport_drawn: bool,
@@ -66,6 +71,10 @@ pub struct Game {
     /// single-viewport hosts (`rustudio-player` and `--no-ui`).
     pub allow_multi_window: bool,
     pub game_cursor_hidden: bool,
+    /// Client ID that hid the main OS window cursor from an in-app `Tab::PlayClient`.
+    pub client_main_cursor_hidden: Option<u64>,
+    /// Cursor grab held on the main OS window by an in-app `Tab::PlayClient`.
+    pub client_main_grab: Option<(u64, crate::game_view::LookGrab)>,
     /// Cursor commands sent, newest last (the self-test checks them).
     pub cursor_log: Vec<String>,
     /// Test Here: the character's first spawn point (the camera's position).
@@ -86,6 +95,10 @@ pub struct Game {
     pub(crate) touch_gpe: HashMap<u32, bool>,
     /// Native multi-touch tracker for real touchscreens (mobile web / Android).
     pub multi_touch: crate::touch::MultiTouchTracker,
+    /// Which multi-window client (`ClientWindowState::client_id`) currently
+    /// owns active touches in `multi_touch` / `touch`, so switching focus
+    /// cancels held fingers on that client before clearing shared state.
+    pub(crate) touch_window_owner: Option<u64>,
     pub(crate) multi_touch_active_frame: bool,
     pub(crate) multi_touch_frame_events: Vec<(crate::touch::TouchEvent, bool)>,
     /// Native hotbar slot captured by an active touch finger (`touch_id -> (start_slot, cur_pos)`).
@@ -126,11 +139,15 @@ pub struct Game {
     /// take holds the mouse until the button comes up (game_view
     /// `update_game_mouse`).
     pub right_pan: bool,
+    /// `frame_no` on which `pre_capture_focused_client_input` already
+    /// accumulated locked mouse deltas in single-window mode before `play_tick`.
+    pub pre_captured_mouse_frame: u64,
     pub render_state: Option<egui_wgpu::RenderState>,
     pub renderer: Option<Box<Renderer>>,
     pub(crate) automatic_quality: rustudio_render::quality::Automatic,
     pub(crate) quality_frame_at: Option<(rustudio_core::time::Instant, bool)>,
     pub(crate) quality_cpu_ms: f32,
+    pub quality_frame_cpu_ms: Option<f32>,
     /// The document's Highlights, kept from its change journal (viewport.rs).
     pub highlight_index: Option<rustudio_core::doc::ClassIndex>,
     /// The document's ForceFields, kept from its change journal (game_view.rs).
@@ -173,6 +190,8 @@ pub struct Game {
     /// The terrain as last drawn (document id, Terrain, voxels), so an edit
     /// re-meshes only the chunks it changed (round 21).
     pub terrain_drawn: Option<(u64, rbx_dom_weak::types::Ref, rustudio_core::terrain::Voxels)>,
+    /// Monotonic revision bumped whenever `terrain_drawn` changes content or clears.
+    pub terrain_rev: u64,
     /// Length + FNV-1a hash of the last decoded `Terrain.SmoothGrid` bytes so
     /// Edit ↔ Play switches with identical terrain skip re-decoding `Voxels`.
     pub terrain_grid_sig: Option<(usize, u64)>,
@@ -210,10 +229,17 @@ pub struct Game {
     pub lighting: crate::game_view::LightingState,
     /// The 3D view rendered at this many pixels instead of its panel's
     /// (camera aspect from it; drawn scaled into the panel): self-test
-    /// steps that compare with a Studio capture at Studio's view size.
+    /// steps that compare with a Studio capture 's view size.
     pub view_render_size: Option<[u32; 2]>,
+    /// Debounce state for live viewport resizing `(desired_size, changed_at)` so
+    /// dragging a window border or dock splitter does not reallocate all 3D
+    /// render targets on every single pixel step.
+    pub(crate) viewport_resize_pending: Option<([u32; 2], rustudio_core::time::Instant)>,
     /// Extra 3D adornments for this frame (Team Create collaborator camera gizmos).
     pub extra_adorn: Vec<rustudio_render::adorn::AdornDraw>,
+    /// Collected 3D adornments for the active frame (`extra_adorn` + depth-tested
+    /// Workspace/CoreGui/PlayerGui adornments), reused across frames.
+    pub(crate) frame_adorn: Vec<rustudio_render::adorn::AdornDraw>,
     /// Extra Highlight draws for this frame (Team Create collaborator selections).
     pub extra_highlights: Vec<rustudio_render::highlight::HighlightDraw>,
     /// Whether Play Core UI (`CoreGui`: topbar, leaderboard, chat, backpack, …)
@@ -363,22 +389,39 @@ impl Game {
             }
             d.flags.gamepad = true;
         }
+        // (a client with no screen at all, a headless one, is Small: REE
+        // readonly_properties "service GuiService.ViewportDisplaySize
+        // EnumItem(Enum.DisplaySize.Small)", style_queries "device ...
+        // Enum.DisplaySize.Small" on a headless playing client)
+        if self.device.is_none() && !self.viewport_rect.is_positive() {
+            d.display_size = DisplaySize::Small;
+        }
         d
     }
 
-    /// Touch mode: Play on a simulated touch device without a mouse (phones,
-    /// tablets, the TV), or natively on a real mobile touchscreen.
-    pub fn touch_mode(&self) -> bool {
+    /// Touch mode for a Client viewport (including multi-window `ClientWindowState`
+    /// viewports where `s.showing == Side::Server`).
+    pub fn client_touch_mode(&self) -> bool {
         let sim_touch = self
             .device
             .as_ref()
             .map(|v| v.device.flags())
             .is_some_and(|f| f.touch && !f.mouse);
         (sim_touch || self.native_touch_mode())
-            && self.play.as_ref().is_some_and(|s| {
-                s.mode == rustudio_engine::runtime::RunMode::Play
-                    && s.showing == rustudio_engine::runtime::Side::Client
-            })
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.mode == rustudio_engine::runtime::RunMode::Play)
+    }
+
+    /// Touch mode: Play on a simulated touch device without a mouse (phones,
+    /// tablets, the TV), or natively on a real mobile touchscreen.
+    pub fn touch_mode(&self) -> bool {
+        self.client_touch_mode()
+            && self
+                .play
+                .as_ref()
+                .is_some_and(|s| s.showing == rustudio_engine::runtime::Side::Client)
     }
 
     /// The device screen's centre and extent in GUI coordinates (the
@@ -437,7 +480,8 @@ impl Game {
         Self {
             phys: Default::default(),
             fullscreen: false,
-            keep_game_settings: true,
+            keep_game_settings: !cfg!(test),
+            default_player_scripts: true,
             log_cleared: false,
             log_drained: 0,
             viewport_drawn: false,
@@ -462,6 +506,8 @@ impl Game {
             play_shows_client: true,
             allow_multi_window: true,
             game_cursor_hidden: false,
+            client_main_cursor_hidden: None,
+            client_main_grab: None,
             cursor_log: Vec::new(),
             play_here: None,
             viewport_rect: egui::Rect::NOTHING,
@@ -471,6 +517,7 @@ impl Game {
             touch: Default::default(),
             touch_gpe: HashMap::new(),
             multi_touch: Default::default(),
+            touch_window_owner: None,
             multi_touch_active_frame: false,
             multi_touch_frame_events: Vec::new(),
             hotbar_touch_slot: std::collections::HashMap::new(),
@@ -493,11 +540,13 @@ impl Game {
             look_grab_ended: false,
             grab_use_confined: !rustudio_engine::mouse_lock::platform_locks(),
             right_pan: false,
+            pre_captured_mouse_frame: u64::MAX,
             render_state,
             renderer,
             automatic_quality,
             quality_frame_at: None,
             quality_cpu_ms: 0.0,
+            quality_frame_cpu_ms: None,
             highlight_index: None,
             forcefield_index: None,
             forcefield_clock: 0.0,
@@ -521,6 +570,7 @@ impl Game {
             wrap_warned: Default::default(),
             terrain_tris: 0,
             terrain_drawn: None,
+            terrain_rev: 0,
             terrain_grid_sig: None,
             terrain_shared: None,
             terrain_params_dirty: true,
@@ -538,7 +588,9 @@ impl Game {
             terrain_lod_meshes: Vec::new(),
             lighting: Default::default(),
             view_render_size: None,
+            viewport_resize_pending: None,
             extra_adorn: Vec::new(),
+            frame_adorn: Vec::new(),
             extra_highlights: Vec::new(),
             show_core_gui: true,
             show_wireframe: false,
@@ -658,8 +710,13 @@ impl Game {
             let pressed = |on: bool, was: bool| on && !was;
             let mod_down = pressed(mods.alt, self.mods_prev.alt) || pressed(mods.shift, self.mods_prev.shift) || pressed(mods.ctrl, self.mods_prev.ctrl);
             self.mods_prev = mods;
+            let text_focused = self.gui.focus.is_some()
+                || self
+                    .play
+                    .as_ref()
+                    .is_some_and(|s| s.client_windows.iter().any(|w| w.gui.focus.is_some()));
             let can_flip = self.device.as_ref().is_some_and(|v| !v.device.flags().keyboard)
-                || self.native_touch_mode();
+                || (self.native_touch_mode() && !text_focused);
             if (!taps.is_empty() || mod_down) && !self.controller_on && can_flip {
                 self.input_flip = InputFlip::Key;
             }
@@ -740,8 +797,8 @@ pub trait GameHost {
     }
     fn keep_play_layout(
         &self,
-        _old: &HashMap<Ref, rustudio_engine::gui::GuiBox>,
-        _new: &mut HashMap<Ref, rustudio_engine::gui::GuiBox>,
+        _old: &rustudio_engine::gui::GuiLayoutMap,
+        _new: &mut rustudio_engine::gui::GuiLayoutMap,
     ) {}
     fn end_test(&mut self, value: String, log: &[LogLine]) {
         rustudio_engine::runtime::domains::testing::report_test_run(&value, log);
@@ -789,6 +846,11 @@ impl Game {
             self.wrap_gen = wrap_gen;
             self.asset_gen += 1;
         }
+        let skin_gen = rustudio_render::skin::base_generation();
+        if skin_gen != self.skin_gen {
+            self.skin_gen = skin_gen;
+            self.asset_gen += 1;
+        }
         // Web Studio background packs (`studio-extra`, `studio-coreui`, CDN zips)
         // stream files into the in-memory VFS after frame 1.
         let vfs_gen = rustudio_core::studio_vfs::generation();
@@ -804,6 +866,13 @@ impl Game {
         for (level, text) in self.account.poll() {
             self.push_log(level, text);
         }
+    }
+
+    /// True while material packs are still queued/decoding on background
+    /// workers or a newly finished pack generation has not been polled yet.
+    pub fn materials_busy(&self) -> bool {
+        rustudio_render::matpack::busy()
+            || rustudio_render::matpack::generation() != self.material_gen
     }
 
     pub fn play_step(&self, dt: f32) -> f32 {
@@ -864,7 +933,42 @@ impl Game {
                 self.cam.fov_deg = fov;
             }
         }
+        self.apply_camera_projection_from_doc();
         true
+    }
+
+    /// Reads `ProjectionType`, `OrthographicMode`, `OrthographicSize`, `ViewStretch`,
+    /// and `FieldOfViewMode` from `Workspace.CurrentCamera` into `self.cam`.
+    pub fn apply_camera_projection_from_doc(&mut self) {
+        let Some(ws) = self.doc.workspace() else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        let cam = match self.doc.prop(ws, "CurrentCamera") {
+            Some(Variant::Ref(r)) if self.doc.exists(r) => Some(r),
+            _ => self.doc.find_child(ws, "Camera"),
+        };
+        let Some(cam) = cam else {
+            self.cam.ortho = None;
+            self.cam.stretch = 1.0;
+            self.cam.fov_mode = 0;
+            return;
+        };
+        self.cam.ortho = (rustudio_render::scene::enum_u32(self.doc.prop(cam, "ProjectionType")) == Some(1)).then(|| {
+            (
+                rustudio_core::doc::f32_of(self.doc.prop(cam, "OrthographicSize"))
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(35.0)
+                    .clamp(0.001, 100_000.0),
+                rustudio_render::scene::enum_u32(self.doc.prop(cam, "OrthographicMode")).unwrap_or(0),
+            )
+        });
+        self.cam.stretch = rustudio_core::doc::f32_of(self.doc.prop(cam, "ViewStretch"))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        self.cam.fov_mode = rustudio_render::scene::enum_u32(self.doc.prop(cam, "FieldOfViewMode")).unwrap_or(0);
     }
 
     /// Applies a persisted camera pose (e.g. from local per-place camera state)
@@ -893,6 +997,7 @@ impl Game {
         if fov_deg.is_finite() && (1.0..=120.0).contains(&fov_deg) {
             self.cam.fov_deg = fov_deg;
         }
+        self.apply_camera_projection_from_doc();
         self.sync_camera_to_doc();
         true
     }
@@ -920,6 +1025,12 @@ impl Game {
             if c.fov_deg.is_finite() && (1.0..=120.0).contains(&c.fov_deg) {
                 inst.properties
                     .insert(rbx_dom_weak::ustr("FieldOfView"), Variant::Float32(c.fov_deg));
+            }
+            if let Some((size, _)) = c.ortho {
+                if size.is_finite() && size > 0.0 {
+                    inst.properties
+                        .insert(rbx_dom_weak::ustr("OrthographicSize"), Variant::Float32(size.clamp(0.001, 100_000.0)));
+                }
             }
         }
     }
@@ -983,6 +1094,7 @@ impl Game {
         self.effects = Default::default();
         self.terrain_tris = 0;
         self.terrain_drawn = None;
+        self.terrain_rev = self.terrain_rev.wrapping_add(1);
         self.terrain_grid_sig = None;
         self.terrain_shared = None;
         self.terrain_params_dirty = true;
@@ -1036,8 +1148,14 @@ impl Game {
         let tris_mib = rustudio_core::assets::mesh_triangles_bytes() >> 20;
         let (col_q, col_n) = rustudio_physics::collision::stats();
         let (pcm_bytes, pcm_n) = rustudio_engine::runtime::domains::media::pcm_cache_stats();
-        let q_lvl = self.automatic_quality.profile().level();
+        let q_desc = self.quality_summary();
         let cpu_ms = self.quality_cpu_ms;
+        let lights_n = self.lighting.drawn_lights;
+        let fx_n = self.effects.drawn_count();
+        let clouds_on = u8::from(
+            self.quality_profile().is_none_or(|p| p.clouds())
+                && rustudio_render::clouds::look(&self.doc).is_some(),
+        );
         let (lua_s, lua_c) = self
             .play
             .as_ref()
@@ -1047,8 +1165,7 @@ impl Game {
             .as_ref()
             .map_or((0, 0, 0, 0), |s| s.play_diag_counts());
         format!(
-            "q=L{} cpu={:.1}ms {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
-            q_lvl,
+            "q={q_desc} cpu={:.1}ms lights={lights_n} fx={fx_n} cl={clouds_on} {render} | assets={}MiB tex_px={}MiB(q={}/{}) mesh(q={}/{}) tris={}MiB col=({}/{}) pcm={}MiB({}) lua=({}+{}MiB) cli=(orph={},dest={},slots={},phys={}) voxels={}MiB({}) scene_parts={}",
             cpu_ms,
             self.assets.memory_bytes() >> 20,
             self.textures.pixels_bytes() >> 20,
@@ -1071,6 +1188,48 @@ impl Game {
             voxels_chunks,
             self.scene.parts.len(),
         )
+    }
+
+    fn quality_summary(&self) -> String {
+        format_quality_summary(
+            self.quality_profile(),
+            self.is_playing(),
+            rustudio_engine::gui::share().saved_quality,
+            rustudio_core::rustudio_settings::performance_value("detail"),
+            rustudio_core::rustudio_settings::performance_value("shadows"),
+            rustudio_core::rustudio_settings::performance_value("ssao"),
+        )
+    }
+}
+
+fn format_quality_summary(
+    profile: Option<rustudio_render::quality::Profile>,
+    playing: bool,
+    saved_play_quality: Option<u8>,
+    detail: &str,
+    shadows: &str,
+    ssao: &str,
+) -> String {
+    if let Some(p) = profile {
+        let slider = playing && saved_play_quality.is_some_and(|lvl| lvl > 0);
+        if slider {
+            format!("slider(L{})", p.level())
+        } else {
+            format!("auto(L{})", p.level())
+        }
+    } else {
+        let d = match detail {
+            "low" => "low",
+            "medium" => "med",
+            _ => "high",
+        };
+        let sh = match shadows {
+            "off" => "off",
+            "reduced" => "red",
+            _ => "full",
+        };
+        let ao = if ssao == "off" { "off" } else { "on" };
+        format!("manual({d}/{sh}/{ao})")
     }
 }
 
@@ -1332,5 +1491,34 @@ mod native_safe_inset_tests {
         assert!(d1.flip);
         assert!(d1.flags.keyboard && d1.flags.mouse);
         assert_eq!(d1.flags.preferred, rustudio_core::devices::Preferred::KeyboardAndMouse);
+    }
+
+    #[test]
+    fn quality_summary_distinguishes_auto_slider_and_manual() {
+        use rustudio_render::quality::Profile;
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(10)), false, None, "high", "full", "on"),
+            "auto(L10)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(8)), true, Some(0), "high", "full", "on"),
+            "auto(L8)"
+        );
+        assert_eq!(
+            format_quality_summary(Some(Profile::at(12)), true, Some(6), "high", "full", "on"),
+            "slider(L12)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "high", "full", "on"),
+            "manual(high/full/on)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "medium", "reduced", "off"),
+            "manual(med/red/off)"
+        );
+        assert_eq!(
+            format_quality_summary(None, false, None, "low", "off", "off"),
+            "manual(low/off/off)"
+        );
     }
 }

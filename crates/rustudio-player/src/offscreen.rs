@@ -13,6 +13,11 @@
 //! Frames are paced at 60 Hz (a display's vsync, which a windowed test run
 //! gets from gamescope), or at `RUSTUDIO_HEADLESS_HZ`, except under --bench
 //! without it, which measures unpaced.
+//!
+//! `--device-scale S` draws at a device pixel scale, as a Roblox client on a
+//! HiDPI display: the GUI lays out in the `--window WxH` logical points and
+//! the frame (and every shot) is W × S by H × S device px, the egui pixels
+//! per point being S.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,9 +25,18 @@ use std::time::{Duration, Instant};
 use egui_wgpu::wgpu;
 
 pub struct Options {
+    /// The window in logical points (`--window WxH`).
     pub size: [u32; 2],
     pub render: bool,
     pub paced: bool,
+    /// Device px per logical point (`--device-scale`, 1 without it).
+    pub scale: f32,
+}
+
+/// `--device-scale S`: a positive device pixel scale up to 8 (Roblox
+/// clients run at 1, 1.25, 1.5, 2, 3 ...).
+pub fn parse_device_scale(v: &str) -> Option<f32> {
+    v.parse::<f32>().ok().filter(|s| s.is_finite() && *s > 0.0 && *s <= 8.0)
 }
 
 /// The wgpu device as eframe would make it (rustudio's limits and
@@ -270,10 +284,17 @@ pub fn run<A: eframe::App>(
     };
     let atlas_device_limit = rs.as_ref().map(|rs| rs.device.limits().max_texture_dimension_2d as usize);
     let mut font_limit = None;
-    let size = [opts.size[0].max(1), opts.size[1].max(1)];
+    let scale = if opts.scale.is_finite() && opts.scale > 0.0 { opts.scale } else { 1.0 };
+    // (device px: the window's logical points times the scale)
+    let size = [
+        ((opts.size[0].max(1) as f32 * scale).round() as u32).max(1),
+        ((opts.size[1].max(1) as f32 * scale).round() as u32).max(1),
+    ];
+    let points = egui::vec2(size[0] as f32 / scale, size[1] as f32 / scale);
     let frame = rs.as_ref().map(|rs| target(rs, size));
     let mut app = make(&ctx, rs.clone());
     let start = Instant::now();
+    let sim_start = rustudio_core::sim_clock::now();
     // RUSTUDIO_HEADLESS_HZ: another display rate (a 144 Hz monitor's vsync).
     let hz = std::env::var("RUSTUDIO_HEADLESS_HZ")
         .ok()
@@ -284,13 +305,15 @@ pub fn run<A: eframe::App>(
     let mut next = Instant::now();
     let mut events: Vec<egui::Event> = vec![egui::Event::WindowFocused(true)];
     loop {
+        let egui_time = if rustudio_core::sim_clock::on() {
+            rustudio_core::sim_clock::since(sim_start).as_secs_f64()
+        } else {
+            start.elapsed().as_secs_f64()
+        };
         let mut raw = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(size[0] as f32, size[1] as f32),
-            )),
-            time: Some(start.elapsed().as_secs_f64()),
-            predicted_dt: period.as_secs_f32(),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, points)),
+            time: Some(egui_time),
+            predicted_dt: rustudio_core::sim_clock::dt().unwrap_or_else(|| period.as_secs_f32()),
             max_texture_side: font_limit,
             focused: true,
             events: std::mem::take(&mut events),
@@ -298,11 +321,11 @@ pub fn run<A: eframe::App>(
         };
         {
             let v = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
-            v.native_pixels_per_point = Some(1.0);
+            v.native_pixels_per_point = Some(scale);
             v.focused = Some(true);
             v.inner_rect = raw.screen_rect;
             v.outer_rect = raw.screen_rect;
-            v.monitor_size = Some(egui::vec2(size[0] as f32, size[1] as f32));
+            v.monitor_size = Some(points);
         }
         app.raw_input_hook(&ctx, &mut raw);
         let mut out = ctx.run_ui(raw, |ui| {
@@ -504,16 +527,26 @@ pub fn wgpu_options(bench_mode: bool) -> egui_wgpu::WgpuConfiguration {
                 d.required_limits = rustudio_render::gpu_caps::required_limits(&adapter.limits());
                 // Studio HBAO writes its full-resolution R8 visibility UAV.
                 d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+                let adapter_info = adapter.get_info();
                 // Hardware per-fragment depth clamping for sun shadow cascades
                 // (prevents giant parts like Baseplate from clipping out of cascade 0).
-                d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers where
+                // depth clamping on depth-only passes can trigger TBDR faults.
+                if !rustudio_render::gpu_caps::skip_depth_clip_control(&adapter_info) {
+                    d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::DEPTH_CLIP_CONTROL;
+                }
                 // RUSTUDIO_GPU_TIMING: timestamp queries (gpu_timing.rs).
-                d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
+                // Skipped on PowerVR Rogue / A/B-Series Vulkan drivers to avoid
+                // per-frame query resolves and `"gpu timing read"` map_async
+                // readbacks on TBDR drivers.
+                if !rustudio_render::gpu_caps::skip_timestamp_queries(&adapter_info) {
+                    d.required_features |= rustudio_render::gpu_timing::features(adapter.features());
+                }
                 // The driver's pipeline cache, kept between runs (Vulkan;
                 // pipeline_cache.rs): a second start skips the shader compiles
                 // of its first. Skipped on PowerVR / low-limit Android Vulkan
                 // drivers whose pipeline-cache IO crashes on launch.
-                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter.get_info(), &adapter.limits()) {
+                if !rustudio_render::gpu_caps::skip_pipeline_cache(&adapter_info, &adapter.limits()) {
                     d.required_features |= adapter.features() & egui_wgpu::wgpu::Features::PIPELINE_CACHE;
                 }
                 // GPU memory in blocks sized for memory use (8-64 MB), not

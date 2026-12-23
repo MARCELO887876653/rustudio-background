@@ -64,7 +64,7 @@ pub(super) fn project_image(
     let (w, h, source) = wrap_source(texture)?;
     let triangles = transfer::map_uvs(&mesh, &cage, &Content::none(), origin, lo, hi)
         .map_err(|_| invalid("Failed to get mesh data for reference mesh part or cage."))?;
-    // The forward job clips at the image rectangle. Only the reverse
+    // The forward job clips at the image rectangle. Only the
     // transfer supplies per-vertex falloff weights to the rasterizer.
     wrap_image(lua, w, h, || {
         rasterize(

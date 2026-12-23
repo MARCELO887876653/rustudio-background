@@ -1,7 +1,7 @@
 //! Self-test step for Roblox's default player scripts in Play: the
 //! PlayerModule (ControlModule + CameraModule), Animate and Health come from
 //! the Studio install and drive the character and camera. Expected numbers
-//! were measured in offline Studio (docs/MECHANICS.md, "Player controller").
+//! were measured in offline Studio .
 
 use egui::{Event, Key, Modifiers, PointerButton, Vec2};
 use glam::Vec3;
@@ -210,7 +210,7 @@ impl SelfTest {
                 // CameraInput: 0.5° per pixel of mouse motion × the
                 // MouseSensitivity setting (0.52 by default): Studio 0.747
                 // turns 0.04538 rad for 10 px
-                // (checks/humanoid-physics/feel/traces/studio-ias.log).
+                // .
                 let scale = rustudio_core::rustudio_settings::play_mouse_sensitivity();
                 let expected = -200.0 * 0.5 * 0.52 * scale;
                 self.pm.ok &= (turned - expected).abs() < 2.0;

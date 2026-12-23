@@ -4,9 +4,9 @@
 //! Two Studio solvers share this module (Studio observations 2026-11-13):
 //! * `studio`: the legacy solver Studio 0.747 runs by default
 //!   (workspace.NextGenerationPhysicsSolver = Default): "Solve Batch" Studio,
-//!   dual LDL + PGS, rows from connector vtbl[10] (dual.rs; lanes DUAL, DUALROWS,
+//!  dual LDL + PGS, rows from connector dispatch (dual.rs; lanes DUAL, DUALROWS,
 //!   JOINT slot 10). This is the port's first target.
-//! * `studio-nextgen`: the primal solver being rolled out (rows from vtbl[11],
+//! * `studio-nextgen`: the primal solver being rolled out (rows from dispatch,
 //!   LINSYS assembly + sparse LDL, ITER Newton loop; lanes CONTACT, LINSYS, ITER).
 //! Shared: bodies, contact state (feature-id keyed connectors), joints, islands,
 //! external forces, integration and sleep (STEP).
@@ -37,9 +37,9 @@
 //!  9 sleep        step::sleep (STEP)
 //! ```
 //!
-//! Every solver decision that the reverse-engineering lanes have not specified yet
+//! Every solver decision that the specification have not specified yet
 //! is a `todo_spec!("LANE §n …")` hook naming the spec section it waits for
-//! (checks/humanoid-physics/solver/<LANE>.md). `RUSTUDIO_SOLVER_STRICT=1` makes the
+//! . `RUSTUDIO_SOLVER_STRICT=1` makes the
 //! first hook reached panic; otherwise each hook site prints `SOLVER-TODO` once.
 //! `grep -rn todo_spec src/solver` lists what is left. See solver/IMPLEMENT.md.
 
@@ -110,12 +110,12 @@ macro_rules! todo_spec {
     }};
 }
 
-/// Constants of the solver, one field per spec value (live flag or .rdata).
+/// Constants of the solver, one field per spec value (live flag or constant).
 /// The legacy path's per-batch config (cfg, Studio rescaled by
 /// Studio for the batch's level) is `dual::LevelCfg`.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// World tick (s): Studio's 1/240 (Studio -> .rdata Studio = 0.0041666669).
+    /// World tick (s): Studio's 1/240 (Studio -> ).
     pub h: f32,
     /// Largest number of contact connectors per pair: FeaturePoly keeps up to 8
     /// (CONTACT §2.1 / §2.2 step 9).

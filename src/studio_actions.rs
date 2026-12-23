@@ -3,7 +3,7 @@
 //! yet is disabled rather than faked.
 
 
-use egui::{Rect, RichText, Sense, Vec2};
+use egui::{Color32, Rect, RichText, Sense, Vec2};
 use rbx_dom_weak::types::{Ref, Variant};
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -14,7 +14,7 @@ use rustudio_render::render::MeshKind;
 use crate::studio_ui::{menu_rect_key, RunType, MENUS, M};
 use rustudio_engine::theme;
 
-/// Studio's File menu is 233 px wide (checks/ui/studio/menu-File.png);
+/// Studio's File menu is 233 px wide ;
 /// the account menu uses this width.
 pub const MENU_W: f32 = 228.0;
 
@@ -25,16 +25,26 @@ pub fn menu_item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, 
 }
 
 pub(crate) fn menu_item_at(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
+    command_item(ui, None, label, shortcut, enabled, checked, col, w)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn command_item(ui: &mut egui::Ui, command: Option<&str>, label: &str, shortcut: &str, enabled: bool, checked: Option<bool>, col: f32, w: f32) -> egui::Response {
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), sense);
     let p = ui.painter();
-    if enabled && resp.hovered() {
+    if enabled && resp.hovered() && !crate::editor_chrome::paint(p, r, rustudio_addons::chrome::Role::Hover) {
         p.rect_filled(r, 2.0, theme::hover_bg());
     }
     let c = if enabled { theme::text() } else { theme::text_dim() };
     if checked == Some(true) {
         let cr = Rect::from_center_size(egui::pos2(r.min.x + 11.0, r.center().y), Vec2::splat(14.0));
         rustudio_engine::ti::paint(p, cr, "check", c);
+    }
+    if let (None | Some(false), Some(action)) = (checked, command) {
+        let ir = Rect::from_center_size(egui::pos2(r.left() + 10.0, r.center().y), Vec2::splat(16.0));
+        let tint = if enabled { Color32::WHITE } else { Color32::from_white_alpha(120) };
+        crate::addons::paint_command_icon(p, ir, "menu", action, tint);
     }
     let font = egui::FontId::proportional(13.0);
     p.text(egui::pos2(r.min.x + 24.0, r.center().y), egui::Align2::LEFT_CENTER, label, font.clone(), c);
@@ -75,6 +85,32 @@ pub(crate) fn sub_label(label: &str) -> egui::RichText {
 }
 
 impl Editor {
+    /// Makes the Server the active Play view in multi-window: clears client
+    /// focus, inspection, and any inspect pin, then activates the Viewport tab.
+    pub(crate) fn activate_play_server_viewport(&mut self, ctx: &egui::Context) {
+        if let Some(p) = self.game.play.as_mut() {
+            p.focused_client = None;
+            p.inspected_client = None;
+        }
+        self.ui.play_inspect_pinned = false;
+        self.switch_to_viewport = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    /// Makes the given Client the active Play view in multi-window: opens and
+    /// focuses its tab, updates focus and inspection, and clears any inspect pin.
+    pub(crate) fn activate_play_client_tab(&mut self, _ctx: &egui::Context, idx: usize) {
+        if let Some(p) = self.game.play.as_mut() {
+            if let Some(w) = p.client_windows.get_mut(idx) {
+                w.open = true;
+                w.focus_requested = true;
+            }
+            p.focused_client = Some(idx);
+            p.inspected_client = Some(idx);
+        }
+        self.ui.play_inspect_pinned = false;
+    }
+
     /// The two instances a Model > Constraint action joins: the first two
     /// selected Attachments (or Bones) when there are two, else the first
     /// two selected parts. Studio's ConstraintTool needs two; rustudio
@@ -194,7 +230,7 @@ impl Editor {
                 self.native_tool_loaded(crate::plugin_host::builtin_suite::RIG_BUILDER_ID),
                 None,
             ),
-            "about" | "exit" | "beta_features" | "studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
+            "about" | "exit" | "beta_features" | "studio_settings" | "import_studio_settings" | "debug_report" | "check_updates" | "setup_screen" => (true, None),
             "debug_logging" => (true, Some(crate::debug_report::is_debug_logging_enabled())),
             "logs_folder" => (!cfg!(target_arch = "wasm32"), None),
             "auto_saves" => (!cfg!(target_arch = "wasm32"), Some(self.autosave.browser_open)),
@@ -412,6 +448,9 @@ impl Editor {
             "panel_bytecode" => (true, open("Bytecode")),
             a if a.starts_with("open_script:") || a.starts_with("bytecode_mode:") => (true, None),
             "panel_assistant" => (true, open("AI Assistant")),
+            "panel_generator" | "material_generator" => (true, open("Material Generator")),
+            "generate_mesh" => (true, Some(self.generator.mesh_popover_open)),
+            "generate_texture" => (true, Some(self.generator.tex_popover_open)),
             "insert_object" => (true, None),
             "reset_layout" => (true, None),
             "dock_all" => (!self.ui.popped.is_empty(), None),
@@ -511,7 +550,7 @@ impl Editor {
         })
     }
 
-    /// Inserts go into the first selected object, else Workspace (Studio).
+    /// Inserts go into the first selected object, else Workspace .
     pub fn insert_parent(&self) -> Ref {
         self.game.doc.selection.first().copied().unwrap_or(self.game.doc.default_parent())
     }
@@ -664,6 +703,7 @@ impl Editor {
             "auto_saves" => self.autosave.open_browser(),
             "beta_features" => self.ui.beta_features = Some(crate::beta_features::Dialog::open()),
             "studio_settings" => self.ui.studio_settings.open = true,
+            "import_studio_settings" => self.ui.studio_import.open_dialog(),
             "customize_shortcuts" => self.plugin_bar.shortcuts.open = true,
             "customize_theme" => self.ui.theme_customizer.open_for_active(),
             "manage_addons" => self.ui.manage_addons.open = !self.ui.manage_addons.open,
@@ -675,7 +715,7 @@ impl Editor {
             }
             a if a.starts_with("addon_cmd:") => {
                 let cmd_id = &a["addon_cmd:".len()..];
-                if let Err(err) = self.ui.addon_host.invoke_command(cmd_id) {
+                if let Err(err) = self.with_addon_host(|h| h.invoke_command(cmd_id)) {
                     self.warn(err);
                 }
             }
@@ -695,6 +735,7 @@ impl Editor {
                     .into_iter()
                     .find(|t| t.label().eq_ignore_ascii_case(want))
                 {
+                    self.ui.active_custom_tab = None;
                     self.ui.tab = tab;
                 }
             }
@@ -1066,7 +1107,9 @@ impl Editor {
             "server_clients" => self.start_run(RunType::ServerClients),
             "add_clients" => {
                 if let Some(new_idx) = self.add_play_client() {
-                    if let Some(w) = self
+                    if self.game.is_multi_window() {
+                        self.activate_play_client_tab(ctx, new_idx);
+                    } else if let Some(w) = self
                         .game
                         .play
                         .as_mut()
@@ -1090,13 +1133,7 @@ impl Editor {
                 });
                 if let Some(idx) = target {
                     if self.game.is_multi_window() {
-                        if let Some(p) = self.game.play.as_mut() {
-                            if let Some(w) = p.client_windows.get_mut(idx) {
-                                w.open = true;
-                                w.focus_requested = true;
-                            }
-                            p.focused_client = Some(idx);
-                        }
+                        self.activate_play_client_tab(ctx, idx);
                     } else {
                         self.show_play_client(idx);
                     }
@@ -1104,12 +1141,7 @@ impl Editor {
             }
             "server_viewport" => {
                 if self.game.is_multi_window() {
-                    if let Some(p) = self.game.play.as_mut() {
-                        p.focused_client = None;
-                        p.inspected_client = None;
-                    }
-                    self.switch_to_viewport = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.activate_play_server_viewport(ctx);
                 } else {
                     self.show_play_side(rustudio_engine::runtime::Side::Server);
                 }
@@ -1149,17 +1181,9 @@ impl Editor {
                             None => None,
                         };
                         if let Some(idx) = next {
-                            if let Some(w) = self
-                                .game
-                                .play
-                                .as_mut()
-                                .and_then(|p| p.client_windows.get_mut(idx))
-                            {
-                                w.open = true;
-                                w.focus_requested = true;
-                            }
+                            self.activate_play_client_tab(ctx, idx);
                         } else {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                            self.activate_play_server_viewport(ctx);
                         }
                     } else if count > 1 {
                         if showing == Side::Server {
@@ -1206,6 +1230,12 @@ impl Editor {
                 self.bytecode_panel.selected_fn = None;
             }
             "panel_assistant" => self.ui.panel_requests.push((Tab::Assistant, None)),
+            "panel_generator" => self.ui.panel_requests.push((Tab::Generator, None)),
+            "material_generator" => {
+                self.open_generator_tab(crate::generator_panel::GeneratorTab::Material);
+            }
+            "generate_mesh" => self.toggle_mesh_generator_popover(),
+            "generate_texture" => self.toggle_texture_generator_popover(),
             "insert_object" => {
                 let parent = self.insert_parent();
                 let at = ctx.content_rect().center() - Vec2::new(120.0, 200.0);
@@ -1392,7 +1422,7 @@ impl Editor {
 
     /// Plugins > Save as Local Plugin: the selection as a model file in the
     /// local Plugins folder, named after the first selected object, then
-    /// loaded at once (Studio).
+    /// loaded at once .
     pub fn save_local_plugin(&mut self) {
         if self.game.doc.selection.is_empty() {
             self.warn("Select the plugin's objects in the Explorer first");
@@ -1560,8 +1590,10 @@ impl Editor {
             } else {
                 // Studio's desktop title bar is 32 px including the frame margins.
                 ui.spacing_mut().button_padding.x = 7.0;
-                let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
-                crate::icons::paint_menu_logo(ui.painter(), badge);
+                if !crate::editor_chrome::native_frame() {
+                    let (badge, _) = ui.allocate_exact_size(egui::vec2(20.0, 28.0), Sense::hover());
+                    crate::icons::paint_menu_logo(ui.painter(), badge);
+                }
             }
             for (title, items) in MENUS {
                 let expected_popup_id = ui.next_auto_id().with("popup");
@@ -1592,7 +1624,7 @@ impl Editor {
             if close {
                 chosen = Some("exit".into());
             }
-            if title_rect.width() > 0.0 {
+            if title_rect.width() > 0.0 && (!crate::editor_chrome::native_frame() || self.game.doc.cloud.is_some()) {
                 #[cfg(not(target_arch = "wasm32"))]
                 let cloud = match &self.game.doc.cloud {
                     Some(o) => {
@@ -1637,11 +1669,15 @@ impl Editor {
     pub(crate) fn menu_items(&mut self, ui: &mut egui::Ui, items: &'static [M], chosen: &mut Option<String>) {
         let (col, w) = menu_metrics(ui, items, &mut self.ui.shortcuts);
         ui.set_width(w);
+        let gutter = crate::editor_chrome::has(rustudio_addons::chrome::Role::Gutter).then(|| {
+            (ui.painter().add(egui::Shape::Noop), ui.cursor().min)
+        });
         for m in items {
             match m {
                 M::S => {
                     ui.separator();
                 }
+                M::I(_, _, "show_status_bar") if rustudio_core::rustudio_settings::touch_device() => continue,
                 M::I(label, sc, a) => {
                     let label = if *a == "group" && self.game.doc.should_group_as_frame(&self.game.doc.selection) {
                         "Group as Frame"
@@ -1650,7 +1686,7 @@ impl Editor {
                     };
                     let (en, ck) = self.action_state(a);
                     let eff_sc = self.ui.shortcuts.menu_display_shortcut(a, sc);
-                    if menu_item_at(ui, label, &eff_sc, en, ck, col, w).clicked() {
+                    if command_item(ui, Some(a), label, &eff_sc, en, ck, col, w).clicked() {
                         *chosen = Some(a.to_string());
                         ui.close();
                     }
@@ -1686,6 +1722,10 @@ impl Editor {
                     });
                 }
             }
+        }
+        if let Some((idx, start)) = gutter {
+            let rect = Rect::from_min_max(start, egui::pos2(start.x + 21.0, ui.cursor().top()));
+            ui.painter().set(idx, crate::editor_chrome::gutter(rect));
         }
     }
 
@@ -1735,6 +1775,10 @@ impl Editor {
         if std::mem::take(&mut self.ui.studio_settings.open_theme_customizer_requested) {
             self.ui.theme_customizer.open_for_active();
         }
+        if std::mem::take(&mut self.ui.studio_settings.open_import_studio_requested) {
+            self.ui.studio_import.open_dialog();
+        }
+        self.studio_import_ui(ctx);
         crate::studio_settings::tick();
         rustudio_core::rustudio_settings::tick();
     }
@@ -1806,11 +1850,24 @@ impl Editor {
             self.ui.panel_requests.push((tab, Some(true)));
         }
         for cmd_id in reqs.run_commands {
-            if let Err(err) = self.ui.addon_host.invoke_command(&cmd_id) {
+            if let Err(err) = self.with_addon_host(|h| h.invoke_command(&cmd_id)) {
                 self.warn(err);
             }
         }
         self.apply_addon_doc_commands();
+    }
+
+    /// Runs an `AddonHost` closure with lazy access to the Edit `Document`
+    /// (skips live-doc binding while Play's transient DataModel is active).
+    pub(crate) fn with_addon_host<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::addons::host::AddonHost) -> R,
+    ) -> R {
+        if self.game.play.is_some() || self.game.is_play_starting() {
+            f(&mut self.ui.addon_host)
+        } else {
+            self.ui.addon_host.with_doc(&self.game.doc, f)
+        }
     }
 
     /// Drains any queued `rustudio.doc.*` / `rustudio.ui.open_panel` commands
@@ -1821,8 +1878,11 @@ impl Editor {
         if cmds.is_empty() {
             return;
         }
+        if self.game.play.is_some() || self.game.is_play_starting() {
+            return;
+        }
         let prev_sel = self.game.doc.selection.clone();
-        let snap = self.ui.addon_host.doc_snapshot();
+        let snap = self.ui.addon_host.doc_snapshot_for(&self.game.doc);
         let effects = crate::addons::doc_bridge::apply_doc_commands(&mut self.game.doc, &snap, cmds);
         for (script_ref, line) in effects.open_scripts {
             self.open_script.push(script_ref);
@@ -1841,17 +1901,43 @@ impl Editor {
             }
         }
         if effects.mutated {
-            self.ui.addon_host.sync_document(&self.game.doc);
+            self.ui.addon_host.sync_document_lazy(&self.game.doc);
         }
     }
 
     /// Per-frame tick for the programmable Luau addon host: reconciles VMs with
-    /// registry/enabled/permission changes, syncs document snapshots/events,
+    /// registry/enabled/permission changes, lazily syncs Edit document metadata/events,
     /// drains logs to Output, and opens `default_open` panels.
     pub fn addons_host_tick(&mut self, ctx: &egui::Context) {
+        let _prof = rustudio_core::bench::scope("addons_host_tick");
+        let signed_in = self.game.account.signed_in();
+        let user_id = self.game.account.user_id();
+        let (username, display_name) = self
+            .game
+            .account
+            .profile()
+            .map(|p| (p.name.as_str(), p.display_name.as_str()))
+            .unwrap_or(("", ""));
+        #[cfg(not(target_arch = "wasm32"))]
+        let shared_client = self.game.account.shared_client();
+        self.ui.addon_host.sync_roblox_auth(
+            signed_in,
+            user_id,
+            Some(username),
+            Some(display_name),
+            #[cfg(not(target_arch = "wasm32"))]
+            shared_client,
+        );
         self.ui.addon_host.sync_if_needed();
-        self.ui.addon_host.sync_document(&self.game.doc);
-        self.apply_addon_doc_commands();
+        if self.game.play.is_none() && !self.game.is_play_starting() {
+            self.ui.addon_host.sync_document_lazy(&self.game.doc);
+            self.apply_addon_doc_commands();
+        } else {
+            // While Play's transient DataModel is active, pause Edit-doc snapshot syncing
+            // so per-frame Play mutations never rebuild full DOM snapshots or fire spurious
+            // `doc.on_place_opened` events.
+            let _ = self.ui.addon_host.drain_doc_commands();
+        }
         for (is_warn, msg) in self.ui.addon_host.drain_output_lines() {
             if is_warn {
                 self.warn(msg);
@@ -1889,7 +1975,7 @@ impl Editor {
                     self.run_action(id);
                 }
                 crate::addons::palette::PaletteAction::AddonCommand(full_id) => {
-                    if let Err(err) = self.ui.addon_host.invoke_command(&full_id) {
+                    if let Err(err) = self.with_addon_host(|h| h.invoke_command(&full_id)) {
                         self.warn(err);
                     }
                     self.apply_addon_doc_commands();
@@ -1928,7 +2014,7 @@ impl Editor {
 
     /// Renders open custom addon modal dialogs (`rustudio.ui.register_modal` / `open_modal`).
     pub fn addon_modals_ui(&mut self, ctx: &egui::Context) {
-        self.ui.addon_host.render_modals(ctx);
+        self.with_addon_host(|h| h.render_modals(ctx));
         self.apply_addon_doc_commands();
     }
 
@@ -2083,6 +2169,9 @@ impl Editor {
     /// Start Page template places, or places owned by a different Roblox user
     /// when not in a live Team Create session (routing instead to "Publish As").
     pub(crate) fn can_direct_publish_cloud(&self) -> bool {
+        if self.live_team_create_read_only() {
+            return false;
+        }
         can_direct_publish_cloud_origin(
             self.game.doc.cloud.as_ref(),
             self.live_team_create_ids().is_some(),
@@ -2333,5 +2422,93 @@ mod weld_tool_tests {
         ed.focus_selection();
         assert_eq!(ed.game.cam.mode, rustudio_render::camera::CameraMode::Orbit);
         assert!((ed.game.cam.focus - glam::Vec3::new(12.0, 5.0, -8.0)).length() < 1e-3);
+    }
+
+    #[test]
+    fn menu_bar_hover_switches_between_open_dropdowns() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let step = |events: Vec<egui::Event>, t: f64| {
+            let mut rects = [egui::Rect::NOTHING; 3];
+            let mut ids = [egui::Id::NULL; 3];
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(t),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::Panel::top("test_menu_bar").show(ui, |ui| {
+                    egui::MenuBar::new().ui(ui, |ui| {
+                        for (idx, label) in ["File", "Edit", "View"].iter().enumerate() {
+                            let r = ui.menu_button(*label, |ui| {
+                                let _ = ui.button(format!("{label} Action"));
+                            });
+                            rects[idx] = r.response.rect;
+                            ids[idx] = egui::Popup::default_response_id(&r.response);
+                        }
+                    });
+                });
+            });
+            out.textures_delta.clear();
+            (rects, ids)
+        };
+
+        // Initial layout pass.
+        let (rects, ids) = step(vec![], 0.0);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Hovering Edit while no menu is open must NOT open Edit.
+        let (rects, ids) = step(vec![egui::Event::PointerMoved(rects[1].center())], 0.1);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Clicking File opens File.
+        let p0 = rects[0].center();
+        let (rects, ids) = step(
+            vec![
+                egui::Event::PointerMoved(p0),
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p0,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            0.2,
+        );
+        assert!(egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over Edit while File is open immediately switches to Edit.
+        let (rects, ids) = step(vec![egui::Event::PointerMoved(rects[1].center())], 0.3);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[1]));
+
+        // Moving pointer over View immediately switches to View.
+        let (_rects, ids) = step(vec![egui::Event::PointerMoved(rects[2].center())], 0.4);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[1]));
+        assert!(egui::Popup::is_id_open(&ctx, ids[2]));
+
+        // Pressing Escape closes View; subsequent hover over File must NOT reopen File.
+        let (rects, ids) = step(
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            0.5,
+        );
+        assert!(!egui::Popup::is_id_open(&ctx, ids[2]));
+        let (_, ids) = step(vec![egui::Event::PointerMoved(rects[0].center())], 0.6);
+        assert!(!egui::Popup::is_id_open(&ctx, ids[0]));
     }
 }

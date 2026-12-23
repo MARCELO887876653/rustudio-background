@@ -2,7 +2,7 @@
 //! frame and drawn with translucent geometry in the 3D scene (world_gui.rs),
 //! so the scene's depth hides them and LightInfluence / Brightness, the
 //! scene's tone curve and its fog apply as in Studio's ParticleCustomFS and
-//! TrailFSLight (docs/MECHANICS.md "Round 25").
+//! trail lighting .
 //!
 //! As in Studio, the CPU simulates and writes one record per particle (its
 //! ParticleCustomVS makes the quad from it) and world-space strip vertices
@@ -150,7 +150,7 @@ pub fn set_texture_offset(doc_id: u64, beam: Ref, offset: f32) {
 /// its centre moved FX_LIGHT_TOWARD_CAMERA toward the camera
 /// (ParticleLightingVS / FS: min(LightMap + Ambient + SkyAmbient ×
 /// skylight, cap) + Lamp0 × sun visibility, no N·L), and trails / beams per
-/// pixel at the point (TrailFSLight: the same, the sun also × the shadow
+/// pixel at the point (trail lighting: the same, the sun also × the shadow
 /// map). rustudio reads the same terms on the GPU (world_gui.rs fx_scene,
 /// from these values, the light-grid texture and the lights buffer; this
 /// CPU copy is the reference for tests and RUSTUDIO_FX_LIGHT_CHECK), per
@@ -621,15 +621,37 @@ fn attachment_world(d: &Document, a: Ref) -> Option<Xform> {
     rustudio_core::attachment::world(d, a, true)
 }
 
-/// What an attachment's world frame reads (attachment::world): it, and
-/// its ancestors up to and including the first BasePart.
+/// What an attachment's world frame reads (`attachment::world`): it, its
+/// ancestors up to and including the first `BasePart`, `Model` (excluding
+/// `WorldRoot`), or `Camera`, plus a hosting `Model`'s pivot dependencies
+/// (`PrimaryPart`, or descendant `BasePart`s when neither `PrimaryPart` nor
+/// `WorldPivotData` is set).
 fn chain_of(d: &Document, a: Ref, out: &mut Vec<Ref>) {
     let mut cur = a;
     for _ in 0..64 {
         let Some(i) = d.dom.get_by_ref(cur) else { return };
         out.push(cur);
-        if cur != a && (doc::is_a(&i.class, "BasePart") || i.class == "Camera") {
-            return;
+        if cur != a {
+            if doc::is_a(&i.class, "BasePart") || i.class == "Camera" {
+                return;
+            }
+            if rustudio_core::attachment::is_model_host(&i.class) {
+                if let Some(pp) = reference(d, cur, "PrimaryPart")
+                    .filter(|&p| d.class_of(p).is_some_and(|c| doc::is_a(&c, "BasePart")))
+                {
+                    out.push(pp);
+                } else if !matches!(
+                    i.properties.get(&rbx_dom_weak::ustr("WorldPivotData")),
+                    Some(Variant::OptionalCFrame(Some(_)) | Variant::CFrame(_))
+                ) {
+                    for desc in d.dom.descendants_of(cur) {
+                        if doc::is_a(&desc.class, "BasePart") && desc.class != "Terrain" {
+                            out.push(desc.referent());
+                        }
+                    }
+                }
+                return;
+            }
         }
         cur = i.parent();
     }
@@ -2714,7 +2736,7 @@ fn strip(
         // (the glass in front dims it on the GPU, at the row's centre)
         let alpha = (1.0 - transparency.at((t - fade_back).max(0.0), 0.0)).clamp(0.0, 1.0) * look.alpha;
         let col = unpremul(color.at(t), alpha);
-        // Lit at the row's centre (TrailFSLight reads the grid at the
+        // Lit at the row's centre (trail lighting reads the grid at the
         // pixel; here per row), on the GPU; the CPU's for the check.
         let check = if view.check { view.check(view.light_at(look, shifted, &lights), glass, shifted) } else { [0.0; 3] };
         // The image runs with its Y along the strip (Y 0 at Attachment0 /
@@ -3100,6 +3122,11 @@ impl Effects {
     /// This frame's effects for the transparency pass (once per `frame`).
     pub fn drawn(&mut self) -> Option<&FxFrame> {
         std::mem::take(&mut self.fresh).then_some(&self.out)
+    }
+
+    /// Number of effect draw calls recorded in the last rendered frame.
+    pub fn drawn_count(&self) -> usize {
+        self.out.draws.len()
     }
 
     /// The last submission included a beam that samples local radiance.
@@ -4049,6 +4076,103 @@ mod tests {
             let dir = beam_tangent(ctrl, t, tan, Vec3::X);
             assert!(dir.dot((b - a).normalize()) > 0.99999);
         }
+    }
+
+    #[test]
+    fn beam_on_model_attachments_follows_world_pivot_and_primary_part() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut d = Document::new_place();
+        let ws = d.workspace().unwrap();
+        let pivot0 = Xform {
+            pos: Vec3::new(20.0, 5.0, -10.0),
+            rot: Mat3::from_rotation_y(std::f32::consts::FRAC_PI_2),
+        };
+        let model = d.insert(
+            ws,
+            InstanceBuilder::new("Model")
+                .with_property("WorldPivotData", Variant::OptionalCFrame(Some(pivot0.to_cframe()))),
+        );
+        let a0_local = Xform { pos: Vec3::new(0.0, 0.0, -4.0), rot: Mat3::IDENTITY };
+        let a1_local = Xform { pos: Vec3::new(0.0, 0.0, 4.0), rot: Mat3::IDENTITY };
+        let a0 = d.insert(
+            model,
+            InstanceBuilder::new("Attachment").with_property("CFrame", Variant::CFrame(a0_local.to_cframe())),
+        );
+        let a1 = d.insert(
+            model,
+            InstanceBuilder::new("Attachment").with_property("CFrame", Variant::CFrame(a1_local.to_cframe())),
+        );
+        let _beam = d.insert(
+            model,
+            InstanceBuilder::new("Beam")
+                .with_property("Attachment0", Variant::Ref(a0))
+                .with_property("Attachment1", Variant::Ref(a1))
+                .with_property("Width0", Variant::Float32(2.0))
+                .with_property("Width1", Variant::Float32(2.0))
+                .with_property("Segments", Variant::Int32(2)),
+        );
+
+        let mut fx = Effects::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let light = SceneLight::default();
+        let mut tex_fn = |_: &str| Some(TextureId::User(1));
+        let mut beam_center = |fx: &mut Effects, d: &mut Document, target: Vec3| -> Vec3 {
+            let cam = Camera {
+                pos: target + Vec3::new(0.0, 10.0, 20.0),
+                yaw: 0.0,
+                pitch: -0.4,
+                ..Camera::default()
+            };
+            fx.frame(FrameIn {
+                quality: None,
+                doc: d,
+                cam: &cam,
+                rect,
+                dt: 1.0 / 60.0,
+                texture: &mut tex_fn,
+                light: &light,
+                glass: &[],
+                server: None,
+            });
+            let drawn = fx.drawn().expect("expected Beam FxFrame");
+            assert!(!drawn.strips.is_empty(), "expected Beam strip vertices");
+            let sum = drawn.strips.iter().fold(Vec3::ZERO, |acc, v| acc + Vec3::from(v.pos));
+            sum / drawn.strips.len() as f32
+        };
+
+        // 1. Initial WorldPivotData placement: midpoint must sit at pivot0.pos.
+        let c0 = beam_center(&mut fx, &mut d, pivot0.pos);
+        assert!((c0 - pivot0.pos).length() < 1e-3, "initial beam center {c0:?} != {:?}", pivot0.pos);
+
+        // 2. Updating WorldPivotData invalidates cached Beam pose and moves the Beam.
+        let pivot1 = Xform { pos: Vec3::new(-30.0, 12.0, 15.0), rot: Mat3::IDENTITY };
+        d.set_prop_live(
+            model,
+            rbx_dom_weak::ustr("WorldPivotData"),
+            Variant::OptionalCFrame(Some(pivot1.to_cframe())),
+        );
+        let c1 = beam_center(&mut fx, &mut d, pivot1.pos);
+        assert!((c1 - pivot1.pos).length() < 1e-3, "moved beam center {c1:?} != {:?}", pivot1.pos);
+
+        // 3. Assigning a PrimaryPart and moving PrimaryPart.CFrame refreshes the Beam too.
+        let pp = d.insert(
+            model,
+            InstanceBuilder::new("Part").with_property(
+                "CFrame",
+                Variant::CFrame(Xform { pos: Vec3::new(50.0, 3.0, 0.0), rot: Mat3::IDENTITY }.to_cframe()),
+            ),
+        );
+        d.set_prop_live(model, rbx_dom_weak::ustr("PrimaryPart"), Variant::Ref(pp));
+        let c2 = beam_center(&mut fx, &mut d, Vec3::new(50.0, 3.0, 0.0));
+        assert!((c2 - Vec3::new(50.0, 3.0, 0.0)).length() < 1e-3, "primary-part beam center {c2:?}");
+
+        d.set_prop_live(
+            pp,
+            rbx_dom_weak::ustr("CFrame"),
+            Variant::CFrame(Xform { pos: Vec3::new(75.0, 8.0, -4.0), rot: Mat3::IDENTITY }.to_cframe()),
+        );
+        let c3 = beam_center(&mut fx, &mut d, Vec3::new(75.0, 8.0, -4.0));
+        assert!((c3 - Vec3::new(75.0, 8.0, -4.0)).length() < 1e-3, "moved primary-part beam center {c3:?}");
     }
 
     #[test]

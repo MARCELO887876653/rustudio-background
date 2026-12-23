@@ -1,7 +1,7 @@
 //! Self-test step for material textures: legacy surfaces drawn from
 //! Studio's studs.dds, Studio's default terrain colours, and a
 //! MaterialVariant's ColorMap. Reference values were read from an offline Studio
-//! Studio at the same view (docs/MECHANICS.md, "Materials").
+//! Studio at the same view .
 
 use glam::Vec3;
 use rbx_dom_weak::types::{ContentId, Enum};

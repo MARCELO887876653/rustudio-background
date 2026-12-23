@@ -52,6 +52,8 @@ impl CameraKey {
 impl BeeAnimatePlugin {
     pub fn footer(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>, act: &mut BeeExtrasAction) {
         let mut focus = None;
+        let mut import_cmd: Option<crate::anim_editor::ui_menus::MenuCommand> = None;
+        let has_rig = self.inner.state.rig_cache.root_ref.is_some();
         let p = &mut self.project;
         let compact = ui.available_width() < 230.;
         ui.spacing_mut().button_padding = Vec2::new(5., 2.);
@@ -84,6 +86,7 @@ impl BeeAnimatePlugin {
                         }
                     }
                     for (name, kind) in [
+                        ("Rig & Accessories", ProToolTab::Rig),
                         ("Motion tools", ProToolTab::RetimePhysics),
                         ("Camera", ProToolTab::PropsCamera),
                         ("Pose library", ProToolTab::PosesExport),
@@ -94,6 +97,26 @@ impl BeeAnimatePlugin {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    ui.add_enabled_ui(has_rig, |ui| {
+                        ui.menu_button("Import animation", |ui| {
+                            use crate::anim_editor::ui_menus::MenuCommand;
+                            if ui.button("From FBX Animation…").clicked() {
+                                import_cmd = Some(MenuCommand::ImportFbx);
+                                ui.close();
+                            }
+                            if ui.button("From File (.rbxm/.rbxmx)…").clicked() {
+                                import_cmd = Some(MenuCommand::ImportRbxm);
+                                ui.close();
+                            }
+                            if ui.button("From Roblox…").clicked() {
+                                import_cmd = Some(MenuCommand::ImportFromRoblox);
+                                ui.close();
+                            }
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text("Select a rig first to import an animation.");
                     ui.separator();
                     if ui.button("Open project…").clicked() {
                         Self::dialog(ctx, false);
@@ -155,6 +178,57 @@ impl BeeAnimatePlugin {
                     }
                 });
             }
+            let quick_rig_label = if has_rig {
+                let acc_welded = self
+                    .inner
+                    .state
+                    .rig_cache
+                    .root_ref
+                    .map(|r| {
+                        super::rig_setup::scan_rig_accessories(ctx.doc, r)
+                            .into_iter()
+                            .filter(|a| {
+                                matches!(
+                                    a.status,
+                                    super::rig_setup::AccessoryAnimStatus::Welded { .. }
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if let Some((_, name, _, _)) = self
+                    .inner
+                    .state
+                    .rig_cache
+                    .root_ref
+                    .and_then(|r| super::rig_setup::selection_attachable_to_rig(ctx.doc, r))
+                {
+                    let short = if name.chars().count() > 14 {
+                        format!("{}…", name.chars().take(12).collect::<String>())
+                    } else {
+                        name
+                    };
+                    Some(format!("+ Rig/Attach {short}"))
+                } else if acc_welded > 0 && !compact {
+                    Some(format!(
+                        "Accessories ({acc_welded})"
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(lbl) = quick_rig_label {
+                if ui
+                    .button(RichText::new(lbl).size(11.5))
+                    .on_hover_text("Open Rig & Accessories tools")
+                    .clicked()
+                {
+                    self.extras.pro_tab = ProToolTab::Rig;
+                    self.extras.inspector_open = true;
+                }
+            }
             if !p.message.is_empty() && ui.available_width() > 70. {
                 ui.add(egui::Label::new(RichText::new(&p.message).size(11.)).truncate())
                     .on_hover_text(&p.message);
@@ -165,6 +239,42 @@ impl BeeAnimatePlugin {
             self.project.overview = false;
             self.project.playing = false;
         }
+        if let Some(cmd) = import_cmd {
+            self.project.overview = false;
+            self.project.playing = false;
+            self.inner.state.playback.set_play_state(PlayState::Pause);
+            self.inner.handle_menu_cmd(cmd, ctx);
+        }
+    }
+    pub(crate) fn step_scene_playback(&mut self, from_tick: i32, dt: f32) -> Option<i32> {
+        if !self.project.playing {
+            return None;
+        }
+        let end = self.end_tick();
+        if end <= 0 {
+            self.project.playing = false;
+            return None;
+        }
+        let p = &mut self.project;
+        p.clock += dt.min(0.1) as f64 * RATE as f64;
+        let wraps = if p.looping {
+            (p.clock / end as f64).floor() as u32
+        } else {
+            0
+        };
+        if p.clock >= end as f64 {
+            if p.looping {
+                p.clock %= end as f64;
+            } else {
+                p.clock = end as f64;
+                p.playing = false;
+            }
+        }
+        let next = p.clock.round() as i32;
+        if let Some(preview) = &mut self.inner.state.event_preview {
+            preview.advance(from_tick, next, end, false, wraps);
+        }
+        Some(next)
     }
     pub fn scene_ui(&mut self, ui: &mut Ui, ctx: &mut NativeHostCtx<'_>) {
         let theme = AceTheme::from_egui(ui.visuals());
@@ -184,26 +294,7 @@ impl BeeAnimatePlugin {
         }
         let fps = self.inner.state.frame_rate.max(1);
         let step = super::ops::ticks_per_frame(fps).max(1);
-        if self.project.playing {
-            let p = &mut self.project;
-            p.clock += ui.input(|i| i.stable_dt).min(0.1) as f64 * RATE as f64;
-            let wraps = if p.looping {
-                (p.clock / end as f64).floor() as u32
-            } else {
-                0
-            };
-            if p.clock >= end as f64 {
-                if p.looping {
-                    p.clock %= end as f64
-                } else {
-                    p.clock = end as f64;
-                    p.playing = false
-                }
-            }
-            let next = p.clock.round() as i32;
-            if let Some(preview) = &mut self.inner.state.event_preview {
-                preview.advance(t, next, end, false, wraps);
-            }
+        if let Some(next) = self.step_scene_playback(t, ui.input(|i| i.stable_dt)) {
             t = next;
             ui.ctx().request_repaint();
         }
@@ -560,13 +651,17 @@ impl BeeAnimatePlugin {
         ui.spacing_mut().slider_width = 121.;
         let t = AceTheme::from_egui(ui.visuals());
         ui.horizontal(|ui| {
-            let width = (ui.available_width() - 3. * ui.spacing().item_spacing.x) / 4.;
-            for (kind, name, icon) in [
+            let tabs = [
+                (ProToolTab::Rig, "Rig", "link"),
                 (ProToolTab::RetimePhysics, "Motion", "wave-sine"),
                 (ProToolTab::PropsCamera, "Camera", "camera"),
                 (ProToolTab::PosesExport, "Poses", "body-scan"),
                 (ProToolTab::Track, "Track", "timeline"),
-            ] {
+            ];
+            let width =
+                (ui.available_width() - (tabs.len() - 1) as f32 * ui.spacing().item_spacing.x)
+                    / tabs.len() as f32;
+            for (kind, name, icon) in tabs {
                 let selected = self.extras.pro_tab == kind;
                 let (r, resp) = ui.allocate_exact_size(Vec2::new(width, 50.), Sense::click());
                 if selected || resp.hovered() {
@@ -626,6 +721,9 @@ impl BeeAnimatePlugin {
                         ctx.cam,
                         &mut act,
                     );
+                }
+                ProToolTab::Rig => {
+                    self.rig_tools_ui(ui, ctx, &mut act);
                 }
                 ProToolTab::Track => {
                     self.track_list(ui, ctx);

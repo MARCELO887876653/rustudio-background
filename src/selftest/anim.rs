@@ -474,7 +474,7 @@ print('animation-semantics-pass')
     }
 
     /// The Laser Tag blaster rules measured in Studio 0.744 through Studio
-    /// (checks/laser-tag-parity/anim/findings.md).
+    /// .
     #[test]
     fn laser_tag_blaster_animation_semantics() {
         run(r#"

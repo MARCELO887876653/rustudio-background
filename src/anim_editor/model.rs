@@ -1198,6 +1198,8 @@ pub struct Metadata {
     pub is_channel_animation: bool,
     pub guid: String,
     pub ik_targets: BTreeMap<String, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authored_hip_height: Option<f32>,
 }
 
 impl Default for Metadata {
@@ -1212,6 +1214,7 @@ impl Default for Metadata {
             is_channel_animation: false,
             guid: generate_guid(),
             ik_targets: BTreeMap::new(),
+            authored_hip_height: None,
         }
     }
 }

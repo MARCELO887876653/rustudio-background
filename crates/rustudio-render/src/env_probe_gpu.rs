@@ -264,7 +264,7 @@ impl ProbeGpu {
             Task::Pyramid => {
                 // FastConvDownsamplePS: each level from the one above,
                 // CB3[0].z = 1 / its size (fits Studio's captured mips best:
-                // checks/laser-tag-parity/render/findings.md).
+                // ).
                 for m in 1..LEVELS {
                     let size = (SIZE >> m).max(1) as f32;
                     for f in 0..6 {
@@ -354,7 +354,7 @@ pub fn face_basis(face: u32) -> (Vec3, Vec3) {
 
 
 /// FastConvolutionPS CB4: the 960 bytes Studio uploads (copied from
-/// .rdata Studio..Studio; checks/laser-tag-parity/render/
+///
 /// native-traced/convolution-cb4.json). Per level (mip 1, mip 2): 30 vec4,
 /// tangent / bitangent / normal weights, source lod, tap weight (6 each).
 pub const CONVOLUTION: [[f32; 4]; 60] = [

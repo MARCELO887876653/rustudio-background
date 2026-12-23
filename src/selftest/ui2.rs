@@ -11,7 +11,7 @@
 //! - `output-studio-format`: prints, warnings, errors and system lines take
 //!   Studio's kinds, colours and "message - Script:line" form;
 //! - `properties-studio-order`: a Part's Properties rows come in Studio's
-//!   categories and order (checks/ui/studio/props-Part-*.png).
+//!  categories and order .
 
 use egui::{Event, Modifiers, PointerButton, Pos2};
 use glam::Vec3;

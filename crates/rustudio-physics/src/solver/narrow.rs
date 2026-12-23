@@ -19,7 +19,7 @@ pub const CLASS_BALL: u8 = 1;
 pub const CLASS_BLOCK: u8 = 2;
 pub const CLASS_POLY: u8 = 3;
 
-/// Poly mesh kinds (geometry vtbl, GEOM §3.1).
+/// Poly mesh kinds (geometry kind, GEOM §3.1).
 pub const MESH_BLOCK: u8 = 0;
 pub const MESH_WEDGE: u8 = 1;
 pub const MESH_CORNER: u8 = 2;
@@ -29,7 +29,7 @@ pub const MESH_CORNER: u8 = 2;
 /// connector (contact).
 pub const KIND_BALL: u8 = 5;
 
-/// .rdata Studio: the size clamp of block half extents.
+/// : the size clamp of block half extents.
 const MIN_SIZE: f32 = 0.05;
 
 #[derive(Debug, Clone, Copy)]
@@ -205,7 +205,7 @@ fn shape_parts(sh: &dyn rp::Shape) -> Option<(u8, u8, Vec3, f32)> {
     Some((CLASS_POLY, mesh, size, 0.0))
 }
 
-/// Wedge vertices (.rdata Studio, × size·0.5 signs): v0 (+,+,+) v1 (+,−,+)
+/// Wedge vertices : v0 (+,+,+) v1 (+,−,+)
 /// v2 (+,−,−) v3 (−,+,+) v4 (−,−,+) v5 (−,−,−) (GEOM §3.1).
 pub const WEDGE_SIGNS: [[i8; 3]; 6] = [[1, 1, 1], [1, -1, 1], [1, -1, -1], [-1, 1, 1], [-1, -1, 1], [-1, -1, -1]];
 /// Corner wedge: v0 (+,−,+) v1 (+,−,−) v2 (−,−,−) v3 (−,−,+) v4 (+,+,−).
@@ -307,7 +307,7 @@ pub fn first_is_a(s1: &Shape, s2: &Shape, c1: u64, c2: u64) -> bool {
     (c1 < c2) != high
 }
 
-/// Whether narrow.rs makes this pair's contacts (else parry's manifolds are used).
+/// Whether narrow.rs makes this pair's contacts (else parry's manifolds are ).
 pub fn handles(a: &Shape, b: &Shape) -> bool {
     a.class <= CLASS_POLY && b.class <= CLASS_POLY
 }
@@ -350,9 +350,9 @@ pub fn collide(a: &Shape, b: &Shape, st: &mut PairState, margin: f32, out: &mut 
 
 // ------------------------------------------------------------------ block–block
 
-/// Face → vertices (.rdata Studio), CCW from outside.
+/// Face → vertices , CCW from outside.
 pub const FV: [[u8; 4]; 6] = [[0, 2, 3, 1], [0, 1, 5, 4], [0, 4, 6, 2], [4, 5, 7, 6], [2, 6, 7, 3], [1, 3, 7, 5]];
-/// Face 2-D bases (.rdata Studio): rows u, v, w (w = outward normal).
+/// Face 2-D bases : rows u, v, w (w = outward normal).
 const BASIS: [[f32; 9]; 6] = [
     [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0],
     [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
@@ -376,7 +376,7 @@ fn block_block(a: &Shape, b: &Shape, st: &mut PairState, margin: f32, out: &mut 
         st.feat_b = 0xff;
         return false;
     }
-    // .rdata Studio = 1/1.01.
+    //
     best *= (1.0f64 / 1.01) as f32;
     let mut edge = false;
     if !edge_axes(a, b, st, margin, &mut best, &mut edge) {
@@ -437,7 +437,7 @@ fn face_axes(a: &Shape, b: &Shape, st: &mut PairState, margin: f32, best: &mut f
             }
         }
     }
-    // .rdata Studio = 1.01.
+    //
     if prev_face && (st.feat_a as i8 as i32 != prev[0] || st.feat_b as i8 as i32 != prev[1]) && prev_ov <= *best * 1.01 {
         *best = prev_ov;
         st.feat_a = prev[0] as u8;
@@ -492,7 +492,7 @@ fn edge_axes(a: &Shape, b: &Shape, st: &mut PairState, margin: f32, best: &mut f
             let eb = b.f.axis(j);
             let mut c = Vec3::new(ea.y * eb.z - ea.z * eb.y, ea.z * eb.x - ea.x * eb.z, ea.x * eb.y - ea.y * eb.x);
             let l = normalize(&mut c, 1e-6);
-            // .rdata Studio = 0.001: (near) parallel stops every remaining test.
+            // ) parallel stops every remaining test.
             if l <= 0.001 {
                 return true;
             }
@@ -614,7 +614,7 @@ impl Frame {
 }
 
 /// Clip Studio: Sutherland–Hodgman against u ≤ hu, v ≤ hv, u ≥ −hu, v ≥ −hv
-/// (.rdata Studio), ≤ 8 points, every output starting at the edge (0, 1).
+/// , ≤ 8 points, every output starting at the edge (0, 1).
 fn clip(rect: &[f32; 2], poly: &mut [PPt; 8], n: &mut usize) {
     const PLANES: [(usize, f32); 4] = [(0, 1.0), (1, 1.0), (0, -1.0), (1, -1.0)];
     let mut buf = [PPt { id: -1, ..Default::default() }; 8];

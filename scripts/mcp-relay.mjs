@@ -44,7 +44,10 @@ const MAX_OAUTH_CLIENTS = 1000;
 const RATE_WINDOW_MS = 60_000;
 const AUTH_FAIL_LIMIT_DEFAULT = 30;
 const DCR_LIMIT_DEFAULT = 20;
-const STATE_SAVE_DEBOUNCE_MS = 500;
+const STATE_SAVE_DEBOUNCE_MS = Math.max(
+  500,
+  Number(process.env.MCP_STATE_SAVE_DEBOUNCE_MS || 5000) || 5000,
+);
 
 function isLoopbackAddr(addr) {
   return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";

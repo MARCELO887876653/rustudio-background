@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds (unless --skip-build) and publishes a signed Android beta APK +
 # latest.json update manifest to web.rustudio.org (/opt/rustudio-web/android/).
-#
+
 # Usage:
 #   ./tools/android/publish-beta.sh --notes "Keyboard & updater fixes"
 #   ./tools/android/publish-beta.sh --no-bump --notes "Rebuild current build"

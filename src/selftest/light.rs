@@ -1,7 +1,7 @@
 //! Self-test steps for lighting: builds Studio's calibration scenes, reads
 //! the viewport back and compares lit colours with the ones Studio showed
 //! (offline Studio, Future, an 863×675 view from (4, 9, 22) toward
-//! (4, 2, 0), FOV 70; numbers and sources in docs/MECHANICS.md "Lighting").
+//! (4, 2, 0), FOV 70; numbers and sources in).
 
 use glam::Vec3;
 use rbx_dom_weak::types::{Color3, Enum, Ref, Variant};

@@ -146,11 +146,13 @@ pub enum Reader {
     PlayersChat = 31,
     /// A connected Play client receives only changes to its filtered replica.
     PlayNetwork = 32,
+    /// Loose Workspace Tools and team SpawnLocations for physics touch interest (play.rs).
+    TouchInterest = 33,
 }
 
-const JOURNAL_READERS: usize = Reader::PlayNetwork as usize + 1;
+const JOURNAL_READERS: usize = Reader::TouchInterest as usize + 1;
 
-const FILTERED_READERS: usize = 10;
+const FILTERED_READERS: usize = 11;
 
 /// Readers that keep only the marks they use in lists of their own
 /// (`Journal::filtered`): their slot there.
@@ -166,6 +168,7 @@ fn filtered_slot(reader: Reader) -> Option<usize> {
         Reader::AnimatorBindings => Some(7),
         Reader::ClientSim => Some(8),
         Reader::PlayersChat => Some(9),
+        Reader::TouchInterest => Some(10),
         _ => None,
     }
 }
@@ -187,8 +190,9 @@ struct Journal {
     /// general journal and rebuild: spatial queries (`Reader::Query`:
     /// tree, CFrame, Size, CanCollide, CanQuery, SmoothGrid and Shape
     /// marks), CollectionService's tag index (`Reader::Tags`: tree and
-    /// Tags marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
-    /// `Reader::Media`, `Reader::Highlights`, `Reader::ForceFields`), and
+    /// Tags marks), media assets (`Reader::Media`: tree + SoundId / AudioContent
+    /// marks), tree-only indices (`Reader::ModelParts`, `Reader::Anim`,
+    /// `Reader::Highlights`, `Reader::ForceFields`), and
     /// `Reader::AnimatorBindings` (tree + joint attachment/part refs).
     /// By `filtered_slot`; None means the next read must rebuild.
     filtered: [Option<Vec<Mark>>; FILTERED_READERS],
@@ -279,6 +283,10 @@ pub struct Document {
     /// Bumped when tree structure or style-relevant properties (Name, Tags,
     /// Attributes, Selector, Priority, StyleSheet) change.
     pub style_revision: u64,
+    /// Bumped when tree structure or per-instance selector/link properties
+    /// (`Name`, `Tags`, `Interactable`, `StyleSheet`) change (excluding
+    /// `StyleRule` rule/token edits, which defer to the next PreRender pass).
+    pub selector_revision: u64,
     journal: Journal,
     /// ChangeHistoryService's state (doc_history.rs).
     history: history::History,
@@ -313,7 +321,7 @@ pub use history::{studio_step_name, FinishOp, HistoryEvent};
 /// Studio's).
 /// The Name a new instance of `class` gets: the name each class's
 /// constructor gives it (Studio 0.748: the post effects pass
-/// it to their shared base constructor Studio, e.g. Studio passes
+/// it to their shared base constructor, e.g. Studio passes
 /// "DepthOfField"; the rest by the same scan of creatable constructors),
 /// else the class name. Team Create leaves Name out when it is this.
 pub fn default_instance_name(class: &str) -> &str {
@@ -372,7 +380,7 @@ pub const LIGHTING_MIGRATED_ATTRIBUTE: &str = "RBX_LightingTechnologyUnifiedMigr
 /// stores 0 at and 1 at, the fields getters Studio and
 /// Studio read). Not migrated (older files): Studio's migration from
 /// Technology: Future → Realistic, true; ShadowMap → Soft, true; anything
-/// else → Soft, false (measured too: MECHANICS.md "LightingStyle default").
+/// else → Soft, false (measured too:).
 pub fn lighting_style_default(inst: &rbx_dom_weak::Instance) -> (u32, bool) {
     let migrated = match inst.properties.get(&ustr("Attributes")) {
         Some(Variant::Attributes(a)) => matches!(a.get(LIGHTING_MIGRATED_ATTRIBUTE), Some(Variant::Bool(true))),
@@ -476,7 +484,10 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
             | "ShortsAccessoryOverride" | "SweaterAccessoryOverride" | "TShirtAccessoryOverride",
         ) => Some(Variant::Int64(-1)),
         ("Camera" | "ViewportCamera", "OrthographicSize") => Some(Variant::Float32(35.0)),
-        ("ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera" | "ViewportCamera", "ViewStretch") => Some(Variant::Float32(1.0)),
+        ("Camera", "HeadLocked") => Some(Variant::Bool(true)),
+        ("Camera", "HeadScale") => Some(Variant::Float32(1.0)),
+        ("Camera", "VRTiltAndRollEnabled") => Some(Variant::Bool(false)),
         // An asset number, not a content id.
         ("CharacterMesh", "MeshId" | "BaseTextureId" | "OverlayTextureId") => Some(Variant::Int64(0)),
         ("DataStoreGetOptions", "UseCache") => Some(Variant::Bool(true)),
@@ -506,17 +517,18 @@ pub fn constructor_default(class: &str, name: &str) -> Option<Variant> {
         ("Player", "TeamColor") => Some(Variant::BrickColor(rbx_dom_weak::types::BrickColor::White)),
         ("Player", "Neutral") => Some(Variant::Bool(true)),
         ("BubbleChatMessageProperties", "TailVisible") => Some(Variant::Bool(true)),
-        // Fire / Smoke constructor defaults (
-        // Fire ctor, Smoke ctor ).
+        // Fire / Smoke constructor defaults. Fire's colours are bytes scaled by
+        // `1 / 255` (a multiply: Color reads 0.92549026, SecondaryColor's B
+        // 0.215686291 in Roblox; REE tools/parity/expected/instances.txt).
         ("Fire", "Color") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
-            236.0 / 255.0,
-            139.0 / 255.0,
-            70.0 / 255.0,
+            236.0 * (1.0 / 255.0),
+            139.0 * (1.0 / 255.0),
+            70.0 * (1.0 / 255.0),
         ))),
         ("Fire", "SecondaryColor") => Some(Variant::Color3(rbx_dom_weak::types::Color3::new(
-            139.0 / 255.0,
-            80.0 / 255.0,
-            55.0 / 255.0,
+            139.0 * (1.0 / 255.0),
+            80.0 * (1.0 / 255.0),
+            55.0 * (1.0 / 255.0),
         ))),
         ("Fire", "Size") => Some(Variant::Float32(5.0)),
         ("Fire", "Heat") => Some(Variant::Float32(9.0)),
@@ -705,6 +717,19 @@ pub fn db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
     })
 }
 
+/// Whether `class` is a known, instantiable Roblox class (present in the
+/// reflection database and carrying neither `NotCreatable` nor `Service`).
+///
+/// Services and `NotCreatable` classes exist only when created by the engine
+/// (such as top-level `DataModel` services or `StarterPlayerScripts`) and
+/// cannot be instantiated via `Instance.new` or Team Create replication.
+pub fn is_creatable_class(class: &str) -> bool {
+    use rbx_reflection::ClassTag;
+    db().classes.get(class).is_some_and(|c| {
+        !c.tags.contains(&ClassTag::NotCreatable) && !c.tags.contains(&ClassTag::Service)
+    })
+}
+
 /// Reflection database sanitized for `rbx_binary` serialization.
 ///
 /// Upstream `rbx_reflection_database 3.0.1+roblox-741` has at least one broken
@@ -812,6 +837,19 @@ pub fn serialize_db() -> &'static rbx_reflection::ReflectionDatabase<'static> {
                     .insert("Enabled".into(), Variant::Bool(true));
             }
         }
+        // Deprecated `LODX` / `LODY` (Enum.LevelOfDetailSetting: High = 2) on
+        // DataModelMesh subclasses were removed from modern API dumps, so
+        // `rbx_binary` would otherwise fill sibling instances with u32::MAX.
+        if let Some(dmm) = cloned.classes.get_mut("DataModelMesh") {
+            for prop in ["LODX", "LODY"] {
+                if !dmm.default_properties.contains_key(prop) {
+                    dmm.default_properties.insert(
+                        prop.into(),
+                        Variant::Enum(rbx_dom_weak::types::Enum::from_u32(2)),
+                    );
+                }
+            }
+        }
         cloned
     })
 }
@@ -877,40 +915,203 @@ pub fn shadowed_decal_view(inst: &rbx_dom_weak::Instance, key: &str) -> bool {
         })
 }
 
+/// Whether `inst` is archivable (`Instance.Archivable`, default `true`).
+/// Roblox Studio omits `Archivable = false` instances and their descendants
+/// when saving or publishing places and models.
+pub fn is_archivable(inst: &rbx_dom_weak::Instance) -> bool {
+    let arch = crate::ukey!("Archivable");
+    if let Some(Variant::Bool(b)) = inst.properties.get(&arch) {
+        return *b;
+    }
+    let arch_lower = crate::ukey!("archivable");
+    !matches!(inst.properties.get(&arch_lower), Some(Variant::Bool(false)))
+}
+
+/// Returns the legacy `MeshData2` bytes when a `PartOperation` has an older
+/// Rustudio-generated `MeshData2` (`CSGMDL` v5 with `nt == 0`, no tangents)
+/// and no modern `SolidMeshHolder` or cloud `AssetId`/`Content`.
+///
+/// Roblox's CSGMDL v5 mesh validation strictly rejects `nt == 0`
+/// and wipes the mesh to 0 vertices (completely invisible in-game).
+pub fn legacy_no_tangent_mesh_data2(inst: &rbx_dom_weak::Instance) -> Option<&[u8]> {
+    if !matches!(
+        inst.class.as_str(),
+        "UnionOperation" | "IntersectOperation" | "NegateOperation" | "PartOperation"
+    ) {
+        return None;
+    }
+    let has_holder = matches!(
+        inst.properties.get(&crate::ukey!("SolidMeshHolder")),
+        Some(Variant::NetAssetRef(h)) if !h.data().is_empty()
+    );
+    if has_holder {
+        return None;
+    }
+    let has_cloud = [
+        crate::ukey!("AssetId"),
+        crate::ukey!("SolidModelContent"),
+        crate::ukey!("Content"),
+    ]
+    .into_iter()
+    .any(|k| content_string(inst.properties.get(&k).cloned()).is_some());
+    if has_cloud {
+        return None;
+    }
+    let bytes: &[u8] = match inst.properties.get(&crate::ukey!("MeshData2"))? {
+        Variant::SharedString(s) => s.data(),
+        Variant::BinaryString(b) => b.as_ref(),
+        _ => return None,
+    };
+    crate::mesh::csgmdl_missing_tangents(bytes).then_some(bytes)
+}
+
+fn needs_solid_mesh_upgrade(inst: &rbx_dom_weak::Instance) -> bool {
+    legacy_no_tangent_mesh_data2(inst).is_some()
+}
+
 fn serialization_snapshot(dom: &WeakDom, refs: &[Ref], xml: bool) -> Option<(WeakDom, Vec<Ref>)> {
     static KEYS: std::sync::OnceLock<[Ustr; 4]> = std::sync::OnceLock::new();
     let keys = *KEYS.get_or_init(|| DECAL_VIEWS.map(ustr));
     let decal = crate::ukey!("Decal");
     let texture = crate::ukey!("Texture");
     let mut decals = Vec::new();
+    let mut upgrade_unions = Vec::new();
     let mut colors = false;
+    let mut skipped_roots = false;
+    let mut non_archivable_descendants = Vec::new();
+    let mut stack = Vec::new();
     for &root in refs {
-        for inst in dom.descendants_of(root) {
+        let Some(root_inst) = dom.get_by_ref(root) else {
+            continue;
+        };
+        if !is_archivable(root_inst) {
+            skipped_roots = true;
+            continue;
+        }
+        stack.push((root, true));
+        while let Some((cur, is_root)) = stack.pop() {
+            let Some(inst) = dom.get_by_ref(cur) else {
+                continue;
+            };
+            if !is_root && !is_archivable(inst) {
+                non_archivable_descendants.push(cur);
+                continue;
+            }
             if (inst.class == decal || inst.class == texture) && inst.properties.len() > 1 {
                 let [texture, map, old_texture, old_map] =
                     keys.map(|key| inst.properties.contains_key(&key));
                 if (texture && map) || (old_texture && old_map)
                     || (xml && (texture || map) && (old_texture || old_map))
                 {
-                    decals.push(inst.referent());
+                    decals.push(cur);
                 }
             }
+            if needs_solid_mesh_upgrade(inst) {
+                upgrade_unions.push(cur);
+            }
             colors = colors || has_legacy_color(inst);
+            for &child in inst.children().iter().rev() {
+                stack.push((child, false));
+            }
         }
     }
-    if !colors && decals.is_empty() {
+    if !skipped_roots
+        && non_archivable_descendants.is_empty()
+        && !colors
+        && decals.is_empty()
+        && upgrade_unions.is_empty()
+    {
         return None;
     }
+    let keep_roots: Vec<Ref> = refs
+        .iter()
+        .copied()
+        .filter(|&r| dom.get_by_ref(r).is_some_and(is_archivable))
+        .collect();
     let mut clean = WeakDom::new(InstanceBuilder::new("DataModel"));
-    let (roots, map) = dom.clone_multiple_into_external_mapped(refs, &mut clean);
+    let (roots, map) = dom.clone_multiple_into_external_mapped(&keep_roots, &mut clean);
+    for r in non_archivable_descendants {
+        if let Some(&mapped) = map.get(&r) {
+            if clean.get_by_ref(mapped).is_some() {
+                clean.destroy(mapped);
+            }
+        }
+    }
     if colors {
         normalize_color3_types_for_refs(&mut clean, &roots);
     }
     for r in decals {
-        let inst = clean.get_by_ref_mut(map[&r]).unwrap();
-        let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
-        for key in &keys[first + 1..] {
-            inst.properties.remove(key);
+        if let Some(&mapped) = map.get(&r) {
+            if let Some(inst) = clean.get_by_ref_mut(mapped) {
+                let first = keys.iter().position(|k| inst.properties.contains_key(k)).unwrap();
+                for key in &keys[first + 1..] {
+                    inst.properties.remove(key);
+                }
+            }
+        }
+    }
+    if !upgrade_unions.is_empty() {
+        #[derive(Clone)]
+        enum UpgradedUnion {
+            Holder(rbx_dom_weak::types::NetAssetRef),
+            MeshData2(rbx_dom_weak::types::SharedString),
+        }
+        let mut upgraded_cache: std::collections::HashMap<
+            rbx_dom_weak::types::SharedStringHash,
+            UpgradedUnion,
+        > = std::collections::HashMap::new();
+        let md2_key = crate::ukey!("MeshData2");
+        let holder_key = crate::ukey!("SolidMeshHolder");
+        let ff_key = crate::ukey!("FormFactor");
+        let fluid_key = crate::ukey!("FluidFidelity");
+        let fluid_int_key = crate::ukey!("FluidFidelityInternal");
+        for r in upgrade_unions {
+            let Some(&mapped) = map.get(&r) else { continue };
+            let Some(inst) = clean.get_by_ref_mut(mapped) else { continue };
+            let (hash, bytes) = match inst.properties.get(&md2_key) {
+                Some(Variant::SharedString(s)) => (s.hash(), s.data().to_vec()),
+                Some(Variant::BinaryString(b)) => {
+                    let s = rbx_dom_weak::types::SharedString::new(AsRef::<[u8]>::as_ref(b).to_vec());
+                    (s.hash(), s.data().to_vec())
+                }
+                _ => continue,
+            };
+            let upgraded = if let Some(cached) = upgraded_cache.get(&hash) {
+                cached.clone()
+            } else {
+                let Ok(parsed) = crate::mesh::parse(&bytes) else { continue };
+                // Prefer modern SolidMeshHolder when the mesh is strictly closed
+                // 2-manifold; otherwise fall back to tangent-complete
+                // CSGMDL v5 so Roblox doesn't substitute a 1x1x1 cube.
+                let next = if let Ok(holder_bytes) = crate::mesh::encode_solid_mesh_holder_from_mesh(&parsed) {
+                    UpgradedUnion::Holder(rbx_dom_weak::types::NetAssetRef::new(holder_bytes))
+                } else if let Ok(csgmdl_bytes) = crate::mesh::encode_csgmdl_v5_from_mesh(&parsed) {
+                    UpgradedUnion::MeshData2(rbx_dom_weak::types::SharedString::new(csgmdl_bytes))
+                } else {
+                    continue;
+                };
+                upgraded_cache.insert(hash, next.clone());
+                next
+            };
+            match upgraded {
+                UpgradedUnion::Holder(holder) => {
+                    inst.properties.insert(holder_key, Variant::NetAssetRef(holder));
+                    inst.properties.remove(&md2_key);
+                }
+                UpgradedUnion::MeshData2(repaired) => {
+                    inst.properties.insert(md2_key, Variant::SharedString(repaired));
+                    inst.properties.remove(&holder_key);
+                }
+            }
+            if !inst.properties.contains_key(&ff_key) {
+                inst.properties
+                    .insert(ff_key, Variant::Enum(rbx_dom_weak::types::Enum::from_u32(3)));
+            }
+            if !inst.properties.contains_key(&fluid_int_key) {
+                if let Some(v) = inst.properties.get(&fluid_key).cloned() {
+                    inst.properties.insert(fluid_int_key, v);
+                }
+            }
         }
     }
     Some((clean, roots))
@@ -1119,6 +1320,62 @@ pub const UNSAVED_SERVICES: &[&str] = &[
     "ScriptEditorService",
 ];
 
+/// Studio-only, internal, client-only, and runtime-only services that Roblox
+/// Studio marks `Archivable = false` and never serializes into `.rbxl` files.
+/// Filtering these in [`Document::save_roots`] also strips them when saving or
+/// publishing places previously saved by older builds that lacked this filter.
+pub const NON_ARCHIVABLE_SERVICES: &[&str] = &[
+    "ChangeHistoryService",
+    "CollaboratorsService",
+    "ContentProvider",
+    "CorePackages",
+    "DebuggerManager",
+    "EncodingService",
+    "Geometry",
+    "GuiService",
+    "HapticService",
+    "HeapProfilerService",
+    "HeightmapImporterService",
+    "HttpRbxApiService",
+    "KeyboardService",
+    "KeyframeSequenceProvider",
+    "LogService",
+    "MemStorageService",
+    "MeshContentProvider",
+    "MicroProfilerService",
+    "MouseService",
+    "NetworkClient",
+    "NetworkServer",
+    "NotificationService",
+    "PackageUIService",
+    "PluginPolicyService",
+    "ProcessInstancePhysicsService",
+    "PublishService",
+    "RbxAnalyticsService",
+    "ReflectionService",
+    "RemoteDebuggerServer",
+    "RobloxReplicatedStorage",
+    "RunService",
+    "RuntimeScriptService",
+    "ScriptContext",
+    "ScriptProfilerService",
+    "SharedTableRegistry",
+    "SlimContentProvider",
+    "SolidModelContentProvider",
+    "Stats",
+    "StudioAssetService",
+    "StudioDeviceEmulatorService",
+    "StudioPublishService",
+    "StudioTestService",
+    "TeamCreateService",
+    "TextService",
+    "ToastNotificationService",
+    "UserInputService",
+    "VersionControlService",
+    "VirtualInputManager",
+    "Visit",
+];
+
 /// Whether `r` is in (or is) one of the UNSAVED_SERVICES.
 pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     let root = d.dom.root_ref();
@@ -1135,51 +1392,130 @@ pub fn in_unsaved_service(d: &Document, r: Ref) -> bool {
     false
 }
 
-/// True when `r` exists in `d.dom` outside the DataModel root (`Parent == nil`
-/// or under an orphan root such as `Plugin` or `GlobalSettings`). Returns
-/// `false` for `root` itself, descendants of `root`, and removed/limbo
-/// instances that are no longer in `d.dom`.
-fn is_orphan_in_dom(d: &Document, r: Ref) -> bool {
+
+/// Single upward walk classifying `r` relative to the DataModel root:
+/// `(in_unsaved_service, is_orphan_in_dom, in_plugin_tree)`.
+/// Replaces pairs of separate upward walks (`in_unsaved_service` +
+/// `is_orphan_in_dom` / `in_plugin_tree`) on every `mark_prop` / `mark_tree`.
+#[inline]
+fn classify_tree_pos(d: &Document, r: Ref) -> (bool, bool, bool) {
     let root = d.dom.root_ref();
     if r == root {
-        return false;
+        return (false, false, false);
     }
-    let Some(mut inst) = d.dom.get_by_ref(r) else {
-        return false;
+    let Some(first) = d.dom.get_by_ref(r) else {
+        return (false, false, false);
     };
+    let mut cur = r;
+    let mut inst = first;
     loop {
         let p = inst.parent();
         if p == root {
-            return false;
+            let unsaved = UNSAVED_SERVICES.contains(&inst.class.as_str())
+                || (cur == r && is_service(inst.class.as_str()));
+            return (unsaved, false, false);
         }
         if p.is_none() {
-            return true;
+            return (false, true, inst.class.as_str() == "Plugin");
         }
         match d.dom.get_by_ref(p) {
-            Some(parent_inst) => inst = parent_inst,
-            None => return true,
+            Some(pi) => {
+                cur = p;
+                inst = pi;
+            }
+            None => return (false, true, false),
         }
     }
 }
 
-/// True when `r` is a `Plugin` orphan root or a descendant of one.
-fn in_plugin_tree(d: &Document, r: Ref) -> bool {
-    let root = d.dom.root_ref();
-    if r == root {
+/// True for pure 2D GUI / Style classes that never contain or act as 3D parts,
+/// joints, humanoids, animations, sounds, videos, highlights, forcefields, or
+/// players/teams/chat services.
+#[inline]
+pub fn is_pure_gui_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Frame"
+            | "TextLabel"
+            | "TextButton"
+            | "TextBox"
+            | "ImageLabel"
+            | "ImageButton"
+            | "ScrollingFrame"
+            | "CanvasGroup"
+            | "ScreenGui"
+            | "UICorner"
+            | "UIStroke"
+            | "UIShadow"
+            | "UIGradient"
+            | "UIPadding"
+            | "UIScale"
+            | "UIListLayout"
+            | "UIGridLayout"
+            | "UITableLayout"
+            | "UIPageLayout"
+            | "UISizeConstraint"
+            | "UIAspectRatioConstraint"
+            | "UITextSizeConstraint"
+            | "UIFlexItem"
+            | "UIDragDetector"
+            | "UIBlur"
+            | "Path2D"
+            | "ParticleEmitter2D"
+            | "StyleSheet"
+            | "StyleRule"
+            | "StyleLink"
+            | "StyleQuery"
+            | "StyleDerive"
+    )
+}
+
+/// Bounded check (<= 32 nodes) for whether `r` and all its descendants are
+/// pure 2D GUI / Style classes so `Mark::Tree(r)` can skip 3D-only filtered
+/// journal slots (`Query`, `ModelParts`, `Anim`, `Media`, `Highlights`,
+/// `ForceFields`, `AnimatorBindings`, `ClientSim`, `PlayersChat`, `TouchInterest`).
+fn is_pure_gui_subtree(d: &Document, r: Ref) -> bool {
+    let Some(inst) = d.dom.get_by_ref(r) else {
+        return false;
+    };
+    if !is_pure_gui_class(inst.class.as_str()) {
         return false;
     }
-    let mut cur = r;
-    while let Some(inst) = d.dom.get_by_ref(cur) {
-        let p = inst.parent();
-        if p == root {
+    if inst.children().is_empty() {
+        return true;
+    }
+    let mut stack = [Ref::none(); 32];
+    let mut top = 0usize;
+    let mut visited = 1usize;
+    for &c in inst.children() {
+        if top >= stack.len() {
             return false;
         }
-        if p.is_none() {
-            return inst.class.as_str() == "Plugin";
-        }
-        cur = p;
+        stack[top] = c;
+        top += 1;
     }
-    false
+    while top > 0 {
+        top -= 1;
+        let cur = stack[top];
+        visited += 1;
+        if visited > 32 {
+            return false;
+        }
+        let Some(ci) = d.dom.get_by_ref(cur) else {
+            return false;
+        };
+        if !is_pure_gui_class(ci.class.as_str()) {
+            return false;
+        }
+        for &ch in ci.children() {
+            if top >= stack.len() {
+                return false;
+            }
+            stack[top] = ch;
+            top += 1;
+        }
+    }
+    true
 }
 
 // ------------------------------------------- property readers (shared)
@@ -1733,6 +2069,7 @@ impl Document {
             place_tree_revision: 0,
             place_attributes_revision: 0,
             style_revision: 0,
+            selector_revision: 0,
             journal: Journal {
                 base: 0,
                 marks: Vec::new(),
@@ -1762,19 +2099,47 @@ impl Document {
 
     /// Notes a property change (and bumps the revision).
     pub fn mark_prop(&mut self, r: Ref, name: Ustr) {
+        let (in_unsaved, is_orphan, _) = classify_tree_pos(self, r);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    /// Batch-friendly `mark_prop` sharing `(parent, in_unsaved, is_orphan, in_plugin)`
+    /// across sibling instances in `Delta::apply`.
+    pub fn mark_prop_cached(&mut self, r: Ref, name: Ustr, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, is_orphan, _) = self.classify_cached(r, cache);
+        self.mark_prop_classified(r, name, in_unsaved, is_orphan);
+    }
+
+    #[inline]
+    fn classify_cached(&self, r: Ref, cache: &mut (Ref, bool, bool, bool)) -> (bool, bool, bool) {
+        let root = self.dom.root_ref();
+        if let Some(inst) = self.dom.get_by_ref(r) {
+            let p = inst.parent();
+            if p.is_some() && p != root && p == cache.0 {
+                return (cache.1, cache.2, cache.3);
+            }
+            let res = classify_tree_pos(self, r);
+            if p.is_some() && p != root {
+                *cache = (p, res.0, res.1, res.2);
+            }
+            res
+        } else {
+            (false, false, false)
+        }
+    }
+
+    #[inline]
+    fn mark_prop_classified(&mut self, r: Ref, name: Ustr, in_unsaved: bool, is_orphan: bool) {
         self.revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let s = name.as_str();
+        let class = self.dom.get_by_ref(r).map(|i| i.class.as_str());
+        let pure_gui = class.is_some_and(is_pure_gui_class);
         let is_local_only = in_unsaved
-            || is_orphan_in_dom(self, r)
-            || self.dom.get_by_ref(r).is_some_and(|i| {
-                i.class.as_str() == "Camera"
-                    || (i.class.as_str() == "Workspace" && s == "CurrentCamera")
-                    || (s == "Transform"
-                        && matches!(
-                            i.class.as_str(),
-                            "Motor6D" | "AnimationConstraint" | "Bone"
-                        ))
+            || is_orphan
+            || class.is_some_and(|c| {
+                c == "Camera"
+                    || (c == "Workspace" && s == "CurrentCamera")
+                    || (s == "Transform" && matches!(c, "Motor6D" | "AnimationConstraint" | "Bone"))
             });
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -1790,10 +2155,71 @@ impl Document {
             self.place_attributes_revision += 1;
         }
         let mark = Mark::Prop(r, name);
+        if matches!(s, "Name" | "Tags" | "Interactable" | "StyleSheet") {
+            self.selector_revision += 1;
+        }
         if matches!(s, "Name" | "Tags" | "Attributes" | "Selector" | "Priority" | "StyleSheet" | "Interactable") {
             self.push_style_mark(mark);
         }
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
+    }
+
+    /// Fast-path `mark_prop(r, "CFrame")` for a non-service `BasePart` (used by
+    /// `WorldRoot:BulkMoveTo`). Caches `(parent, is_local_only)` across siblings
+    /// in a batch so thousands of parts under the same folder walk up the parent
+    /// chain only once.
+    #[inline]
+    pub fn mark_part_cframe(&mut self, r: Ref, parent: Ref, cframe_key: Ustr, parent_cache: &mut (Ref, bool)) {
+        self.revision += 1;
+        let root = self.dom.root_ref();
+        let is_local_only = if parent.is_none() {
+            true
+        } else if parent == root {
+            false
+        } else if parent == parent_cache.0 {
+            parent_cache.1
+        } else {
+            let mut cur = parent;
+            let local = loop {
+                let Some(inst) = self.dom.get_by_ref(cur) else {
+                    break true;
+                };
+                let p = inst.parent();
+                if p == root {
+                    break UNSAVED_SERVICES.contains(&inst.class.as_str());
+                }
+                if p.is_none() {
+                    break true;
+                }
+                cur = p;
+            };
+            *parent_cache = (parent, local);
+            local
+        };
+        if !is_local_only {
+            self.place_revision = self.place_revision.wrapping_add(1);
+        }
+        let mark = Mark::Prop(r, cframe_key);
+        let j = &mut self.journal;
+        if let Some(marks) = j.filtered[0].as_mut() {
+            if marks.len() >= mech::JOURNAL_READER_LAG {
+                j.filtered[0] = None;
+            } else {
+                marks.push(mark);
+            }
+        }
+        if j.marks.len() >= mech::JOURNAL_LIMIT {
+            self.reset_general_marks();
+            return;
+        }
+        let prev_end = j.base + j.marks.len() as u64;
+        j.marks.push(mark);
+        // The joint graph ignores CFrame marks (massless, non-structural);
+        // if it was already caught up, keep it caught up so bulk CFrame writes
+        // don't force `graph_marks()` to clone and scan thousands of CFrame marks.
+        if j.graph_pos.load(std::sync::atomic::Ordering::Relaxed) == prev_end + 1 {
+            j.graph_pos.store(prev_end + 2, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Preview-only numeric animation. Never write keys to the DOM, undo history or Team Create.
@@ -1927,14 +2353,42 @@ impl Document {
         Some(out)
     }
 
+    /// Monotonic counter bumped only when instances are removed from `self.dom`
+    /// (`destroy`, `transfer` to limbo, or delta removal), never on reparents.
+    #[inline]
+    pub fn destroy_revision(&self) -> u64 {
+        self.dom.remove_revision()
+    }
+
     /// Notes that `r`'s subtree was created, moved or removed.
     pub fn mark_tree(&mut self, r: Ref) {
+        let (in_unsaved, _, in_plugin) = classify_tree_pos(self, r);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Batch-friendly `mark_tree` sharing parent classification across siblings
+    /// in `Delta::apply`.
+    pub fn mark_tree_cached(&mut self, r: Ref, cache: &mut (Ref, bool, bool, bool)) {
+        let (in_unsaved, _, in_plugin) = self.classify_cached(r, cache);
+        let pure_gui = is_pure_gui_subtree(self, r);
+        self.mark_tree_classified(r, in_unsaved, in_plugin, pure_gui);
+    }
+
+    /// Fast `mark_tree` for a node already detached to `Parent = nil` during
+    /// `detach_descendants` (zero ancestor walks; pure-GUI leaves skip 3D filtered slots).
+    pub fn mark_tree_orphan(&mut self, r: Ref, pure_gui: bool) {
+        self.mark_tree_classified(r, false, false, pure_gui);
+    }
+
+    #[inline]
+    fn mark_tree_classified(&mut self, r: Ref, in_unsaved: bool, in_plugin: bool, pure_gui: bool) {
         self.revision += 1;
         self.tree_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
-        let in_unsaved = in_unsaved_service(self, r);
         let is_local_only = in_unsaved
-            || in_plugin_tree(self, r)
+            || in_plugin
             || self.dom.get_by_ref(r).is_some_and(|i| i.class.as_str() == "Camera");
         if !is_local_only {
             self.place_revision = self.place_revision.wrapping_add(1);
@@ -1945,7 +2399,16 @@ impl Document {
         }
         let mark = Mark::Tree(r);
         self.push_style_mark(mark);
-        self.push_mark(mark);
+        self.push_mark_ex(mark, pure_gui);
+    }
+
+    /// Notes a tree move that stayed entirely outside the DataModel (unparented
+    /// to unparented, non-Camera): bumps document revisions without flooding
+    /// `RenderSnapshot`, `Scene`, `Query`, or `Styles` with invisible marks.
+    pub fn mark_tree_detached(&mut self) {
+        self.revision += 1;
+        self.tree_revision += 1;
+        self.structure_revision += 1;
     }
 
     /// Everything may have changed: readers rebuild.
@@ -1954,6 +2417,7 @@ impl Document {
         self.journal.filtered = [const { None }; FILTERED_READERS];
         self.journal.styles = None;
         self.style_revision += 1;
+        self.selector_revision += 1;
         self.structure_revision += 1;
         self.reset_general_marks();
     }
@@ -2005,7 +2469,7 @@ impl Document {
         self.journal.styles.replace(Vec::new()).map_or(Marks::All, Marks::Some)
     }
 
-    fn push_mark(&mut self, m: Mark) {
+    fn push_mark_ex(&mut self, m: Mark, pure_gui: bool) {
         let j = &mut self.journal;
         let push_slot = |slot: &mut Option<Vec<Mark>>| {
             if let Some(marks) = slot.as_mut() {
@@ -2018,19 +2482,49 @@ impl Document {
         };
         match m {
             Mark::Tree(_) => {
-                for slot in &mut j.filtered {
-                    push_slot(slot);
+                if pure_gui {
+                    // Pure 2D GUI / Style subtrees only affect `Reader::Tags`
+                    // among the filtered slots (never 3D Query, ModelParts,
+                    // Anim, Media, Highlights, ForceFields, ClientSim, etc.).
+                    push_slot(&mut j.filtered[1]);
+                } else {
+                    for slot in &mut j.filtered {
+                        push_slot(slot);
+                    }
                 }
             }
             Mark::Prop(_, name) => {
                 let s = name.as_str();
-                if j.filtered[0].is_some()
-                    && matches!(s, "CFrame" | "Size" | "CanCollide" | "CanQuery" | "SmoothGrid" | "Shape")
+                if !pure_gui
+                    && j.filtered[0].is_some()
+                    && matches!(
+                        s,
+                        "CFrame"
+                            | "Size"
+                            | "CanCollide"
+                            | "CanQuery"
+                            | "SmoothGrid"
+                            | "Shape"
+                            | "PhysicalConfigData"
+                            | "MeshId"
+                            | "InitialSize"
+                            | "CollisionFidelity"
+                    )
                 {
                     push_slot(&mut j.filtered[0]);
                 }
                 if j.filtered[1].is_some() && s == "Tags" {
                     push_slot(&mut j.filtered[1]);
+                }
+                if j.filtered[3].is_some()
+                    && matches!(s, "DesiredAngle" | "CurrentAngle" | "Priority")
+                {
+                    push_slot(&mut j.filtered[3]);
+                }
+                if j.filtered[4].is_some()
+                    && matches!(s, "SoundId" | "AudioContent")
+                {
+                    push_slot(&mut j.filtered[4]);
                 }
                 if j.filtered[7].is_some()
                     && matches!(s, "Part0" | "Part1" | "Attachment0" | "Attachment1" | "Enabled")
@@ -2069,6 +2563,22 @@ impl Document {
             return;
         }
         j.marks.push(m);
+    }
+
+    /// Returns true if `reader` has unread marks or must rebuild (`Marks::All`).
+    /// Cheap O(1) check used to skip redundant same-frame `sync_roots` calls.
+    pub fn has_marks_for(&self, reader: Reader) -> bool {
+        if let Some(slot) = filtered_slot(reader) {
+            return match &self.journal.filtered[slot] {
+                Some(q) => !q.is_empty(),
+                None => true,
+            };
+        }
+        let j = &self.journal;
+        match j.read[reader as usize] {
+            Some(pos) if pos >= j.base => (pos - j.base) < j.marks.len() as u64,
+            _ => true,
+        }
     }
 
     /// The marks `reader` hasn't seen yet (All on its first call, or when it
@@ -2182,6 +2692,22 @@ impl Document {
         let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
             Some(pos) if pos >= j.base => Marks::Some(j.marks[(pos - j.base) as usize..].to_vec()),
             _ => Marks::All,
+        };
+        j.graph_pos.store(end + 1, Relaxed);
+        out
+    }
+
+    /// Visits the unread joint-graph marks without cloning `j.marks` into a
+    /// `Vec`. Returns `None` when the reader must rebuild from scratch
+    /// (`Marks::All`), else `Some(slice)` borrowed from the journal.
+    #[inline]
+    pub fn take_graph_marks_slice(&self) -> Option<&[Mark]> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let j = &self.journal;
+        let end = j.base + j.marks.len() as u64;
+        let out = match j.graph_pos.load(Relaxed).checked_sub(1) {
+            Some(pos) if pos >= j.base => Some(&j.marks[(pos - j.base) as usize..]),
+            _ => None,
         };
         j.graph_pos.store(end + 1, Relaxed);
         out
@@ -3399,14 +3925,14 @@ impl Document {
     /// ReplicatedFirst, one holding Packages/Src/net and the other Assets).
     /// Studio loads it as one service: when it reads a place into the
     /// DataModel, each service-marked instance is made by
-    /// `DataModel->createChild(class)`, and `ServiceProvider::createChild`
+    /// `DataModel->createChild(class)`, and `ServiceProvider child creation`
     /// returns the service already there [verified: Studio 0.748
-    /// `ServiceProvider::createChild` @0x102ae3de2 calls
-    /// `findServiceByClassName` @0x102ae38f6 and returns its result; the
-    /// binary reader `deserializeImplNoexcept` @0x10492a607 calls it, vtable
+    /// `ServiceProvider child creation` calls
+    /// `FindService` and returns its result; the
+    /// binary reader `binary deserializer` calls it, state dispatch
     /// slot 0x170, for an INST chunk flagged service whose instance marker
-    /// is set, when the load root is a ServiceProvider (@0x10492a344); the
-    /// XML reader `SerializerPugi::readChildren` @0x104955022 calls it for
+    /// is set, when the load root is a ServiceProvider ; the
+    /// XML reader `XML reader` calls it for
     /// every `<Item>` under the DataModel]. So both copies are the same
     /// object: the children of each are parented to it, and the properties
     /// of each are read onto it in file order, the later copy's value
@@ -3414,7 +3940,7 @@ impl Document {
     /// each replaced whole: an estimate, as their setters were not read);
     /// a Ref to either copy is a Ref to it. Models inserted at run time
     /// don't merge (`loadInstances` has no root, so the reader takes the
-    /// creator path, @0x10492a32e).
+    /// creator path, ).
     ///
     /// rbx_binary doesn't keep the per-instance service markers, so a
     /// direct child of the DataModel whose class is a service stands for a
@@ -3715,6 +4241,13 @@ impl Document {
         added
     }
 
+    /// Marks a newly created root service as transient so it stays out of saved
+    /// place files and Play clones while it remains empty (no children and no
+    /// properties), matching Roblox Studio's on-demand `GetService` behavior.
+    pub fn mark_transient_service(&mut self, r: Ref) {
+        self.transient_services.insert(r);
+    }
+
     fn is_untouched_transient_service(&self, r: Ref) -> bool {
         self.transient_services.contains(&r)
             && self
@@ -3731,10 +4264,15 @@ impl Document {
             .copied()
             .filter(|&c| {
                 !self.is_untouched_transient_service(c)
-                    && !self
-                        .dom
-                        .get_by_ref(c)
-                        .is_some_and(|i| UNSAVED_SERVICES.contains(&i.class.as_str()))
+                    && self.dom.get_by_ref(c).is_some_and(|i| {
+                        let cls = i.class.as_str();
+                        is_archivable(i)
+                            && !UNSAVED_SERVICES.contains(&cls)
+                            && !NON_ARCHIVABLE_SERVICES.contains(&cls)
+                            && !(cls == "MarketplaceService"
+                                && i.children().is_empty()
+                                && i.properties.is_empty())
+                    })
             })
             .collect()
     }
@@ -3978,7 +4516,7 @@ impl Document {
 
     /// `prop` by an already interned name (the runtime's member routes).
     pub fn prop_key(&self, r: Ref, key: rbx_dom_weak::Ustr) -> Option<Variant> {
-        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 19]> = std::sync::OnceLock::new();
+        static SPECIAL_KEYS: std::sync::OnceLock<[Ustr; 21]> = std::sync::OnceLock::new();
         let [
             k_enabled,
             k_disabled,
@@ -3999,6 +4537,8 @@ impl Document {
             k_style_lower,
             k_use2022,
             k_use2022_xml,
+            k_mesh_size,
+            k_initial_size,
         ] = *SPECIAL_KEYS.get_or_init(|| {
             [
                 ustr("Enabled"),
@@ -4020,6 +4560,8 @@ impl Document {
                 ustr("style"),
                 ustr("Use2022Materials"),
                 ustr("Use2022MaterialsXml"),
+                ustr("MeshSize"),
+                ustr("InitialSize"),
             ]
         });
         let inst = self.dom.get_by_ref(r)?;
@@ -4076,6 +4618,28 @@ impl Document {
                 return Some(v.clone());
             }
             return Some(Variant::Enum(rbx_dom_weak::types::Enum::from_u32(0)));
+        } else if key == k_mesh_size && is_a(&inst.class, "TriangleMeshPart") {
+            // Studio's TriangleMeshPart.MeshSize is a non-serialized read-only
+            // alias for InitialSize; Studio .rbxl/.rbxlx files save InitialSize
+            // and omit MeshSize.
+            let nonzero = |v: &Variant| match v {
+                Variant::Vector3(s) => {
+                    s.x.is_finite()
+                        && s.y.is_finite()
+                        && s.z.is_finite()
+                        && s.x.min(s.y).min(s.z) > 1e-4
+                }
+                _ => false,
+            };
+            if let Some(v) = inst.properties.get(&k_mesh_size).filter(|v| nonzero(v)) {
+                return Some(v.clone());
+            }
+            if let Some(v) = inst.properties.get(&k_initial_size).filter(|v| nonzero(v)) {
+                return Some(v.clone());
+            }
+            if let Some(v) = inst.properties.get(&k_mesh_size).or_else(|| inst.properties.get(&k_initial_size)) {
+                return Some(v.clone());
+            }
         } else if (key == k_use2022 || key == k_use2022_xml) && inst.class == "MaterialService" {
             if let Some(v) = inst.properties.get(&key) {
                 return Some(v.clone());
@@ -4317,6 +4881,26 @@ impl Document {
     /// How many undo steps there are.
     pub fn undo_len(&self) -> usize {
         self.undo.len()
+    }
+
+    /// Combines all undo entries recorded after `mark` into a single atomic undo
+    /// step with the given `label`. No-op if nothing was recorded since `mark`.
+    pub fn squash_undo_since(&mut self, mark: usize, label: impl Into<String>) {
+        if self.undo.len() <= mark {
+            return;
+        }
+        let mut drained = self.undo.drain(mark..);
+        let Some(mut first) = drained.next() else {
+            return;
+        };
+        first.label = label.into();
+        first.display = None;
+        first.merge_key = None;
+        for mut cmd in drained {
+            first.changes.append(&mut cmd.changes);
+            first.at = cmd.at;
+        }
+        self.undo.push(first);
     }
 
     pub fn can_undo(&self) -> Option<&str> {
@@ -6148,7 +6732,7 @@ pub fn prop_twins(
     // A saved pack is derived from the maps and alpha mode. Keep its removal
     // in the same undo step as an edit, so publishing can rebuild it. Scalar
     // emission/tint changes do not affect the descriptor.
-    if class == "SurfaceAppearance" && matches!(name,
+    if matches!(class, "SurfaceAppearance" | "MaterialVariant") && matches!(name,
         "AlphaMode" | "ColorMap" | "ColorMapContent" | "NormalMap" | "NormalMapContent"
         | "MetalnessMap" | "MetalnessMapContent" | "RoughnessMap" | "RoughnessMapContent"
         | "EmissiveMaskContent" | "EmissiveMask")
@@ -6408,6 +6992,58 @@ pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
     LEGACY.into_iter().filter(|l| content_twin(l) == Some(twin)).collect()
 }
 
+/// Whether `prop` is an image/texture asset property (legacy `ContentId`, modern
+/// `Content`, or string icon URI) eligible for editor-time Decal-to-Image
+/// replacement. Excludes non-image asset fields such as `MeshId`/`MeshContent`,
+/// `SoundId`/`AudioContent`, `AnimationId`/`AnimationContent`, `Video`,
+/// `TexturePack`, `PackageId`, `LinkedSource`, `Face`, and `SourceAssetId`.
+pub fn is_image_content_property(prop: &str) -> bool {
+    matches!(
+        content_twin(prop).unwrap_or(prop),
+        "TextureContent"
+            | "BaseTextureContent"
+            | "OverlayTextureContent"
+            | "ImageContent"
+            | "LocalizedImageContent"
+            | "LocalizedTextureContent"
+            | "ColorMapContent"
+            | "NormalMapContent"
+            | "RoughnessMapContent"
+            | "MetalnessMapContent"
+            | "EmissiveMask"
+            | "EmissiveMaskContent"
+            | "HoverImageContent"
+            | "PressedImageContent"
+            | "ShirtTemplateContent"
+            | "PantsTemplateContent"
+            | "TopImageContent"
+            | "MidImageContent"
+            | "BottomImageContent"
+            | "FallbackImageContent"
+            | "SkyboxBackContent"
+            | "SkyboxDownContent"
+            | "SkyboxFrontContent"
+            | "SkyboxLeftContent"
+            | "SkyboxRightContent"
+            | "SkyboxUpContent"
+            | "SunTextureContent"
+            | "MoonTextureContent"
+            | "CursorIconContent"
+            | "ActivatedCursorIconContent"
+            | "IconContent"
+            | "MouseIconContent"
+            | "DisplayImage"
+            | "CameraButtonIcon"
+            | "CameraButtonIconContent"
+            | "DetailContent"
+            | "WarpContent"
+            | "ExplorerIconContent"
+            | "ColorLutContent"
+            | "RewardImageContent"
+            | "ResolvedImageContent"
+    )
+}
+
 /// The instances of some classes, kept current from a document's change
 /// journal instead of walking the whole DataModel: a full scan only the first
 /// time (or when the reader fell behind), then just the subtrees that were
@@ -6416,13 +7052,14 @@ pub fn content_legacy_names(twin: &str) -> Vec<&'static str> {
 pub struct ClassIndex {
     reader: Reader,
     doc_id: u64,
+    destroy_rev: u64,
     list: Vec<Ref>,
     set: std::collections::HashSet<Ref>,
 }
 
 impl ClassIndex {
     pub fn new(reader: Reader) -> Self {
-        ClassIndex { reader, doc_id: 0, list: Vec::new(), set: Default::default() }
+        ClassIndex { reader, doc_id: 0, destroy_rev: 0, list: Vec::new(), set: Default::default() }
     }
 
     pub fn list(&self) -> &[Ref] {
@@ -6432,6 +7069,21 @@ impl ClassIndex {
     /// Brings the index up to date with `d`; `want` picks classes. Returns
     /// whether the membership changed.
     pub fn update(&mut self, d: &mut Document, want: impl Fn(&str) -> bool) -> bool {
+        self.update_watching_prop(d, want, &[]).0
+    }
+
+    /// Like [`Self::update`], additionally returning `(membership_changed, destroyed, prop_dirty)`:
+    /// - `destroyed`: whether any DOM destroy occurred since the last update (or a full scan ran).
+    /// - `prop_dirty`: `None` on a full rescan (caller should inspect all indexed items), or
+    ///   `Some(refs)` listing only items whose `watch_props` changed or that were touched by a
+    ///   `Mark::Tree` since the last update.
+    pub fn update_watching_prop(
+        &mut self,
+        d: &mut Document,
+        want: impl Fn(&str) -> bool,
+        watch_props: &[Ustr],
+    ) -> (bool, bool, Option<Vec<Ref>>) {
+        let cur_destroy = d.destroy_revision();
         let marks = d.marks_for(self.reader);
         let marks = match marks {
             Marks::Some(m) if self.doc_id == d.id => m,
@@ -6444,36 +7096,63 @@ impl ClassIndex {
                     .collect();
                 let changed = list != self.list || self.doc_id != d.id;
                 self.doc_id = d.id;
+                self.destroy_rev = cur_destroy;
                 self.set = list.iter().copied().collect();
                 self.list = list;
-                return changed;
+                return (changed, true, None);
             }
         };
         let mut changed = false;
         let mut removed = false;
-        let mut tree = false;
+        let mut dirty: Vec<Ref> = Vec::new();
         for m in marks {
-            let Mark::Tree(t) = m else { continue };
-            tree = true;
-            if d.dom.get_by_ref(t).is_none() {
-                // Limbo and freed instances are pruned from the live list below.
-                continue;
-            }
-            for instance in d.dom.descendants_of(t) {
-                let r = instance.referent();
-                if want(instance.class.as_str()) {
-                    if self.set.insert(r) {
-                        self.list.push(r);
-                        changed = true;
+            match m {
+                Mark::Tree(t) => {
+                    let Some(inst) = d.dom.get_by_ref(t) else {
+                        // Limbo and freed instances are pruned from the live list below.
+                        continue;
+                    };
+                    if inst.children().is_empty() {
+                        let r = inst.referent();
+                        if want(inst.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if !watch_props.is_empty() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
+                        continue;
                     }
-                } else if self.set.remove(&r) {
-                    removed = true;
+                    for instance in d.dom.descendants_of(t) {
+                        let r = instance.referent();
+                        if want(instance.class.as_str()) {
+                            if self.set.insert(r) {
+                                self.list.push(r);
+                                changed = true;
+                            }
+                            if !watch_props.is_empty() {
+                                dirty.push(r);
+                            }
+                        } else if self.set.remove(&r) {
+                            removed = true;
+                        }
+                    }
                 }
+                Mark::Prop(r, key) if watch_props.contains(&key) => {
+                    dirty.push(r);
+                }
+                _ => {}
             }
         }
-        // Instances freed outright (no longer in the DOM or in limbo) don't
-        // come back through `subtree`: drop whatever has left the DOM.
-        if removed || tree {
+        // Only scan the live list when something was actually removed from the DOM
+        // (ordinary reparents keep every referent in `d.dom`).
+        let destroyed = removed || self.destroy_rev != cur_destroy;
+        if destroyed {
+            self.destroy_rev = cur_destroy;
             let before = self.list.len();
             self.list.retain(|r| self.set.contains(r) && d.dom.get_by_ref(*r).is_some());
             if removed || self.list.len() != before {
@@ -6481,7 +7160,7 @@ impl ClassIndex {
                 changed = true;
             }
         }
-        changed
+        (changed, destroyed, Some(dirty))
     }
 }
 
@@ -9711,5 +10390,483 @@ mod spill_tests {
         assert!(play_in_place.find_child(p_root, "HttpService").is_some());
         assert!(play_in_place.find_child(p_root, "Debris").is_some());
         assert!(play_in_place.find_child(p_root, "UserInputService").is_none());
+    }
+
+    #[test]
+    fn save_omits_non_archivable_services_and_archivable_false_subtrees() {
+        let mut doc = Document::new_place();
+        let root = doc.dom.root_ref();
+        let ws = doc.workspace().unwrap();
+        let cam = doc.find_child(ws, "Camera").unwrap();
+
+        // Simulate services already present in an older polluted place file
+        // (not in transient_services) and a transient service created via GetService.
+        for cls in [
+            "ChangeHistoryService",
+            "MemStorageService",
+            "RunService",
+            "UserInputService",
+            "GuiService",
+            "EncodingService",
+            "ContentProvider",
+            "ReflectionService",
+            "VirtualInputManager",
+            "MarketplaceService",
+        ] {
+            doc.dom.insert(root, InstanceBuilder::new(cls).with_name(cls));
+        }
+        let transient_http = doc
+            .dom
+            .insert(root, InstanceBuilder::new("HttpService").with_name("HttpService"));
+        doc.mark_transient_service(transient_http);
+
+        // Non-archivable plugin runtime folder with a descendant, plus a normal part.
+        let hidden_folder = doc.dom.insert(
+            cam,
+            InstanceBuilder::new("Folder")
+                .with_name("EclipseBlastDisplay")
+                .with_property("Archivable", Variant::Bool(false)),
+        );
+        doc.dom.insert(
+            hidden_folder,
+            InstanceBuilder::new("Part").with_name("HiddenChildPart"),
+        );
+        let legacy_hidden = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("Folder")
+                .with_name("LegacyHidden")
+                .with_property("archivable", Variant::Bool(false)),
+        );
+        doc.dom.insert(
+            legacy_hidden,
+            InstanceBuilder::new("Part").with_name("LegacyHiddenChild"),
+        );
+        doc.dom
+            .insert(ws, InstanceBuilder::new("Part").with_name("VisiblePart"));
+
+        // Binary (Zstd & LZ4) and XML saves must all strip non-archivable services and subtrees.
+        let mut zstd_bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut zstd_bytes)
+            .expect("zstd encode");
+        let lz4_bytes = doc.encode_all(false).expect("lz4 encode");
+        let xml_bytes = doc.encode_all(true).expect("xml encode");
+
+        for (label, bytes) in [("zstd", zstd_bytes), ("lz4", lz4_bytes), ("xml", xml_bytes)] {
+            let rt = Document::from_place_bytes(&bytes, format!("{label}.rbxl")).expect("decode");
+            let r = rt.dom.root_ref();
+            for cls in [
+                "ChangeHistoryService",
+                "MemStorageService",
+                "RunService",
+                "UserInputService",
+                "GuiService",
+                "EncodingService",
+                "ContentProvider",
+                "ReflectionService",
+                "VirtualInputManager",
+                "MarketplaceService",
+                "HttpService",
+            ] {
+                assert!(
+                    rt.find_child(r, cls).is_none(),
+                    "{label} should omit non-archivable/transient service {cls}"
+                );
+            }
+            assert!(
+                rt.dom.descendants().any(|i| i.name == "VisiblePart"),
+                "{label} should keep archivable parts"
+            );
+            for hidden_name in [
+                "EclipseBlastDisplay",
+                "HiddenChildPart",
+                "LegacyHidden",
+                "LegacyHiddenChild",
+            ] {
+                assert!(
+                    !rt.dom.descendants().any(|i| i.name == hidden_name),
+                    "{label} should omit Archivable=false instance {hidden_name}"
+                );
+            }
+        }
+
+        // Live DOM remains intact.
+        assert!(doc.dom.descendants().any(|i| i.name == "EclipseBlastDisplay"));
+        assert!(doc.dom.descendants().any(|i| i.name == "HiddenChildPart"));
+    }
+
+    #[test]
+    fn special_mesh_lod_defaults_avoid_u32_max_sentinel() {
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpecialMesh")
+                .with_name("WithLod")
+                .with_property("LODX", Variant::Enum(Enum::from_u32(2)))
+                .with_property("LODY", Variant::Enum(Enum::from_u32(2))),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("SpecialMesh").with_name("WithoutLod"),
+        );
+
+        let mut bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut bytes)
+            .expect("zstd encode");
+        let rt = Document::from_place_bytes(&bytes, "lod.rbxl".into()).expect("decode");
+        for inst in rt.dom.descendants().filter(|i| i.class == "SpecialMesh") {
+            for prop in ["LODX", "LODY"] {
+                assert_eq!(
+                    inst.properties.get(&ustr(prop)),
+                    Some(&Variant::Enum(Enum::from_u32(2))),
+                    "{}.{prop} should default to High (2), not u32::MAX",
+                    inst.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn serialization_upgrades_legacy_no_tangent_unions_to_solid_mesh_holder() {
+        use rbx_dom_weak::types::{BinaryString, ContentId, SharedString};
+
+        let make_csgmdl = |verts: &[[f32; 3]], indices: &[u32], with_tangents: bool| -> Vec<u8> {
+            let n = verts.len() as u16;
+            let mut b = b"CSGMDL".to_vec();
+            b.extend(5u32.to_le_bytes());
+            let mut x: u32 = 1337;
+            let mut key = [0u8; 31];
+            for kb in &mut key {
+                x = x.wrapping_mul(0x343fd).wrapping_add(0x269ec3);
+                *kb = (((x >> 16) & 0x7fff) % 127) as u8;
+            }
+            for (i, v) in b.iter_mut().enumerate() {
+                *v ^= key[i % key.len()];
+            }
+            b.extend(n.to_le_bytes()); // positions
+            for p in verts {
+                for v in p {
+                    b.extend(v.to_le_bytes());
+                }
+            }
+            b.extend(n.to_le_bytes()); // normals
+            b.extend((n as u32 * 6).to_le_bytes());
+            for _ in 0..n {
+                for q in [0x7fffu16, 0x7fffu16, 0xfffeu16] {
+                    b.extend(q.to_le_bytes());
+                }
+            }
+            b.extend(n.to_le_bytes()); // colors
+            for _ in 0..n {
+                b.extend([200u8, 100, 50, 255]);
+            }
+            b.extend(n.to_le_bytes()); // tags
+            b.extend(vec![3u8; n as usize]);
+            b.extend(n.to_le_bytes()); // uvs
+            for _ in 0..n {
+                for v in [0.0f32, 0.0] {
+                    b.extend(v.to_le_bytes());
+                }
+            }
+            if with_tangents {
+                b.extend(n.to_le_bytes());
+                b.extend((n as u32 * 6).to_le_bytes());
+                for _ in 0..n {
+                    for q in [0xfffeu16, 0x7fffu16, 0x7fffu16] {
+                        b.extend(q.to_le_bytes());
+                    }
+                }
+            } else {
+                b.extend(0u16.to_le_bytes());
+            }
+            b.extend((indices.len() as u32).to_le_bytes()); // ni
+            let mut body = Vec::new();
+            let mut prev = 0i32;
+            for (i, &ix) in indices.iter().enumerate() {
+                let d = if i == 0 { ix as i32 } else { ix as i32 - prev };
+                body.push((d & 0x7f) as u8);
+                prev = ix as i32;
+            }
+            b.extend((body.len() as u32).to_le_bytes()); // nb
+            b.extend(&body);
+            b.push(2);
+            b.extend(0u32.to_le_bytes());
+            b.extend((indices.len() as u32).to_le_bytes());
+            b
+        };
+
+        // Closed tetrahedron (strictly 2-manifold -> upgrades to SolidMeshHolder).
+        let tet_verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]];
+        let tet_idx = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3];
+        // Open single triangle (non-manifold -> falls back to tangent-complete MeshData2).
+        let open_verts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let open_idx = [0, 1, 2];
+
+        let old_manifold = SharedString::new(make_csgmdl(&tet_verts, &tet_idx, false));
+        let old_nonmanifold_raw = make_csgmdl(&open_verts, &open_idx, false);
+        let studio_blob = SharedString::new(make_csgmdl(&open_verts, &open_idx, true));
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldWallA")
+                .with_property("MeshData2", Variant::SharedString(old_manifold.clone()))
+                .with_property("FluidFidelity", Variant::Enum(Enum::from_u32(1))),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldWallB")
+                .with_property("MeshData2", Variant::SharedString(old_manifold.clone())),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("OldCornerNonManifold")
+                .with_property("MeshData2", Variant::BinaryString(BinaryString::from(old_nonmanifold_raw))),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("RealStudioV5")
+                .with_property("MeshData2", Variant::SharedString(studio_blob.clone())),
+        );
+        doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("CloudUnion")
+                .with_property("MeshData2", Variant::SharedString(old_manifold))
+                .with_property("AssetId", Variant::ContentId(ContentId::from("rbxassetid://10540475849"))),
+        );
+
+        let mut zstd_bytes = Vec::new();
+        doc.save_snapshot_async()
+            .encode_binary_zstd(&mut zstd_bytes)
+            .expect("zstd encode");
+        let rt = Document::from_place_bytes(&zstd_bytes, "upgraded.rbxl".into()).expect("decode");
+
+        let by_name = |name: &str| {
+            rt.dom
+                .descendants()
+                .find(|i| i.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        let wall_a = by_name("OldWallA");
+        let wall_b = by_name("OldWallB");
+        let holder_a = match wall_a.properties.get(&ustr("SolidMeshHolder")) {
+            Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+            other => panic!("OldWallA should have non-empty SolidMeshHolder, got {other:?}"),
+        };
+        let holder_b = match wall_b.properties.get(&ustr("SolidMeshHolder")) {
+            Some(Variant::NetAssetRef(h)) if !h.data().is_empty() => h,
+            other => panic!("OldWallB should have non-empty SolidMeshHolder, got {other:?}"),
+        };
+        assert_eq!(holder_a.hash(), holder_b.hash(), "identical walls should share one NetAssetRef");
+        assert!(crate::mesh::parse(holder_a.data()).is_ok(), "upgraded SolidMeshHolder must parse");
+        assert!(
+            match wall_a.properties.get(&ustr("MeshData2")) {
+                None => true,
+                Some(Variant::SharedString(s)) => s.data().is_empty(),
+                _ => false,
+            },
+            "OldWallA legacy MeshData2 should be cleared"
+        );
+        assert_eq!(
+            wall_a.properties.get(&ustr("FluidFidelityInternal")),
+            Some(&Variant::Enum(Enum::from_u32(1)))
+        );
+
+        // Non-manifold legacy union must NOT emit SolidMeshHolder (which Studio turns
+        // into a 1x1x1 fallback cube); instead it repairs MeshData2 with tangents.
+        let nonmanifold = by_name("OldCornerNonManifold");
+        assert!(
+            match nonmanifold.properties.get(&ustr("SolidMeshHolder")) {
+                None => true,
+                Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+                _ => false,
+            },
+            "non-manifold legacy union should stay off SolidMeshHolder"
+        );
+        let repaired_md2 = match nonmanifold.properties.get(&ustr("MeshData2")) {
+            Some(Variant::SharedString(s)) if !s.data().is_empty() => s,
+            other => panic!("non-manifold legacy union should have repaired MeshData2, got {other:?}"),
+        };
+        assert!(
+            !crate::mesh::csgmdl_missing_tangents(repaired_md2.data()),
+            "repaired MeshData2 must include tangents"
+        );
+        assert!(crate::mesh::parse(repaired_md2.data()).is_ok());
+
+        // Real Studio CSGMDL v5 (with tangents) and cloud-backed unions stay untouched.
+        let real_v5 = by_name("RealStudioV5");
+        assert!(
+            matches!(real_v5.properties.get(&ustr("MeshData2")), Some(Variant::SharedString(s)) if s.data() == studio_blob.data()),
+            "real Studio CSGMDL v5 with tangents should stay intact"
+        );
+        let cloud = by_name("CloudUnion");
+        assert!(
+            match cloud.properties.get(&ustr("SolidMeshHolder")) {
+                None => true,
+                Some(Variant::NetAssetRef(h)) => h.data().is_empty(),
+                _ => false,
+            },
+            "cloud-backed union should not be rewritten"
+        );
+
+        // XML save must also succeed with NetAssetRef.
+        let mut xml_bytes = Vec::new();
+        let roots = doc.save_roots();
+        xml_to_writer(&doc.dom, &roots, &mut xml_bytes).expect("xml encode with NetAssetRef");
+        let xml_str = String::from_utf8(xml_bytes).expect("utf8 xml");
+        assert!(xml_str.contains("SolidMeshHolder"), "XML should serialize upgraded SolidMeshHolder");
+    }
+
+    #[test]
+    fn image_content_property_filter_matches_only_image_fields() {
+        for prop in [
+            "Texture",
+            "TextureId",
+            "TextureID",
+            "TextureContent",
+            "Image",
+            "ImageContent",
+            "ColorMap",
+            "ColorMapContent",
+            "NormalMap",
+            "NormalMapContent",
+            "MetalnessMap",
+            "MetalnessMapContent",
+            "RoughnessMap",
+            "RoughnessMapContent",
+            "EmissiveMaskContent",
+            "SkyboxBk",
+            "SkyboxBackContent",
+            "SkyboxDn",
+            "SkyboxFt",
+            "SkyboxLf",
+            "SkyboxRt",
+            "SkyboxUp",
+            "MoonTextureId",
+            "SunTextureId",
+            "ShirtTemplate",
+            "ShirtTemplateContent",
+            "PantsTemplate",
+            "PantsTemplateContent",
+            "Graphic",
+            "CursorIcon",
+            "ActivatedCursorIcon",
+            "HoverImage",
+            "PressedImage",
+            "TopImage",
+            "MidImage",
+            "BottomImage",
+            "Icon",
+            "MouseIcon",
+        ] {
+            assert!(is_image_content_property(prop), "expected image property: {prop}");
+        }
+        for prop in [
+            "MeshId",
+            "MeshContent",
+            "SoundId",
+            "AudioContent",
+            "Asset",
+            "AnimationId",
+            "AnimationContent",
+            "Video",
+            "VideoContent",
+            "SourceAssetId",
+            "SliceCenter",
+            "Face",
+            "TexturePack",
+            "TexturePackContent",
+            "PackageId",
+            "PackageContent",
+            "LinkedSource",
+            "CageMeshId",
+            "ReferenceMeshId",
+            "Name",
+        ] {
+            assert!(!is_image_content_property(prop), "expected non-image property: {prop}");
+        }
+    }
+
+    #[test]
+    fn triangle_mesh_part_mesh_size_reads_initial_size_from_studio_rbxl() {
+        use rbx_dom_weak::types::Vector3;
+        use rbx_dom_weak::InstanceBuilder;
+
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let _u = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("UnionOperation")
+                .with_name("Ladder")
+                .with_property("Size", Variant::Vector3(Vector3::new(4.8, 16.0, 0.8)))
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(2.4, 8.0, 0.4))),
+        );
+        // Binary round-trip as Roblox Studio writes `.rbxl` (InitialSize serialized, MeshSize omitted).
+        let roots = doc.save_roots();
+        let mut bin = Vec::new();
+        binary_to_writer(&mut bin, &doc.dom, &roots).expect("binary encode");
+        let rt_dom = Document::decode(&bin).expect("binary decode");
+        let rt = Document::from_play_dom(rt_dom, "studio-union".into());
+        let rt_u = rt
+            .dom
+            .descendants()
+            .find(|i| i.name == "Ladder")
+            .expect("Ladder")
+            .referent();
+        // Raw DOM has InitialSize but no stored MeshSize property; Document::prop("MeshSize")
+        // must mirror InitialSize instead of returning the 0,0,0 reflection default.
+        assert!(rt.dom.get_by_ref(rt_u).unwrap().properties.get(&ustr("MeshSize")).is_none());
+        assert_eq!(
+            rt.prop(rt_u, "MeshSize"),
+            Some(Variant::Vector3(Vector3::new(2.4, 8.0, 0.4)))
+        );
+        assert_eq!(
+            rt.prop(rt_u, "Size"),
+            Some(Variant::Vector3(Vector3::new(4.8, 16.0, 0.8)))
+        );
+        // Same for MeshPart with only InitialSize.
+        let mp = doc.dom.insert(
+            ws,
+            InstanceBuilder::new("MeshPart")
+                .with_property("InitialSize", Variant::Vector3(Vector3::new(3.0, 5.0, 2.0))),
+        );
+        assert_eq!(
+            doc.prop(mp, "MeshSize"),
+            Some(Variant::Vector3(Vector3::new(3.0, 5.0, 2.0)))
+        );
+    }
+
+    #[test]
+    fn media_reader_receives_sound_id_and_audio_content_prop_marks() {
+        use rbx_dom_weak::InstanceBuilder;
+        let mut doc = Document::new_place();
+        let ws = doc.workspace().unwrap();
+        let snd = doc.dom.insert(ws, InstanceBuilder::new("Sound").with_name("S"));
+        let mut idx = ClassIndex::new(Reader::Media);
+        let keys = [ustr("SoundId"), ustr("AudioContent")];
+        // Initial full scan primes Reader::Media's filtered slot.
+        let (_, _, dirty0) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert!(dirty0.is_none());
+
+        // Unrelated property does not dirty Media.
+        doc.mark_prop(snd, ustr("Volume"));
+        let (_, _, dirty1) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty1, Some(vec![]));
+
+        // SoundId and AudioContent marks must reach Reader::Media incrementally.
+        doc.mark_prop(snd, ustr("SoundId"));
+        let (_, _, dirty2) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty2, Some(vec![snd]));
+
+        doc.mark_prop(snd, ustr("AudioContent"));
+        let (_, _, dirty3) = idx.update_watching_prop(&mut doc, |c| c == "Sound", &keys);
+        assert_eq!(dirty3, Some(vec![snd]));
     }
 }

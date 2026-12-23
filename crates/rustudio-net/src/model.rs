@@ -136,7 +136,7 @@ fn prepare_prop(wire: &str, value: PropValue) -> PreparedProp {
         PropValue::NetAssetHandle(handle) => Prepared::NetAsset(handle),
         // The group's index byte, then its name, empty for Default
         // [verified: Studio 0.748 `BasePart::
-        // deprecatedSetCollisionGroupReplicateCallback`@0x100ca54f8; a
+        // collision group replication`; a
         // server sent "\x06Corpse" (Corpse is group 6 in its
         // CollisionGroupData) and "\xffMap"]. Kept whole, a part's
         // CollisionGroup read "\x06Corpse": no group of that name, so it

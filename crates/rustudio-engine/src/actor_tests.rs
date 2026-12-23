@@ -483,3 +483,246 @@ fn actor_destroy_joins_its_worker() {
     });
 }
 
+/// EditableMesh (an `LObj` non-Instance Object) and `Content.fromObject(em)`
+/// cross `Actor:SendMessage` intact, allow ThreadSafety=Safe reads in parallel,
+/// reject unsafe mutations (including fast-path `SetColor`) in parallel, and
+/// apply mutations to the shared mesh once synchronized.
+#[test]
+fn actor_transfers_editable_mesh_and_enforces_parallel_writes() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let worker = actor_script(&mut d, "OceanWorker", r#"
+            local actor = script:GetActor()
+            actor:BindToMessage("Compute", function(em, content, vid, cid)
+                assert(typeof(em) == "Object", "expected Object, got " .. typeof(em))
+                assert(em.ClassName == "EditableMesh", "expected EditableMesh, got " .. tostring(em.ClassName))
+                assert(typeof(content) == "Content" and content.Object == em, "Content.fromObject must keep target")
+                task.desynchronize()
+                local pos = em:GetPosition(vid)
+                assert(math.abs(pos.X - 1) < 1e-4 and math.abs(pos.Y - 2) < 1e-4 and math.abs(pos.Z - 3) < 1e-4)
+                local ok_color = pcall(function() em:SetColor(cid, Color3.new(1, 0, 0)) end)
+                assert(not ok_color, "SetColor must require the serial Actor phase")
+                local ok_pos = pcall(function() em:SetPosition(vid, Vector3.new(9, 9, 9)) end)
+                assert(not ok_pos, "SetPosition must require the serial Actor phase")
+                task.synchronize()
+                em:SetPosition(vid, Vector3.new(4, 5, 6))
+                em:SetColor(cid, Color3.new(0.2, 0.4, 0.6))
+                workspace:SetAttribute("done", true)
+            end)
+        "#);
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Run));
+        rt.bind_globals().unwrap();
+        rt.run_script(worker);
+        rt.step(1.0 / 60.0);
+        rt.lua.load(r#"
+            local AS = game:GetService("AssetService")
+            local em = AS:CreateEditableMesh()
+            local v1 = em:AddVertex(Vector3.new(1, 2, 3))
+            local v2 = em:AddVertex(Vector3.new(2, 2, 3))
+            local v3 = em:AddVertex(Vector3.new(1, 3, 3))
+            em:AddTriangle(v1, v2, v3)
+            local cid = em:GetColors()[1]
+            _G.test_em = em
+            _G.test_v1 = v1
+            _G.test_cid = cid
+            local actor = game:GetService("ServerScriptService"):FindFirstChild("OceanWorker")
+            actor:SendMessage("Compute", em, Content.fromObject(em), v1, cid)
+        "#).exec().unwrap();
+        for _ in 0..8 { rt.step(1.0 / 60.0); }
+        rt.lua.load(r#"
+            assert(workspace:GetAttribute("done") == true, "worker must finish Compute")
+            local p = _G.test_em:GetPosition(_G.test_v1)
+            assert(math.abs(p.X - 4) < 1e-4 and math.abs(p.Y - 5) < 1e-4 and math.abs(p.Z - 6) < 1e-4, tostring(p))
+            local c = _G.test_em:GetColor(_G.test_cid)
+            assert(math.abs(c.R - 0.2) < 1e-3 and math.abs(c.G - 0.4) < 1e-3 and math.abs(c.B - 0.6) < 1e-3, tostring(c))
+        "#).exec().unwrap();
+        check_output(rt, "", 0);
+    });
+}
+
+/// Regression: when a match Actor connects to a shared RemoteEvent (like
+/// `ReplicatedStorage.Gobblegum.OnServerEvent`) and is later destroyed or
+/// disconnects, pruning the Actor's listeners must NOT remove the instance from
+/// `World::listening` while the main VM (or another Actor) still listens to it.
+#[test]
+fn actor_destroy_and_disconnect_preserve_shared_remote_listeners() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let remote = d.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Gobblegum"));
+        let player = d.dom.insert(
+            d.find_child(d.dom.root_ref(), "Players").unwrap(),
+            InstanceBuilder::new("Player").with_name("Player1"),
+        );
+        let sss = d.find_child(d.dom.root_ref(), "ServerScriptService").unwrap();
+        let main = d.dom.insert(
+            sss,
+            InstanceBuilder::new("Script")
+                .with_name("Lobby")
+                .with_property(
+                    "Source",
+                    r#"
+                        local re = game.ReplicatedStorage.Gobblegum
+                        re.OnServerEvent:Connect(function(p, kind, n)
+                            print("LOBBY", p.Name, kind, n)
+                        end)
+                        local onceConn = re.OnServerEvent:Once(function()
+                            print("LOBBY_ONCE")
+                        end)
+                        workspace:GetAttributeChangedSignal("CheckOnce"):Connect(function()
+                            workspace:SetAttribute("OnceConnected", onceConn.Connected)
+                        end)
+                    "#,
+                ),
+        );
+        let match_actor = actor_script(
+            &mut d,
+            "Match1",
+            r#"
+                local re = game.ReplicatedStorage.Gobblegum
+                re.OnServerEvent:Connect(function(p, kind, n)
+                    print("MATCH1", p.Name, kind, n)
+                end)
+            "#,
+        );
+        let match2_actor = actor_script(
+            &mut d,
+            "Match2",
+            r#"
+                local re = game.ReplicatedStorage.Gobblegum
+                local c = re.OnServerEvent:Connect(function(p, kind, n)
+                    print("MATCH2", p.Name, kind, n)
+                end)
+                script:GetActor():BindToMessage("Drop", function()
+                    c:Disconnect()
+                end)
+            "#,
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(main);
+        rt.run_script(match_actor);
+        rt.run_script(match2_actor);
+        rt.step(1.0 / 60.0);
+
+        // Destroy Match1 (runs stop_script_callbacks + prune_listener inside Match1's VM)
+        // and explicitly Disconnect Match2's connection (fast namecall path).
+        rt.lua
+            .load(r#"
+                game.ServerScriptService.Match1:Destroy()
+                game.ServerScriptService.Match2:SendMessage("Drop")
+            "#)
+            .exec()
+            .unwrap();
+        for _ in 0..4 {
+            rt.step(1.0 / 60.0);
+        }
+
+        // The lobby's Once connection must still report Connected == true, and
+        // `Gobblegum` must still be in `World::listening`.
+        rt.lua
+            .load(r#"workspace:SetAttribute("CheckOnce", true)"#)
+            .exec()
+            .unwrap();
+        rt.step(1.0 / 60.0);
+        rt.lua
+            .load(r#"assert(workspace:GetAttribute("OnceConnected") == true, "lobby Once connection was clobbered")"#)
+            .exec()
+            .unwrap();
+        assert!(
+            rt.world_mut().unwrap().listening.contains(&remote),
+            "shared RemoteEvent was pruned from World::listening while main VM still listened"
+        );
+
+        // Fire OnServerEvent after Match1 was destroyed and Match2 disconnected:
+        // the lobby handler and Once handler must still receive it.
+        rt.deliver_event(
+            remote,
+            "OnServerEvent",
+            Some(player),
+            &[Xfer::Str(Box::from(*b"spin")), Xfer::Num(3.0)],
+            &Some,
+        );
+        for _ in 0..4 {
+            rt.step(1.0 / 60.0);
+        }
+
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+        assert_eq!(
+            out.iter().filter(|(_, s)| s.starts_with("LOBBY Player1 spin 3")).count(),
+            1,
+            "expected lobby handler to receive spin after Actor destroy/disconnect: {out:?}"
+        );
+        assert_eq!(
+            out.iter().filter(|(_, s)| s.starts_with("LOBBY_ONCE")).count(),
+            1,
+            "expected lobby Once handler to fire: {out:?}"
+        );
+        assert_eq!(out.iter().filter(|(_, s)| s.starts_with("MATCH1")).count(), 0, "{out:?}");
+        assert_eq!(out.iter().filter(|(_, s)| s.starts_with("MATCH2")).count(), 0, "{out:?}");
+    });
+}
+
+/// When two Actors listen to the same RemoteEvent (and the main VM does not),
+/// destroying one Actor keeps the other receiving events; destroying both
+/// prunes the RemoteEvent from `World::listening`.
+#[test]
+fn actor_destroy_preserves_sibling_actor_listener_and_prunes_when_all_gone() {
+    watchdog(|| {
+        let mut d = Document::new_place();
+        let rs = d.find_child(d.dom.root_ref(), "ReplicatedStorage").unwrap();
+        let remote = d.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("Shared"));
+        let a1 = actor_script(
+            &mut d,
+            "A1",
+            r#"game.ReplicatedStorage.Shared.OnServerEvent:Connect(function(v) print("A1", v) end)"#,
+        );
+        let a2 = actor_script(
+            &mut d,
+            "A2",
+            r#"game.ReplicatedStorage.Shared.OnServerEvent:Connect(function(v) print("A2", v) end)"#,
+        );
+
+        let rt = Runtime::new().unwrap();
+        rt.enter(World::new(d, RunMode::Play));
+        rt.bind_globals().unwrap();
+        rt.run_script(a1);
+        rt.run_script(a2);
+        rt.step(1.0 / 60.0);
+
+        rt.lua.load(r#"game.ServerScriptService.A1:Destroy()"#).exec().unwrap();
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        assert!(
+            rt.world_mut().unwrap().listening.contains(&remote),
+            "sibling Actor still listens"
+        );
+
+        rt.deliver_event(remote, "OnServerEvent", None, &[Xfer::Num(7.0)], &Some);
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+
+        rt.lua.load(r#"game.ServerScriptService.A2:Destroy()"#).exec().unwrap();
+        for _ in 0..3 {
+            rt.step(1.0 / 60.0);
+        }
+        assert!(
+            !rt.world_mut().unwrap().listening.contains(&remote),
+            "once every VM stops listening, the instance should be pruned from World::listening"
+        );
+
+        let out = rt.leave().output;
+        assert!(!out.iter().any(|(level, _)| *level == Level::Error), "{out:?}");
+        assert_eq!(out.iter().filter(|(_, s)| s.starts_with("A2 7")).count(), 1, "{out:?}");
+        assert_eq!(out.iter().filter(|(_, s)| s.starts_with("A1")).count(), 0, "{out:?}");
+    });
+}
+
+
+

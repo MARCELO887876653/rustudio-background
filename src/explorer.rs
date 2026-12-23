@@ -1,4 +1,4 @@
-//! Explorer: the instance tree, as Studio's (checks/ui/studio/explorer-*.png):
+//! Explorer: the instance tree, as Studio's :
 //! siblings in Studio's order (ReflectionMetadata ExplorerOrder, then name),
 //! selection with Ctrl / Shift-click and the arrow keys, rename (F2), drag
 //! and drop with an above / into / below indicator (several objects at once,
@@ -316,11 +316,17 @@ fn explorer_rename_edit(state: &mut ExplorerState, ui: &mut egui::Ui, r: Ref, ed
     }
     // A press anywhere else (the 3D view included, which egui's focus
     // never sees) ends the rename and keeps the new name, as in Studio.
+    let overlay_active = crate::touch_text_menu::overlay_owns_pointer(
+        ui.ctx(),
+        edit_id,
+        ui.input(|i| i.pointer.interact_pos()),
+    );
     let clicked_out = !grace
+        && !overlay_active
         && ui.input(|i| {
             i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !edit_rect.contains(p))
         });
-    if grace || edit.clicked() {
+    if grace || overlay_active || edit.clicked() {
         edit.request_focus();
     }
     if edit.clicked() {
@@ -332,7 +338,7 @@ fn explorer_rename_edit(state: &mut ExplorerState, ui: &mut egui::Ui, r: Ref, ed
         state.rename_select_all = false;
         ui.ctx().memory_mut(|m| m.surrender_focus(edit_id));
         RenameOutcome::Cancelled
-    } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
+    } else if enter || (!grace && !overlay_active && (edit.lost_focus() || clicked_out)) {
         state.rename_select_all = false;
         RenameOutcome::Committed(text)
     } else {
@@ -643,7 +649,12 @@ impl Editor {
                 if grace {
                     self.explorer.rename_grace -= 1;
                 }
-                if grace || edit.clicked() {
+                let overlay_active = crate::touch_text_menu::overlay_owns_pointer(
+                    ui.ctx(),
+                    edit_id,
+                    ui.input(|i| i.pointer.interact_pos()),
+                );
+                if grace || overlay_active || edit.clicked() {
                     edit.request_focus();
                 }
                 if edit.clicked() {
@@ -657,13 +668,14 @@ impl Editor {
                     let (enter, esc) =
                         ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
                     let clicked_out = !grace
+                        && !overlay_active
                         && ui.input(|i| {
                             i.pointer.any_pressed()
                                 && i.pointer.interact_pos().is_some_and(|p| !bar_rect.contains(p))
                         });
                     if esc {
                         cancel = true;
-                    } else if enter || (!grace && (edit.lost_focus() || clicked_out)) {
+                    } else if enter || (!grace && !overlay_active && (edit.lost_focus() || clicked_out)) {
                         commit = true;
                     }
                 }
@@ -1640,7 +1652,7 @@ impl Editor {
         let drag_source = mob_drag.as_ref().filter(|g| g.drag_started())
             .or_else(|| resp.drag_started().then_some(&resp));
         if let Some(source) = drag_source.filter(|_| !rail_press) {
-            // Several selected objects drag together (Studio). Keep the current
+            // Several selected objects drag together . Keep the current
             // selection intact when dragging an unselected row so the user can
             // drop it onto a Properties Ref field (e.g. RopeConstraint.Attachment1)
             // without switching Properties away; plugin widgets sync Selection on
@@ -1816,10 +1828,18 @@ impl Editor {
                     actions.push(RowAction::SaveSelectionToRoblox);
                     ui.close();
                 }
+                if item(ui, "Re-upload Animations…", true) {
+                    actions.push(RowAction::ReuploadAnimations);
+                    ui.close();
+                }
             }
             ui.menu_button("Save / Export", |ui| {
                 if item(ui, "Save to Roblox…", true) {
                     actions.push(RowAction::SaveSelectionToRoblox);
+                    ui.close();
+                }
+                if item(ui, "Re-upload Animations…", true) {
+                    actions.push(RowAction::ReuploadAnimations);
                     ui.close();
                 }
                 if item(ui, "Export as OBJ…", true) {
@@ -2018,6 +2038,7 @@ impl Editor {
                 self.insert_from_file();
             }
             RowAction::SaveSelectionToRoblox => self.save_selection_to_roblox(),
+            RowAction::ReuploadAnimations => self.open_reupload_animations_selection(),
             RowAction::SaveSelection => self.save_selection(),
             RowAction::ExportObj => self.export_obj_selection(),
             RowAction::ExportGltf => self.export_gltf_selection(),
@@ -2056,9 +2077,9 @@ impl Editor {
                     .into_iter()
                     .map(crate::addons::doc_bridge::ref_id)
                     .collect();
-                self.ui
-                    .addon_host
-                    .invoke_explorer_context_action(&full_id, &target_id, &sel_ids);
+                self.with_addon_host(|h| {
+                    h.invoke_explorer_context_action(&full_id, &target_id, &sel_ids);
+                });
                 self.apply_addon_doc_commands();
             }
         }
@@ -2131,6 +2152,7 @@ enum RowAction {
     ImportModel(Ref),
     GroupFolder,
     SaveSelectionToRoblox,
+    ReuploadAnimations,
     SaveSelection,
     ExportObj,
     ExportGltf,

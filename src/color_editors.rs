@@ -1,5 +1,5 @@
 //! Studio's two colour editors in the Properties panel, as the Studio
-//! an offline Studio runs show them (checks/ui/studio/brickcolor-popup.png,
+//! an offline Studio runs show them
 //! color-dialog.png):
 //!
 //! - BrickColor: the `ColorPickerPopup` (368 × 400): Studio's palette as a

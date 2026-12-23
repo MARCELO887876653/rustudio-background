@@ -571,6 +571,16 @@ pub mod audio_scene {
     }
 
     pub fn doppler_factor(d: &Document, r: Ref, listener_pos: Vec3, listener_vel: Vec3) -> f32 {
+        doppler_factor_with_velocity(d, r, listener_pos, listener_vel, None)
+    }
+
+    pub fn doppler_factor_with_velocity(
+        d: &Document,
+        r: Ref,
+        listener_pos: Vec3,
+        listener_vel: Vec3,
+        emitter_vel: Option<Vec3>,
+    ) -> f32 {
         let Some((emitter_pos, host_part)) = emitter_pos_and_part(d, r) else {
             return 1.0;
         };
@@ -579,15 +589,21 @@ pub mod audio_scene {
         if doppler_scale <= 1e-4 {
             return 1.0;
         }
-        let emitter_vel = match d
-            .prop(host_part, "AssemblyLinearVelocity")
-            .or_else(|| d.prop(host_part, "Velocity"))
-        {
-            Some(Variant::Vector3(v)) if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() => {
-                Vec3::new(v.x, v.y, v.z)
-            }
-            _ => Vec3::ZERO,
-        };
+        let emitter_vel = emitter_vel
+            .filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+            .unwrap_or_else(|| {
+                match d
+                    .prop(host_part, "AssemblyLinearVelocity")
+                    .or_else(|| d.prop(host_part, "Velocity"))
+                {
+                    Some(Variant::Vector3(v))
+                        if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() =>
+                    {
+                        Vec3::new(v.x, v.y, v.z)
+                    }
+                    _ => Vec3::ZERO,
+                }
+            });
         if listener_vel.length_squared() < 1e-4 && emitter_vel.length_squared() < 1e-4 {
             return 1.0;
         }

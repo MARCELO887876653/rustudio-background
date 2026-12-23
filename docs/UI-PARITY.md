@@ -3,7 +3,7 @@
 The reference is an offline Studio (hidden, 1280×891), looked at over
 its a Studio MCP bridge MCP: screenshots of the window, every menu popup and submenu,
 every ribbon tab, the test drop-down, the account menu, the Explorer and its
-context menus are in `checks/ui/studio/`; `list_actions` gave every item's
+context menus are in ` `list_actions` gave every item's
 text and shortcut. rustudio's side is `rustudio PLACE --window 1280x891
 --ui-shots DIR`, and `tools/ui_compare.py DIR` writes the pairs to
 `checks/ui/side-*.png` (`checks/ui/index.md`). Names and icon art stay
@@ -41,7 +41,7 @@ Folder… (round 15's project folders).
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste Into (Ctrl+Shift+V), Paste at Original Location and Paste into at Original Location (rustudio's paste keeps positions, so they equal Paste / Paste Into), Duplicate, Delete, Group as Model (Ctrl+G), Group as Folder (Ctrl+Alt+G), Ungroup, Lock Selection (Alt+L), Unlock All, Anchor Selection (Alt+A), Select All (Workspace's children) | Lock Tool, Anchor Tool, Convert to Package, Get Latest Package, Save as Default Instance, Format Document / Selection, Indent, Unindent | done |
 | View | Zoom In / Out (UI zoom), Full Screen (F11), Show Grid (Alt+G) and 2 / 4 / 16 studs, Show UI, Screenshot (to ~/Pictures), Mute | Show View Selector, Show Wind Direction, Show Grid Material, Show Wireframe Rendering, Show Welds, Show Constraint Details, Expand / Collapse Script Folds, Toggle Comment | done |
 | Plugins | — | Manage Plugins, Plugins Folder, Save as Local Plugin, Publish as Plugin (rustudio runs no Studio plugins; the person's own Dervex Tools / Place B Weathering entries are not listed) | done (disabled) |
-| Test | Start Test Session > Test (F5), Test Here, Run (F8); Toggle Client/Server View; Stop (Shift+F5); Device Simulator (greyed with its check during Play, as Studio); Controller Emulator (checked while its panel is open) | Server and Clients (F7), Team Test, Player Emulator, Debug Error (Never shown checked), Reload Script, Show Client / Server Viewport, Add Clients, Pause, Pause Client/Server, End Session, Exit Client | done |
+| Test | Start Test Session > Test (F5), Test Here, Run (F8); Toggle Client/Server View; Stop (Shift+F5); Device Simulator (greyed with its check during Play, as Studio); Controller Emulator (checked while its panel is open) | Server and Clients (F7), Team Test, Player Emulator, Debug Error (Never shown checked), Reload Script, Show Client / Server Viewport (the Viewport tab is the Server; each client has its own tab), Add Clients, Pause, Pause Client/Server, End Session, Exit Client | done |
 | Window | Properties, Explorer (Alt+X), Output toggles with checkmarks, Insert Object, Reset Layout | Toolbox, Activity History, Asset Manager, every 3D / Avatar / Collaboration / Debug / Localization / Performance Summary / Script entry (captured order) | done |
 | Help | Documentation, Tutorials, Developer Forum (open in the browser) | Start Studio Tour, Open Logs Folder | done |
 | Menu look | 233-px File menu; check column; shortcuts left-aligned in a column after the longest label | the same metrics (studio_actions.rs `menu_metrics`) | done |
@@ -97,7 +97,7 @@ Folder… (round 15's project folders).
 | Item | Studio (measured in an offline Studio) | rustudio | Status |
 |---|---|---|---|
 | Drag a part | with Select or Move, press on a part and drag: it slides over the surfaces under the cursor (a 4-stud cube from (−12, 2, −16) to (−9.33, 2, −1.98) with snap off, (−7, 2, −2) with 1-stud snap), lands on top of a part it is dragged onto, an unselected part is selected first, the selection moves together, one Undo puts it back | the same (src/part_drag.rs): the grab point follows the surface under the cursor (else the ground plane), the part rests on it by its half-extent along the surface normal, the axes along the surface snap to the Move increment, Locked parts stay, one "Drag" undo step; self-test `part-drag` | done |
-| Box selection |  | the same (src/viewport.rs `marquee_pick`); self-test `box-select-live` | done |
+| Box selection | | the same (src/viewport.rs `marquee_pick`); self-test `box-select-live` | done |
 
 ## Playtests (round 17)
 
@@ -108,7 +108,7 @@ Folder… (round 15's project folders).
 ## Properties (round 17)
 
 Captured: Studio's Properties for a Part, a Model, a Script, a ScreenGui and
-Lighting, scrolled top to bottom (`checks/ui/studio/props-*.png`), next to
+Lighting, scrolled top to bottom (`, next to
 rustudio's in `checks/ui/side-props-*.png`. The row model is checked against
 all five by the unit test `props_layout::matches_studio_captures`, and the
 Part's first 25 rows by self-test `properties-studio-order`.
@@ -130,7 +130,7 @@ Part's first 25 rows by self-test `properties-studio-order`.
 ## Properties editors (round 18)
 
 Captured in an offline Studio by opening each editor on a Part
-(`checks/ui/studio/brickcolor-popup.png`, `color-dialog.png`,
+(` `color-dialog.png`,
 `color-dialog-picked.png`, `props-slider.png`, `props-color-row.png`);
 pairs in `checks/ui/side-brickcolor-popup.png`, `side-color-dialog.png`,
 `side-props-slider.png` (`tools/ui_compare.py … --editors DIR`, from
@@ -152,14 +152,14 @@ pairs in `checks/ui/side-brickcolor-popup.png`, `side-color-dialog.png`,
 ## Output (round 17)
 
 Captured: Studio's Output after a script that prints, warns and errors, with
-and without timestamps, in Run and in Play (`checks/ui/studio/output*.png`);
+and without timestamps, in Run and in Play (`;
 pair in `checks/ui/side-output.png`.
 
 | Item | Studio | rustudio | Status |
 |---|---|---|---|
 | Colours | by message type from the theme: Log MainText (188, 190, 200); Information InfoText (143, 180, 255); Warning (245, 118, 48) and Error (231, 87, 80) DemiBold; System SensitiveText (223, 106, 247) | the same, Builder Mono (Bold: no semi-bold face ships) | done |
 | Line form | "message - Script:line"; errors "Full.Name:3: boom - Script:3", then "Stack Begin", one "Script 'Full.Name', Line N - function f" (or without " - function") per Luau frame, "Stack End", in blue | the same, every Luau frame from `debug.traceback` | done |
-| Timestamps | "HH:MM:SS.mmm  " local time, off by default (⋯ > Show Timestamp) | the same | done |
+| Timestamps | "HH:MM:SS.mmm " local time, off by default (⋯ > Show Timestamp) | the same | done |
 | Context bar | green (0, 204, 103) for server lines (Run included), blue (52, 154, 213) for client lines; none on stack lines | the same | done |
 | Toolbar | All Messages, All Contexts, Filter…, clear, ⋯ | the same; ⋯ holds Show Timestamp / Show Context / Show Source | done |
 | Line pitch | 15 px | 15 px | done |
@@ -168,8 +168,7 @@ pair in `checks/ui/side-output.png`.
 
 Captured: Studio 0.748's simulator bar, its dropdowns for every form,
 the frames of all 30 framed devices, the scaling, network, performance
-and touch popovers, Calibrate and Manage devices (local captures; the
-numbers are in docs/MECHANICS.md). Studio's frame images and icons are
+and touch popovers, Calibrate and Manage devices. Studio's frame images and icons are
 Roblox's art: Rustudio draws its own frames from measurements and uses
 Tabler icons (one drawn icon: the virtual controller).
 

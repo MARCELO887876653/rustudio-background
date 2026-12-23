@@ -527,6 +527,10 @@ pub fn from_keyframe_sequence(
         .and_then(AnimationPriority::from_u32)
         .unwrap_or(AnimationPriority::Core);
     data.metadata.is_channel_animation = false;
+    let authored_hh = read_f32(doc, seq_ref, "AuthoredHipHeight", 0.0);
+    if authored_hh.is_finite() && authored_hh > 0.0 {
+        data.metadata.authored_hip_height = Some(authored_hh);
+    }
 
     // Collect & sort Keyframe children by Time ascending.
     let mut kf_refs: Vec<(f32, Ref)> = seq_inst
@@ -714,7 +718,7 @@ impl PoseTreeNode {
             }
             "NumberPose" => {
                 b = b
-                    .with_property("Value", Variant::Float32(self.number_value.unwrap_or(0.0)))
+                    .with_property("Value", Variant::Float64(self.number_value.unwrap_or(0.0) as f64))
                     .with_property("Weight", Variant::Float32(self.weight))
                     .with_property(
                         "EasingStyle",
@@ -750,6 +754,13 @@ pub fn to_keyframe_sequence(
             "Priority",
             Variant::Enum(Enum::from_u32(data.metadata.priority.to_u32())),
         );
+    if let Some(hip_height) = rig
+        .and_then(|r| r.humanoid_hip_height)
+        .or(data.metadata.authored_hip_height)
+        .filter(|&h| h.is_finite() && h > 0.0)
+    {
+        seq = seq.with_property("AuthoredHipHeight", Variant::Float32(hip_height));
+    }
 
     let hierarchy_paths = build_hierarchy_paths(data, rig);
 

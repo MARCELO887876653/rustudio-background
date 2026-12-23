@@ -1,7 +1,7 @@
 // Studio's scene environment probe passes (env_probe.rs): the default
 // indoor fill, the face mirror blit, FastConvDownsamplePS and
 // FastConvolutionPS (shaders_glsl3.pack, unpacked in
-// checks/laser-tag-parity/render/shaders-traced).
+// ).
 
 struct ProbeParams {
     // x: source lod (fill / down) or coefficient level (conv), y: face,

@@ -199,7 +199,7 @@ impl Editor {
         Ok(result)
     }
 
-    pub(crate) fn mcp_call(&mut self, tool: &str, a: &J) -> Step {
+    pub(crate) fn mcp_call(&mut self, ctx: &egui::Context, tool: &str, a: &J) -> Step {
         let r: R<Step> = match tool {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
@@ -211,6 +211,8 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             "recovery_list" | "recovery_export" | "recovery_restore" =>
                 self.mcp_recovered(tool, a).map(Into::into),
+            "gpu_memory" => self.mcp_gpu_memory(a).map(Into::into),
+            "mesh_cost" => self.mcp_mesh_cost(a).map(Into::into),
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
@@ -227,7 +229,7 @@ impl Editor {
                         save,
                         requested: false,
                         settled: false,
-                        asked: Instant::now(),
+                        asked: Instant::now(), after: self.game.frame_no,
                     }, Duration::from_secs(20)))
                 } else {
                     Ok(Step::Wait(
@@ -236,7 +238,7 @@ impl Editor {
                             save: s(a, "path").map(PathBuf::from),
                             requested: false,
                             settled: false,
-                            asked: Instant::now(),
+                            asked: Instant::now(), after: self.game.frame_no,
                             #[cfg(target_arch = "wasm32")]
                             readback: None,
                         },
@@ -251,7 +253,7 @@ impl Editor {
                             save: s(a, "path").map(PathBuf::from),
                             requested: false,
                             settled: false,
-                            asked: Instant::now(),
+                            asked: Instant::now(), after: self.game.frame_no,
                             #[cfg(target_arch = "wasm32")]
                             readback: None,
                         },
@@ -265,14 +267,14 @@ impl Editor {
                 if self.app_suspended {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
-                        settled: false, asked: Instant::now(),
+                        settled: false, asked: Instant::now(), after: self.game.frame_no,
                     }, Duration::from_secs(20)))
                 } else if self.start.visible || self.place_loading() {
                     Err("Open a visible place to capture a preview.".into())
                 } else {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
-                        settled: false, asked: Instant::now(),
+                        settled: false, asked: Instant::now(), after: self.game.frame_no,
                     }, Duration::from_secs(20)))
                 }
                 #[cfg(not(target_os = "android"))]
@@ -281,7 +283,7 @@ impl Editor {
                 } else {
                     Ok(Step::Wait(Op::Shot {
                         preview_doc: Some(self.game.doc.id), save: None, requested: false,
-                        settled: false, asked: Instant::now(),
+                        settled: false, asked: Instant::now(), after: self.game.frame_no,
                     }, Duration::from_secs(20)))
                 }
             }
@@ -332,7 +334,7 @@ impl Editor {
                     }
                     return Step::Done(ToolResult::error("Only game remote-view and remote-click are available during background Play."));
                 }
-                self.mcp_ui_action(a).map(Into::into)
+                self.mcp_ui_action(ctx, a).map(Into::into)
             },
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
@@ -345,6 +347,28 @@ impl Editor {
             "play_move_tool" => self.mcp_play_move_tool().map(Into::into),
             "play_test_report" => self.mcp_play_test_report().map(Into::into),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "shot_path" => self.mcp_shot_path(a),
+            "frame_shot" => (|| -> R<Step> {
+                let save = if a.get("path").is_some_and(|v| !v.is_null()) {
+                    Some(path_arg(a, "path")?)
+                } else {
+                    None
+                };
+                self.mcp_frame_shot(a)?;
+                Ok(Step::Wait(
+                    Op::Shot {
+                        save,
+                        requested: false,
+                        settled: false,
+                        asked: Instant::now(),
+                        after: self.game.frame_no,
+                        #[cfg(target_arch = "wasm32")]
+                        readback: None,
+                    },
+                    Duration::from_secs(40),
+                ))
+            })(),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             #[cfg(not(target_arch = "wasm32"))]
@@ -360,6 +384,52 @@ impl Editor {
             "upload_asset" => self.mcp_upload_asset(a),
             #[cfg(not(target_arch = "wasm32"))]
             "upload_assets" => self.mcp_upload_assets(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge" => self.mcp_get_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_badges" => self.mcp_list_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_metadata" => self.mcp_get_badge_metadata(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_user_badges" => self.mcp_get_user_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_icons" => self.mcp_get_badge_icons(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_badge_localizations" => self.mcp_get_badge_localizations(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_badge" => self.mcp_create_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_badge" => self.mcp_update_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "reorder_badges" => self.mcp_reorder_badges(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "manage_badge_localization" => self.mcp_manage_badge_localization(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "remove_user_badge" => self.mcp_remove_user_badge(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_game_passes" => self.mcp_list_game_passes(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_game_pass" => self.mcp_get_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_game_pass" => self.mcp_create_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_game_pass" => self.mcp_update_game_pass(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_developer_products" => self.mcp_list_developer_products(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_developer_product" => self.mcp_get_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "create_developer_product" => self.mcp_create_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_developer_product" => self.mcp_update_developer_product(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "list_subscriptions" => self.mcp_list_subscriptions(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_subscription" => self.mcp_get_subscription(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "get_monetization_settings" => self.mcp_get_monetization_settings(a),
+            #[cfg(not(target_arch = "wasm32"))]
+            "update_monetization_settings" => self.mcp_update_monetization_settings(a),
             "team_create_commit_drafts" => self.mcp_drafts(a, true).map(Into::into),
             "team_create_discard_drafts" => self.mcp_drafts(a, false).map(Into::into),
             "team_create_wait" => self.mcp_tc_wait(a),
@@ -566,17 +636,44 @@ impl Editor {
             _ => return Err("target must be shown or edit".into()),
         };
         let r = tree::resolve(doc, req(a, "path")?)?;
-        let Some(Variant::String(src)) = doc.prop(r, "Source") else {
-            return Err(format!("{} has no Source (a {})", tree::path(doc, r), doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()));
+        // Borrow `&str` directly from the DOM when present so reading a huge
+        // script (especially on memory-constrained iOS) never clones the full
+        // source string before slicing/capping it.
+        let owned_fallback;
+        let src: &str = match doc
+            .dom
+            .get_by_ref(r)
+            .and_then(|inst| inst.properties.get(&ustr("Source")))
+        {
+            Some(Variant::String(s)) => s.as_str(),
+            _ => match doc.prop(r, "Source") {
+                Some(Variant::String(s)) => {
+                    owned_fallback = s;
+                    owned_fallback.as_str()
+                }
+                _ => {
+                    return Err(format!(
+                        "{} has no Source (a {})",
+                        tree::path(doc, r),
+                        doc.class_of(r).map(|c| c.to_string()).unwrap_or_default()
+                    ));
+                }
+            },
         };
-        let lines: Vec<&str> = src.lines().collect();
+        let path_str = tree::path(doc, r);
+        let default_cap: usize = if cfg!(target_os = "ios") {
+            256 * 1024
+        } else {
+            2 * 1024 * 1024
+        };
+        let max_bytes = num(a, "max_bytes")
+            .map(|n| (n.max(1024.0) as usize).min(default_cap))
+            .unwrap_or(default_cap);
         let first = num(a, "start_line").map_or(1, |n| n.max(1.0) as usize);
-        let last = num(a, "end_line").map_or(lines.len(), |n| (n as usize).min(lines.len()));
-        let mut out = format!("-- {} ({} lines)\n", tree::path(doc, r), lines.len());
-        for (i, l) in lines.iter().enumerate().take(last).skip(first.saturating_sub(1)) {
-            out += &format!("{:5}\t{l}\n", i + 1);
-        }
-        Ok(ToolResult::text(out))
+        let last = num(a, "end_line").map(|n| n.max(0.0) as usize);
+        Ok(ToolResult::text(format_script_source_window(
+            &path_str, src, first, last, max_bytes,
+        )))
     }
 
     fn mcp_get_bytecode(&self, a: &J) -> R<ToolResult> {
@@ -1688,7 +1785,69 @@ impl Editor {
         Ok(ToolResult::json(&json!({"selected":path,"class":class,"id":tree::id(instance)})))
     }
 
-    fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
+    fn mcp_mesh_cost(&self, a: &J) -> R<ToolResult> {
+        let renderer = self.game.renderer.as_ref().ok_or("The viewport has no renderer yet")?;
+        let top = a.get("top").and_then(|t| t.as_u64()).unwrap_or(30) as usize;
+        struct Row {
+            parts: u64,
+            lods: Vec<u32>,
+            example: Ref,
+        }
+        let mut meshes: std::collections::HashMap<&str, Row> = Default::default();
+        for part in &self.game.scene.parts {
+            let Some(asset) = &part.mesh_asset else { continue };
+            let row = meshes.entry(asset.id.as_str()).or_insert_with(|| Row {
+                parts: 0,
+                lods: self.game.meshes.loaded(&asset.id).map(|m| renderer.mesh_lod_triangles(m.index)).unwrap_or_default(),
+                example: part.r,
+            });
+            row.parts += 1;
+        }
+        let full = |row: &Row| row.parts * u64::from(row.lods.first().copied().unwrap_or(0));
+        let unloaded = meshes.values().filter(|row| row.lods.is_empty()).count();
+        let total: u64 = meshes.values().map(full).sum();
+        let mut rows: Vec<_> = meshes.iter().filter(|(_, row)| !row.lods.is_empty()).collect();
+        rows.sort_by_key(|(_, row)| std::cmp::Reverse(full(row)));
+        Ok(ToolResult::json(&json!({
+            "meshes": meshes.len(),
+            "unloaded": unloaded,
+            "mesh_parts": meshes.values().map(|row| row.parts).sum::<u64>(),
+            "triangles_at_full_detail": total,
+            "top": rows.iter().take(top).map(|(id, row)| json!({
+                "mesh": id,
+                "example": tree::path(&self.game.doc, row.example),
+                "parts": row.parts,
+                "triangles": row.lods[0],
+                "coarser_levels": row.lods[1..],
+                "parts_x_triangles": full(row),
+            })).collect::<Vec<_>>(),
+        })))
+    }
+
+    fn mcp_gpu_memory(&self, a: &J) -> R<ToolResult> {
+        let rs = self.game.render_state.as_ref().ok_or("The viewport has no GPU device yet")?;
+        let report = rs.device.generate_allocator_report().ok_or("This graphics backend doesn't report its allocations")?;
+        let top = a.get("top").and_then(|t| t.as_u64()).unwrap_or(30) as usize;
+        // (labels that differ only by a trailing number are one kind: "shadow map 3")
+        let mut groups: std::collections::HashMap<&str, (u64, u64)> = Default::default();
+        for alloc in &report.allocations {
+            let kind = alloc.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '#');
+            let g = groups.entry(if kind.is_empty() { "(unlabelled)" } else { kind }).or_default();
+            g.0 += 1;
+            g.1 += alloc.size;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+        let mb = |b: u64| (b as f64 / 1048576.0 * 10.0).round() / 10.0;
+        Ok(ToolResult::json(&json!({
+            "allocated_mb": mb(report.total_allocated_bytes),
+            "reserved_mb": mb(report.total_reserved_bytes),
+            "allocations": report.allocations.len(),
+            "groups": groups.iter().take(top).map(|(name, (count, bytes))| json!({ "label": name, "count": count, "mb": mb(*bytes) })).collect::<Vec<_>>(),
+        })))
+    }
+
+    fn mcp_ui_action(&mut self, ctx: &egui::Context, a: &J) -> R<ToolResult> {
         let name = req(a, "action")?;
         #[cfg(target_os = "android")]
         {
@@ -1714,7 +1873,7 @@ impl Editor {
         if !enabled {
             return Err(format!("{name:?} isn't available now (unknown, or greyed out in this state)"));
         }
-        self.run_action(name);
+        self.ui_action(ctx, name);
         Ok(ToolResult::text(format!("Ran {name}")))
     }
 
@@ -2420,6 +2579,195 @@ impl Editor {
         Ok(ToolResult::json(&json!({"id":id,"restored_as_unsaved_copy":true})))
     }
 
+    /// Places the editor camera where it sees the target (`frame_shot`): the
+    /// first of 4 elevations x 12 bearings, starting at the preferred bearing,
+    /// from which the target's centre and most of its corners aren't hidden by
+    /// another visible part or by solid terrain. Falls back to the view that
+    /// saw the most.
+    fn mcp_frame_shot(&mut self, a: &J) -> R<()> {
+        use glam::Vec3;
+        let doc = &self.game.doc;
+        let (lo, hi, own) = match (s(a, "target"), a.get("point").and_then(|p| p.as_array())) {
+            (Some(path), _) => {
+                let r = self.mcp_resolve(path)?;
+                let (lo, hi) = crate::toolbox::insert::aabb(&doc.dom, &[r]).ok_or("the target has no parts to frame")?;
+                let mut own = std::collections::HashSet::new();
+                let mut stack = vec![r];
+                while let Some(x) = stack.pop() {
+                    own.insert(x);
+                    if let Some(i) = doc.dom.get_by_ref(x) {
+                        stack.extend_from_slice(i.children());
+                    }
+                }
+                (lo, hi, own)
+            }
+            (None, Some(p)) => {
+                let v: Vec<f32> = p.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                let [x, y, z] = v[..] else { return Err("point: [x, y, z]".into()) };
+                let r = num(a, "radius").unwrap_or(8.0).max(0.5) as f32;
+                (Vec3::new(x, y, z) - r, Vec3::new(x, y, z) + r, Default::default())
+            }
+            _ => return Err("give target (an instance path) or point ([x, y, z])".into()),
+        };
+        let centre = (lo + hi) * 0.5;
+        let half = (hi - lo) * 0.5;
+        let radius = half.length().max(1.0);
+        let dist = (radius * 2.4 + 10.0).clamp(14.0, 900.0);
+        let fov = self.game.cam.fov_deg.to_radians();
+        let dist = dist.max(radius / (fov * 0.5).tan() * 1.15);
+        let samples = [
+            centre,
+            centre + Vec3::new(half.x, half.y, half.z) * 0.7,
+            centre + Vec3::new(-half.x, half.y, -half.z) * 0.7,
+            centre + Vec3::new(half.x, half.y, -half.z) * 0.7,
+            centre + Vec3::new(-half.x, half.y, half.z) * 0.7,
+        ];
+        let voxels = self.game.terrain_drawn.as_ref().map(|(_, _, v)| v);
+        let hidden = |from: Vec3, to: Vec3| -> bool {
+            let d = to - from;
+            let len = d.length();
+            if len < 1e-3 {
+                return false;
+            }
+            let dir = d / len;
+            let ray = rustudio_core::math::Ray { origin: from, dir };
+            let mut blocked = false;
+            self.game.scene.raycast_candidates(from, dir, len - 0.5, |_i, sp, max_t| {
+                if blocked || own.contains(&sp.r) || sp.draw.alpha <= 0.02 {
+                    return max_t;
+                }
+                if let Some((t, _)) = self.ray_part(&ray, sp) {
+                    if t > 0.0 && t < len - 0.5 {
+                        blocked = true;
+                        return 0.0;
+                    }
+                }
+                max_t
+            });
+            if blocked {
+                return true;
+            }
+            // Terrain: a march through the voxels, past the target's own volume.
+            let Some(v) = voxels else { return false };
+            let start = radius.min(len) * 0.6;
+            let mut t = start;
+            while t < len - 1.0 {
+                let p = from + dir * t;
+                let c = (p / rustudio_core::terrain::VOXEL).floor();
+                let (m, occ) = v.get(c.x as i32, c.y as i32, c.z as i32);
+                if m != 0 && !rustudio_core::terrain::is_water(m) && occ > 0.5 {
+                    return true;
+                }
+                t += 2.0;
+            }
+            false
+        };
+        let cur = self.game.cam.forward();
+        let bearing0 = num(a, "bearing").map(|b| (b as f32).to_radians()).unwrap_or_else(|| (-cur.x).atan2(-cur.z));
+        let mut best: Option<(usize, Vec3)> = None;
+        'search: for elev in [32.0f32, 52.0, 16.0, 72.0] {
+            for k in 0..12 {
+                // The preferred bearing first, then 30 degrees either side, then 60, ...
+                let step = ((k + 1) / 2) as f32 * std::f32::consts::TAU / 12.0;
+                let b = bearing0 + if k % 2 == 1 { step } else { -step };
+                let e = elev.to_radians();
+                // The camera looks along (-sin b, ., -cos b), so it sits the other way.
+                let back = Vec3::new(b.sin() * e.cos(), e.sin(), b.cos() * e.cos());
+                let eye = centre + back * dist;
+                if !hidden(centre, eye) {
+                    let seen = 1 + samples[1..].iter().filter(|p| !hidden(**p, eye)).count();
+                    if best.is_none_or(|(n, _)| seen > n) {
+                        best = Some((seen, eye));
+                    }
+                    if seen >= 4 {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let eye = best.map(|(_, e)| e).unwrap_or(centre + Vec3::new(0.0, 0.6, 0.8).normalize() * dist);
+        self.aim_camera(eye, centre);
+        Ok(())
+    }
+
+    /// Puts the editor camera at `eye` looking at `at`.
+    fn aim_camera(&mut self, eye: glam::Vec3, at: glam::Vec3) {
+        let look = (at - eye).normalize_or(glam::Vec3::NEG_Z);
+        let cam = &mut self.game.cam;
+        cam.pos = eye;
+        cam.yaw = (-look.x).atan2(-look.z);
+        cam.pitch = look.y.clamp(-1.0, 1.0).asin();
+        cam.focus = at;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_shot_path(&mut self, a: &J) -> R<Step> {
+        let v3 = |p: Option<&J>| -> Option<glam::Vec3> {
+            let v: Vec<f32> = p?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+            let [x, y, z] = v[..] else { return None };
+            Some(glam::Vec3::new(x, y, z))
+        };
+        let list = a.get("poses").and_then(|p| p.as_array()).ok_or("poses: a list of {position, look_at}")?;
+        let poses: Vec<(glam::Vec3, glam::Vec3)> = list
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match (v3(p.get("position")), v3(p.get("look_at"))) {
+                (Some(e), Some(l)) => Ok((e, l)),
+                _ => Err(format!("pose {i}: needs position and look_at, each [x, y, z]")),
+            })
+            .collect::<R<_>>()?;
+        if poses.is_empty() || poses.len() > 3000 {
+            return Err("give 1 to 3000 poses".into());
+        }
+        let dir = path_arg(a, "dir")?;
+        let overwrite = flag(a, "overwrite", false);
+        if !overwrite && dir.exists() {
+            if let Some(existing) = (0..poses.len()).map(|i| dir.join(format!("{i:04}.png"))).find(|p| p.exists()) {
+                return Err(format!(
+                    "{} already exists; pass overwrite: true or use a fresh folder",
+                    existing.display()
+                ));
+            }
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (eye, at) = poses[0];
+        self.aim_camera(eye, at);
+        let wait = Duration::from_secs(60 + 3 * poses.len() as u64);
+        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.game.frame_no }, wait))
+    }
+
+    /// One `shot_path` step: saves the pose on screen once it is drawn, then
+    /// moves to the next; the summary when the last is saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_poll_shot_path(&mut self, ctx: &egui::Context, poses: &[(glam::Vec3, glam::Vec3)], dir: &Path, next: &mut usize, after: &mut u64) -> Option<ToolResult> {
+        if self.app_suspended || self.game.frame_no < *after + 2 {
+            ctx.request_repaint();
+            return None;
+        }
+        let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+        let Some((w, h, mut rgba)) = frame else {
+            return Some(ToolResult::error("The view's pixels couldn't be read back"));
+        };
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let file = dir.join(format!("{:04}.png", *next));
+        match image::RgbaImage::from_raw(w, h, rgba).map(|img| img.save(&file)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Some(ToolResult::error(format!("{}: {e}", file.display()))),
+            None => return Some(ToolResult::error("The view's pixels didn't make an image")),
+        }
+        *next += 1;
+        if *next == poses.len() {
+            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}", poses.len(), dir.display())));
+        }
+        let (eye, at) = poses[*next];
+        self.aim_camera(eye, at);
+        *after = self.game.frame_no;
+        ctx.request_repaint();
+        None
+    }
+
     // ---------------------------------------------------------------- places
 
     fn mcp_may_replace(&mut self, a: &J) -> R<()> {
@@ -2509,7 +2857,11 @@ impl Editor {
     fn mcp_join(&mut self, a: &J) -> R<Step> {
         let universe = a.get("universe_id").and_then(|p| p.as_u64()).ok_or("universe_id: a number")?;
         let place = a.get("place_id").and_then(|p| p.as_u64()).ok_or("place_id: a number")?;
-        if self.live_team_create_ids() == Some((universe, place)) {
+        let read_only = a
+            .get("read_only")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(rustudio_core::rustudio_settings::team_create_read_only);
+        if self.live_team_create_ids() == Some((universe, place)) && self.live_team_create_read_only() == read_only {
             return Ok(Step::Done(ToolResult::text("Already in that Team Create session")));
         }
         self.mcp_may_replace(a)?;
@@ -2517,7 +2869,7 @@ impl Editor {
             self.stop_play();
         }
         self.cloud.open_error = None;
-        self.open_team_create(universe, place);
+        self.open_team_create_with_mode(universe, place, read_only);
         Ok(Step::Wait(Op::Load { live: true, frames: 0 }, Duration::from_secs(180)))
     }
 
@@ -2993,7 +3345,7 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { preview_doc, save, requested, settled, asked } => {
+            Op::Shot { preview_doc, save, requested, settled, asked, after } => {
                 if let Some(doc_id) = *preview_doc {
                     if self.game.doc.id != doc_id {
                         return Some(ToolResult::error("Preview cancelled: document changed"));
@@ -3011,12 +3363,14 @@ impl Editor {
                         None => result,
                     })
                 } else {
-                    self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked)
+                    self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after)
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::ShotPath { poses, dir, next, after } => self.mcp_poll_shot_path(ctx, poses, dir, next, after),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback, .. } => {
-                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
+            Op::Shot { save, requested, settled, asked, after, readback, .. } => {
+                self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, *after, readback)
             }
             #[cfg(target_os = "android")]
             Op::PlayRemoteView { doc, requested, settled, asked } => {
@@ -3220,6 +3574,15 @@ impl Editor {
                     Some(ToolResult::error("Batch asset upload thread stopped unexpectedly"))
                 }
             },
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::BgJson { rx, label } => match rx.try_recv() {
+                Ok(Ok(val)) => Some(ToolResult::json(&val)),
+                Ok(Err(e)) => Some(ToolResult::error(e)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(ToolResult::error(format!("{label} thread stopped unexpectedly")))
+                }
+            },
             Op::Profile { started, duration, top, spikes, save_path, capture_scripts, guard } => {
                 ctx.request_repaint();
                 if started.elapsed() < *duration {
@@ -3301,6 +3664,8 @@ impl Editor {
                 r.is_error = true;
                 r
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::ShotPath { next, poses, dir, .. } => ToolResult::error(format!("shot_path ran out of time after {next} of {} frames (saved in {})", poses.len(), dir.display())),
             Op::Shot { .. } => ToolResult::error(if self.app_suspended {
                 "The retained 3D viewport frame could not be read while Rustudio was in the background; return to the foreground and render once before retrying"
             } else {
@@ -3323,6 +3688,8 @@ impl Editor {
             Op::Upload { .. } => ToolResult::error("Asset upload timed out after 3 minutes"),
             #[cfg(not(target_arch = "wasm32"))]
             Op::UploadBatch { .. } => ToolResult::error("Batch asset upload timed out"),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::BgJson { label, .. } => ToolResult::error(format!("{label} timed out")),
             Op::Profile { .. } => ToolResult::error("Profile capture timed out"),
             Op::PixelInspect { .. } => ToolResult::error(if self.app_suspended {
                 "Pixel inspect timed out because Rustudio is in the background"
@@ -3474,19 +3841,27 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
         // is suspended with no surface.
         if self.app_suspended {
             return None;
         }
         if !*requested {
+            // read_frame returns the last frame drawn: wait for two drawn after
+            // the request, so a change made in the same call is in it.
+            if self.game.frame_no < after + 2 {
+                ctx.request_repaint();
+                return None;
+            }
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.capture_pending() == 0
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(20) {
                 ctx.request_repaint();
                 return None;
@@ -3529,15 +3904,22 @@ impl Editor {
         requested: &mut bool,
         settled: &mut bool,
         asked: Instant,
+        after: u64,
         readback: &mut Option<std::sync::mpsc::Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     ) -> Option<ToolResult> {
         if !*requested {
+            if self.game.frame_no < after + 2 {
+                ctx.request_repaint();
+                return None;
+            }
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()
+                && !self.game.draw_cache.has_deferred()
                 && rustudio_core::assets::content_queue_size() == 0
                 && !self.game.assets.busy()
-                && !self.game.textures.decoding();
+                && !self.game.textures.decoding()
+                && !self.game.materials_busy();
             if !ready && asked.elapsed() < Duration::from_secs(12) {
                 ctx.request_repaint();
                 return None;
@@ -3766,6 +4148,74 @@ fn parse_asset_type(s: &str) -> R<(&'static str, crate::asset_manager::AssetKind
         "Animation" => Ok(("Animation", AssetKind::Animation)),
         other => Err(format!("Unsupported asset_type {other:?} (expected Decal, Image, Audio, Model, or Animation)")),
     }
+}
+
+/// Formats a line-numbered window of `src` without cloning the full script or
+/// exceeding `max_bytes` (so reading gigantic or minified scripts on iOS never
+/// spikes RAM). When truncated, appends a pagination hint with exact line info.
+fn format_script_source_window(
+    path: &str,
+    src: &str,
+    first_line: usize,
+    last_line: Option<usize>,
+    max_bytes: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let total_lines = src.lines().count();
+    let first = first_line.max(1);
+    let last = last_line.map_or(total_lines, |n| n.min(total_lines));
+    let budget = max_bytes.max(512);
+    let mut out = String::with_capacity(src.len().min(budget).saturating_add(256));
+    let _ = writeln!(out, "-- {path} ({total_lines} lines)");
+
+    let mut shown_lines = 0usize;
+    let mut last_shown_line = 0usize;
+    let mut truncated_next_line: Option<usize> = None;
+    let mut truncated_single_line: Option<(usize, usize)> = None;
+
+    for (i, line) in src.lines().enumerate() {
+        let line_no = i + 1;
+        if line_no < first {
+            continue;
+        }
+        if line_no > last {
+            break;
+        }
+        let prefix_len = if line_no >= 100_000 { 8 } else { 6 };
+        let needed = prefix_len + line.len() + 1;
+        let remaining = budget.saturating_sub(out.len());
+        if needed <= remaining {
+            let _ = writeln!(out, "{line_no:5}\t{line}");
+            shown_lines += 1;
+            last_shown_line = line_no;
+        } else if shown_lines == 0 {
+            // Single oversized line (e.g. minified Luau bundle / serialized data):
+            // return a UTF-8-safe prefix rather than allocating megabytes.
+            let slice_cap = remaining.saturating_sub(prefix_len + 24);
+            let cut = line.floor_char_boundary(slice_cap);
+            let _ = writeln!(out, "{line_no:5}\t{}… [line truncated]", &line[..cut]);
+            truncated_single_line = Some((line_no, line.len()));
+            break;
+        } else {
+            truncated_next_line = Some(line_no);
+            break;
+        }
+    }
+
+    if let Some((line_no, line_len)) = truncated_single_line {
+        let _ = writeln!(
+            out,
+            "-- [Truncated line {line_no} of {total_lines} ({line_len} bytes; limit {budget} bytes). Use script_grep to search within this script.]"
+        );
+    } else if let Some(next_line) = truncated_next_line {
+        let _ = writeln!(
+            out,
+            "-- [Truncated at line {last_shown_line} of {total_lines} ({} bytes total; limit {budget} bytes). Pass should_read_entire_file=false with start_line_one_indexed={next_line} to read further lines, or use script_grep.]",
+            src.len()
+        );
+    }
+    out
 }
 
 #[cfg(test)]
@@ -4016,5 +4466,87 @@ mod tests {
             serde_json::from_str(err_res.content[0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(err_body["ok"], false);
         assert_eq!(err_body["error"]["line"], 2);
+    }
+
+    #[test]
+    fn format_script_source_window_bounds_large_and_minified_scripts() {
+        // Normal small script is returned intact with standard header.
+        let small = "local a = 1\nlocal b = 2\n";
+        let out = super::format_script_source_window("ServerScriptService.Main", small, 1, None, 4096);
+        assert!(out.starts_with("-- ServerScriptService.Main (2 lines)\n"));
+        assert!(out.contains("    1\tlocal a = 1\n"));
+        assert!(out.contains("    2\tlocal b = 2\n"));
+        assert!(!out.contains("Truncated"));
+
+        // Large multi-line script stops cleanly at budget and reports next line.
+        let big = (1..=500).map(|i| format!("local v{i} = \"{}\"\n", "x".repeat(40))).collect::<String>();
+        let capped = super::format_script_source_window("ReplicatedStorage.Big", &big, 1, None, 2048);
+        assert!(capped.len() < 2600, "output must stay bounded, got {} bytes", capped.len());
+        assert!(capped.contains("Truncated at line"));
+        assert!(capped.contains("start_line_one_indexed="));
+
+        // Single huge minified UTF-8 line truncates cleanly on a char boundary.
+        let minified = format!("local s = \"{}\"", "😀".repeat(2000));
+        let min_out = super::format_script_source_window("ReplicatedStorage.Min", &minified, 1, None, 1024);
+        assert!(min_out.len() < 1500, "minified output must stay bounded, got {} bytes", min_out.len());
+        assert!(min_out.contains("[line truncated]"));
+        assert!(min_out.contains("Truncated line 1 of 1"));
+    }
+
+    #[test]
+    fn frame_shot_rejects_relative_path_and_frames_point() {
+        use crate::mcp::{Op, Step};
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let before = app.ed.game.cam.pos;
+        match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "path": "relative.png" })) {
+            Step::Done(r) => {
+                assert!(r.is_error, "relative path must fail");
+                assert!(r.content[0]["text"].as_str().unwrap_or("").contains("absolute path"));
+            }
+            Step::Wait(..) => panic!("relative path should not queue a shot"),
+        }
+        assert_eq!(app.ed.game.cam.pos, before, "camera must not move on invalid path");
+
+        match app.ed.mcp_call(&ctx, "frame_shot", &json!({ "point": [10, 5, -20], "radius": 6 })) {
+            Step::Wait(Op::Shot { .. }, _) => {}
+            Step::Done(r) => panic!("expected Wait(Op::Shot), got Done: {r:?}"),
+            Step::Wait(..) => panic!("expected Wait(Op::Shot)"),
+        }
+        assert_eq!(app.ed.game.cam.focus, glam::Vec3::new(10.0, 5.0, -20.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shot_path_refuses_overwrite_by_default() {
+        use crate::mcp::{Op, Step};
+        let ctx = egui::Context::default();
+        let mut app = crate::app::RustudioApp::new_in(
+            &ctx,
+            None,
+            None,
+            None,
+            crate::app::Harness::test_empty(),
+            false,
+        );
+        let dir = std::env::temp_dir().join(format!("rustudio-shot-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("0000.png"), b"existing").unwrap();
+
+        let poses = json!([{ "position": [0, 10, 20], "look_at": [0, 0, 0] }]);
+        let err = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy() })).err().expect("should refuse overwrite");
+        assert!(err.contains("already exists"), "{err}");
+
+        let ok = app.ed.mcp_shot_path(&json!({ "poses": poses, "dir": dir.to_string_lossy(), "overwrite": true }));
+        assert!(matches!(ok, Ok(Step::Wait(Op::ShotPath { .. }, _))), "expected ShotPath with overwrite=true");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

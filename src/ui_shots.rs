@@ -36,6 +36,17 @@ enum Show {
     Shortcuts,
     /// RUSTUDIO_UI_SHOTS=script_editor: upgraded script editor showcase.
     ScriptDemo(&'static str),
+    /// RUSTUDIO_UI_SHOTS=reupload_animations / reupload_animations_mobile.
+    ReuploadAnimations(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral: AI Assistant tab with top popup (`false`)
+    /// and Providers & API keys area (`true`).
+    AssistantReferral(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral_mobile: Mobile UI AI Assistant drawer with
+    /// top popup (`false`) and Providers & API keys area (`true`).
+    AssistantReferralMobile(bool),
+    /// RUSTUDIO_UI_SHOTS=assistant_referral_configured: Configured LowerInference card
+    /// (top promo hidden) and clean overflow menu.
+    AssistantReferralConfigured(bool),
 }
 
 pub struct UiShots {
@@ -52,6 +63,85 @@ pub struct UiShots {
 
 impl UiShots {
     pub fn new(dir: PathBuf) -> Self {
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-desktop".into(), Show::ReuploadAnimations(false))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("reupload_animations_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![("reupload-animations-mobile".into(), Show::ReuploadAnimations(true))],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-top-popup".into(), Show::AssistantReferral(false)),
+                    ("assistant-api-keys".into(), Show::AssistantReferral(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral_mobile") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-mobile-top-popup".into(), Show::AssistantReferralMobile(false)),
+                    ("assistant-mobile-api-keys".into(), Show::AssistantReferralMobile(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
+        if std::env::var("RUSTUDIO_UI_SHOTS").as_deref() == Ok("assistant_referral_configured") {
+            let _ = std::fs::create_dir_all(&dir);
+            return UiShots {
+                dir,
+                shots: vec![
+                    ("assistant-configured-chat".into(), Show::AssistantReferralConfigured(false)),
+                    ("assistant-configured-keys".into(), Show::AssistantReferralConfigured(true)),
+                ],
+                i: 0,
+                t: 0,
+                queue: Vec::new(),
+                asked: false,
+                rects: Default::default(),
+                view_baseline: None,
+                done: false,
+            };
+        }
         if std::env::var("RUSTUDIO_UI_SHOTS").as_deref()==Ok("live") {
             let _=std::fs::create_dir_all(&dir);
             return UiShots {dir,shots:vec![("live-collaborators".into(),Show::LiveCollaborators),("live-script-draft".into(),Show::LiveDraft)],i:0,t:0,queue:Vec::new(),asked:false,rects:Default::default(),view_baseline: None, done:false};
@@ -286,6 +376,9 @@ impl Editor {
                     })).unwrap()).expect("write view validation");
                 s.queue.push(Event::PointerMoved(self.game.viewport_rect.center()));
                 eprintln!("VIEW VALIDATED {label}: selection preserved, no drag/marquee, focus {:?}, distance {}, forward {:?}", self.game.cam.focus, self.game.cam.pos.distance(self.game.cam.focus), self.game.cam.forward());
+            }
+            (0, Show::ReuploadAnimations(mobile)) => {
+                self.open_reupload_animations_ui_shot(*mobile);
             }
             (0,Show::LiveCollaborators)=>self.cloud.live_collaborators_open=true,
             (0,Show::LiveDraft)=>{
@@ -536,6 +629,44 @@ impl Editor {
                     }
                 }
             }
+            (0, Show::AssistantReferral(settings_open)) => {
+                self.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferral(settings_open)) => {
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (0, Show::AssistantReferralMobile(settings_open)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::Assistant);
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferralMobile(settings_open)) => {
+                rustudio_core::rustudio_settings::set_mobile_ui_session(true);
+                self.mobile_ui.open_drawer = Some(crate::mobile_ui::MobileDrawer::Assistant);
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (0, Show::AssistantReferralConfigured(settings_open)) => {
+                self.ui.panel_requests.push((crate::app::Tab::Assistant, Some(true)));
+                let id = self.assistant.byok.add_lower_inference_provider();
+                if let Some(p) = self.assistant.byok.custom_provider_mut(&id) {
+                    p.api_key = "li_live_example_key_1234567890".into();
+                    p.model = "deepseek/deepseek-v4.1-flash-1214".into();
+                }
+                self.assistant.byok.select_provider_key(
+                    Some(&crate::assistant::ProviderKey::Custom(id)),
+                    Some("deepseek/deepseek-v4.1-flash-1214".into()),
+                );
+                self.assistant.lower_inference_promo_dismissed = false;
+                self.assistant.settings_open = *settings_open;
+            }
+            (3, Show::AssistantReferralConfigured(settings_open)) => {
+                self.assistant.settings_open = *settings_open;
+            }
             (8, show) if !s.asked && !matches!(show, Show::OutputRun) => {
                 s.asked = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -562,7 +693,7 @@ impl Editor {
                     info.insert("anchor".into(), rect_json(*r));
                 }
             }
-            for k in ["test.type", "account", "explorer.search", "props.panel", "output.panel", "brick.popup", "color.dialog", "props.slider", "props.spin"] {
+            for k in ["test.type", "account", "explorer.search", "props.panel", "output.panel", "brick.popup", "color.dialog", "props.slider", "props.spin", "assistant.panel"] {
                 if let Some(r) = self.ui_rects.get(k) {
                     info.insert(k.into(), rect_json(*r));
                 }

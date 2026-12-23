@@ -1,4 +1,4 @@
-//! Studio GeoGen::TrussConfig (Studio), face emitter Studio.
+//! Studio truss geometry , face emitter Studio.
 use glam::{Vec2, Vec3};
 pub fn segments(length: f32) -> usize {
     (length * 0.5 + 0.005).max(0.0) as usize

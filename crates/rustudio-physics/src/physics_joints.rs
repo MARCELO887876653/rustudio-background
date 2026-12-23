@@ -1058,6 +1058,7 @@ impl Physics {
     /// the body's for a simulated part, the collider's own for an anchored one.
     fn studio_mass(&self, doc: &Document, att: Ref) -> f32 {
         let Some(part) = attachment_part(doc, att) else { return 0.0 };
+        let part = self.hums.desc_remap.get(&part).copied().unwrap_or(part);
         if let Some(b) = self.body_of(part).and_then(|b| self.world.bodies.get(b)) {
             return b.mass();
         }
@@ -1470,7 +1471,7 @@ impl Physics {
                     p0.map_or(1.0, |p| face_perp_radius(doc, p, c0_rot.z_axis)),
                     p1.map_or(1.0, |p| face_perp_radius(doc, p, c1_rot.z_axis)),
                 );
-                // RotateV::step (Studio): targetAngVel = input * (-31.0),
+                // RotateV step : targetAngVel = input * (-31.0),
                 // maxTorque = (|input| * 10 + 1) * min(m0, m1) * (min(r0, r1) / 0.1)^2
                 // (verified against P5 oracle: 5b_RotateV_Manual holds 2197 N·m, 5b_RotateV_Surface hits 54.46 rad/s tick 1).
                 let min_r = r0.min(r1);
@@ -1773,7 +1774,7 @@ fn surface_input(doc: &Document, part0: Ref, c0_z: Vec3, time: f32) -> f32 {
     }
 }
 
-/// Max of the two face-perpendicular dimensions of `part` (min 1.0) for `RotateV::step`.
+/// Max of the two face-perpendicular dimensions of `part` (min 1.0) for `RotateV step`.
 fn face_perp_radius(doc: &Document, part: Ref, dir: Vec3) -> f32 {
     let (_, _, _, axis) = closest_face(dir);
     let s = part_size(doc, part).unwrap_or(Vec3::ONE);

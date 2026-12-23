@@ -308,7 +308,7 @@ fn builtin_signature(name: &str) -> Option<(&'static [&'static str], &'static st
         "debug.traceback" => (&["message: string?", "level: number?"], "string"),
         "pcall" => (&["f: (...any) -> ...any", "...: any"], "(boolean, ...any)"),
         "xpcall" => (&["f: (...any) -> ...any", "err: (any) -> any", "...: any"], "(boolean, ...any)"),
-        "require" => (&["module: ModuleScript | number"], "any"),
+        "require" => (&["module: ModuleScript | string | number"], "any"),
         "print" => (&["...: any"], "()"),
         "warn" => (&["...: any"], "()"),
         "error" => (&["message: any", "level: number?"], "never"),
@@ -1230,7 +1230,14 @@ pub fn analyze_script(
             }
             (Tok::Keyword, "local" | "const") => {
                 let is_const = w == "const";
-                let decl_kw = if is_const { "const" } else { "local" };
+                let is_exported = i > 0 && &src[toks[i - 1].range.clone()] == "export";
+                let decl_kw = if is_exported {
+                    if is_const { "export const" } else { "export local" }
+                } else if is_const {
+                    "const"
+                } else {
+                    "local"
+                };
                 // `local function foo(a, b)` / `const function foo<T>(a: T, b)`
                 if toks.get(i + 1).is_some_and(|t| &src[t.range.clone()] == "function") {
                     if let Some(fn_tok) = toks.get(i + 2).filter(|t| is_ident(t, src)) {
@@ -1253,7 +1260,7 @@ pub fn analyze_script(
                                 col: fn_tok.col,
                                 span: fn_tok.range.clone(),
                                 ty,
-                                used: false,
+                                used: is_exported,
                                 is_param: false,
                                 is_const,
                                 scope_depth: depth,
@@ -1340,7 +1347,7 @@ pub fn analyze_script(
                         col: dt.col,
                         span: dt.range,
                         ty,
-                        used: false,
+                        used: is_exported,
                         is_param: false,
                         is_const,
                         scope_depth: depth,
@@ -1355,7 +1362,8 @@ pub fn analyze_script(
                 continue;
             }
             (Tok::Keyword, "function") => {
-                // Non-local `function foo(a, b)`, `function T:m(a)`, or anonymous `function(a, b)`
+                // Non-local `function foo(a, b)`, `export function foo(a, b)`, `function T:m(a)`, or anonymous `function(a, b)`
+                let is_exported = i > 0 && &src[toks[i - 1].range.clone()] == "export";
                 let mut k = i + 1;
                 while let Some(t) = toks.get(k) {
                     let s = &src[t.range.clone()];
@@ -1367,29 +1375,54 @@ pub fn analyze_script(
                 }
                 let name_end = k;
                 let (params, param_toks, k) = parse_fn_params(&toks, src, name_end);
-                // Plain global `function foo(...)` — register `foo` so calls don't warn.
+                // Plain `function foo(...)` or `export function foo(...)`.
                 if name_end == i + 2 {
                     if let Some(fn_tok) = toks.get(i + 1).filter(|t| is_ident(t, src)) {
                         let fn_name = src[fn_tok.range.clone()].to_string();
-                        defined_globals.insert(fn_name.clone());
-                        hovers.push((
-                            fn_tok.range.clone(),
-                            HoverInfo {
-                                title: format!("function {fn_name}({})", params.join(", ")),
-                                detail: None,
-                                goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
-                            },
-                        ));
-                        all_symbols.push(DeclSymbol {
-                            name: fn_name,
-                            line: fn_tok.line,
-                            col: fn_tok.col,
-                            span: fn_tok.range.clone(),
-                            type_label: format!("({}) -> ()", params.join(", ")),
-                            params: Some(params),
-                            scope_start: 0,
-                            scope_end: src.len(),
-                        });
+                        if is_exported {
+                            let depth = scopes.len();
+                            hovers.push((
+                                fn_tok.range.clone(),
+                                HoverInfo {
+                                    title: format!("export function {fn_name}({})", params.join(", ")),
+                                    detail: None,
+                                    goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
+                                },
+                            ));
+                            if let Some(frame) = scopes.last_mut() {
+                                frame.push(LocalBinding {
+                                    name: fn_name,
+                                    line: fn_tok.line,
+                                    col: fn_tok.col,
+                                    span: fn_tok.range.clone(),
+                                    ty: VarType::Function { params: params.clone() },
+                                    used: true,
+                                    is_param: false,
+                                    is_const: true,
+                                    scope_depth: depth,
+                                });
+                            }
+                        } else {
+                            defined_globals.insert(fn_name.clone());
+                            hovers.push((
+                                fn_tok.range.clone(),
+                                HoverInfo {
+                                    title: format!("function {fn_name}({})", params.join(", ")),
+                                    detail: None,
+                                    goto: Some(GotoTarget::Local { line: fn_tok.line, col: fn_tok.col }),
+                                },
+                            ));
+                            all_symbols.push(DeclSymbol {
+                                name: fn_name,
+                                line: fn_tok.line,
+                                col: fn_tok.col,
+                                span: fn_tok.range.clone(),
+                                type_label: format!("({}) -> ()", params.join(", ")),
+                                params: Some(params),
+                                scope_start: 0,
+                                scope_end: src.len(),
+                            });
+                        }
                     }
                 }
                 block_stack.push((BlockKind::Block, false));
@@ -2476,5 +2509,36 @@ end
 "#;
         let res = analyze_script(src, "ConstIdent", None, None);
         assert!(res.diags.is_empty(), "got: {:?}", res.diags);
+    }
+
+    #[test]
+    fn export_values_do_not_warn_unused_and_have_hovers() {
+        struct FlagGuard(bool);
+        impl Drop for FlagGuard {
+            fn drop(&mut self) {
+                let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", self.0);
+            }
+        }
+        rustudio_engine::runtime::luau_flags();
+        let prev = rustudio_core::beta::enabled(&rustudio_core::beta::LUAU_EXPORT_CYCLIC);
+        let _ = mlua::Lua::set_fflag("LuauExportValueSyntax", true);
+        let _guard = FlagGuard(prev);
+
+        let src = r#"
+export const VERSION = 1
+export local speed = 16
+export function greet(name: string): string
+    return "hi " .. name
+end
+"#;
+        let res = analyze_script(src, "ExportMod", None, None);
+        assert!(res.diags.is_empty(), "expected zero diagnostics for export module, got: {:?}", res.diags);
+
+        let ver_pos = src.find("VERSION").unwrap();
+        assert!(res.hover_at(ver_pos).unwrap().title.starts_with("export const VERSION:"));
+        let spd_pos = src.find("speed").unwrap();
+        assert!(res.hover_at(spd_pos).unwrap().title.starts_with("export local speed:"));
+        let fn_pos = src.find("greet").unwrap();
+        assert_eq!(res.hover_at(fn_pos).unwrap().title, "export function greet(name)");
     }
 }

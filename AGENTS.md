@@ -44,8 +44,6 @@ wrong isn't a fix.
 [docs/DEVELOPING.md](docs/DEVELOPING.md) maps each workspace crate to its responsibilities and lists the main source files.
 The rest of `docs/`:
 
-- [docs/MECHANICS.md](docs/MECHANICS.md): every tuning number and where it
-  comes from. The values live in `crates/rustudio-core/src/mech.rs` and `mechanics.json`.
 - [docs/ENGINE-GAPS.md](docs/ENGINE-GAPS.md): engine API that's still missing,
   measured by playing real places.
 - [docs/UI-PARITY.md](docs/UI-PARITY.md), [docs/MATERIALS.md](docs/MATERIALS.md):
@@ -57,10 +55,10 @@ The rest of `docs/`:
 ## How changes should look
 
 - The goal is to behave like Roblox Studio. When you change a behaviour or a
-  number, say what it's based on (Studio's behaviour, the API dump, a
-  measurement) or mark it as an estimate, the way docs/MECHANICS.md does.
-- New tuning values go in `crates/rustudio-core/src/mech.rs` / `mechanics.json` with a line in
-  docs/MECHANICS.md, not as constants scattered in the code.
+  number, document what it's based on (Studio's observed behaviour, the API
+  dump, or a measurement) or mark it as an estimate.
+- New tuning values go in `crates/rustudio-core/src/mech.rs`, not as constants
+  scattered in the code.
 - Engine API is checked against Roblox's real API (`api-dump.json`). Only add
   members Roblox actually has, and update docs/ENGINE-GAPS.md when you close
   a gap.

@@ -2277,6 +2277,21 @@ impl Editor {
 
     fn viewport_ui_inner(&mut self, ui: &mut egui::Ui, immersive: bool) {
         let full = ui.available_rect_before_wrap();
+        if self.game.renderer.as_ref().is_some_and(|r| r.texture_id.is_none())
+            && (self.harness.plain()
+                || (self.harness.run.screenshot.is_some() && std::env::var_os("RUSTUDIO_PREVIEW_WARMUP").is_some()))
+            && self.game.preparing_editor_viewport()
+        {
+            let painter = ui.painter_at(full);
+            painter.rect_filled(full, 0.0, theme::panel_dark());
+            painter.text(
+                full.center(), egui::Align2::CENTER_CENTER, "Preparing 3D view…",
+                egui::FontId::proportional(14.0), theme::text(),
+            );
+            ui.allocate_rect(full, Sense::hover());
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         let mobile = rustudio_core::rustudio_settings::mobile_ui();
         // Test > Device Simulator: its bar over the view; the 3D view, its
         // tools and picking live in the simulated device's screen; the rest
@@ -2349,6 +2364,9 @@ impl Editor {
         };
         self.game.viewport_rect = rect;
         self.game.native_safe_insets = crate::android_bridge::play_safe_insets_for(ui.ctx());
+        if self.game.play.is_some() && !self.game.is_multi_window() {
+            self.game.drain_play_clients_for_render(None);
+        }
         rustudio_render::grass_temporal::tick(&mut self.game.cam, ui.ctx());
         let selector = self.view_selector_rect(ui.ctx(), rect);
         let native_view_selector = !immersive
@@ -2388,11 +2406,15 @@ impl Editor {
         let joy_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_joystick_area"));
         let alt_layer = egui::LayerId::new(egui::Order::Middle, egui::Id::new("edit_fly_altitude_area"));
         let mobile_ui_on = rustudio_core::rustudio_settings::mobile_ui();
+        let dock_sep_dragging = egui_dock::is_dragging_separator(&ctx);
         let is_viewport_layer = |ed: &Editor, p: Pos2| -> bool {
             if modal_open && !immersive {
                 return false;
             }
             if !rect.contains(p) {
+                return false;
+            }
+            if dock_sep_dragging || egui_dock::point_hits_separator(&ctx, p) {
                 return false;
             }
             match ctx.layer_id_at(p) {
@@ -2561,7 +2583,7 @@ impl Editor {
         } else if self.game.look_grab.is_some() {
             self.game.release_look_grab(&ctx);
         }
-        // WASD / Q / E fly the camera wherever the mouse is (Studio), except
+        // WASD / Q / E fly the camera wherever the mouse is , except
         // while a text field or the script editor has the keyboard, a game
         // TextBox is focused, the game has the input (Play), an in-app Client
         // window is focused, or Ctrl is held.
@@ -2659,7 +2681,8 @@ impl Editor {
         // unified virtual cursor engine knows when RMB over the 3D viewport
         // should lock cursor position for 3D camera orbit.
         let vm_rect = self.virtual_mouse.active_rect();
-        let vm_active = crate::virtual_mouse::is_virtual_mouse_active();
+        let vm_active = crate::virtual_mouse::is_virtual_mouse_active()
+            || crate::virtual_mouse::is_physical_mouse_active();
         {
             let mut vm_blocked = Vec::new();
             if let Some(r) = vm_rect {
@@ -2775,7 +2798,9 @@ impl Editor {
         };
 
         self.game.sync_view_draws(&ctx);
-        self.sync_bee_preview(immersive);
+        let anim_showcase =
+            rustudio_core::rustudio_settings::mobile_ui() && self.mobile_anim_showcase_active();
+        self.sync_bee_preview(immersive || anim_showcase);
         let mut lines: Vec<LineVertex> = Vec::new();
         // (RUSTUDIO_NO_GRID hides it for lighting comparisons with Studio;
         // Studio's Play view has none, tools/fidelity demo shots.)
@@ -2789,7 +2814,9 @@ impl Editor {
             scene::grid_lines_at(&mut lines, self.ui.grid_size, [self.game.cam.pos.x, self.game.cam.pos.z]);
         }
         if !immersive {
-            self.native_plugins_viewport_lines(&mut lines);
+            if !anim_showcase {
+                self.native_plugins_viewport_lines(&mut lines);
+            }
             if !self.clean_view && !driving {
                 self.append_light_guide_lines(&mut lines);
                 self.append_explosion_guide_lines(&mut lines);
@@ -2800,10 +2827,13 @@ impl Editor {
         self.game.show_wireframe = self.show_wireframe && !self.clean_view;
         if immersive {
             // Render at the real viewport's physical size (respecting user
-            // Performance resolution, bypassing any device/test size override).
+            // Performance resolution, bypassing any device/test size override),
+            // hiding editor gizmos from both scene and overlay adornment passes.
+            let adorn = std::mem::take(&mut self.game.extra_adorn);
             let previous = self.game.view_render_size.take();
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
             self.game.view_render_size = previous;
+            self.game.extra_adorn = adorn;
         } else {
             self.game.draw_world(&ctx, &painter, rect, lines, self.harness.run.started, dt);
         }
@@ -2841,7 +2871,12 @@ impl Editor {
                 self.plugin_ui.set_vf_textures(|vf| r.vf_texture(vf));
                 for &(snap_id, vf) in &vf_snaps {
                     if !extra.contains_key(&vf) {
-                        rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        let in_client_win = self.game.play.as_ref().is_some_and(|s| {
+                            s.client_windows.iter().any(|w| w.doc.dom.get_by_ref(vf).is_some())
+                        });
+                        if !in_client_win {
+                            rustudio_engine::gui::vf_snap_complete(snap_id, String::new());
+                        }
                     } else if let Some(png) = r.readback_vf_png(rs, vf) {
                         let uri = format!("rbxtemp://rustudio/vf_snap_{snap_id}.png");
                         rustudio_core::assets::register_generated(&uri, png);
@@ -2864,11 +2899,6 @@ impl Editor {
             // menus or native plugin tools intercepting clicks.
             self.game.game_viewport(ui, rect, &resp, gui_took);
             return;
-        }
-        if self.game.play.is_none() {
-            self.game
-                .extra_adorn
-                .extend(self.plugin_ui.core.collect_depth_tested_adornments(&self.game.doc));
         }
         self.game.finish_view_gui(&ctx, rect, dt);
         // The frame's rounded screen corners and cut-out, over the picture.
@@ -3006,6 +3036,7 @@ impl Editor {
         // Alt normally bypasses plugin picking. Let a keyboard-only pose
         // reset reach the rig without changing Alt-click selection.
         let native_plugin_dragging = !in_game
+            && !anim_showcase
             && (!alt || (resp.hovered()
                 && !ctx.input(|i| i.pointer.any_down())
                 && crate::anim_editor::shortcuts::reset_pressed(&ctx)
@@ -3115,6 +3146,8 @@ impl Editor {
                     egui::TouchPhase::Start => {
                         let pad_busy = self.mobile_ui.joystick_active || self.mobile_ui.altitude_touch.is_some();
                         if !rect.contains(pos)
+                            || dock_sep_dragging
+                            || egui_dock::point_hits_separator(&ctx, pos)
                             || self.plugin_ui.core_gui_at(pos)
                             || self.plugin_ui.core_adornment_at(pos, 14.0)
                             || self.gui_gizmo_wants_pointer(rect, pos)
@@ -3542,6 +3575,13 @@ impl Editor {
             {
                 self.mobile_ui.two_finger_tap.invalidate();
             }
+            if dock_sep_dragging {
+                self.mobile_ui.look_touch = None;
+                self.mobile_ui.look_touch_origin = None;
+                self.mobile_ui.look_touch_engaged = false;
+                self.mobile_ui.viewport_touches.clear();
+                self.mobile_ui.two_finger_tap.invalidate();
+            }
             for &(id, phase, pos) in &raw_touch_events {
                 if pad_ids.contains(&Some(id))
                     || self.virtual_mouse.is_touch_owned(id)
@@ -3656,7 +3696,7 @@ impl Editor {
                     }
                 }
             }
-            if two_finger_undo_fired && !in_game && !driving && !customizing {
+            if two_finger_undo_fired && !in_game && !driving && !customizing && !anim_showcase {
                 if self.mobile_anim_split_active() {
                     self.anim_history_step(true);
                 } else {
@@ -3724,7 +3764,8 @@ impl Editor {
                 self.mobile_ui.context_popover = None;
                 let t1 = self.mobile_ui.viewport_touches[0];
                 let t2 = self.mobile_ui.viewport_touches[1];
-                let can_pinch_scale = self.tool == Tool::Scale && self.has_selected_parts();
+                let can_pinch_scale =
+                    self.tool == Tool::Scale && self.has_selected_parts() && !anim_showcase;
                 let matches_existing = can_pinch_scale
                     && self
                         .pinch_scale
@@ -4655,12 +4696,23 @@ impl Editor {
             self.draw_gui_gizmos(&ctx, &painter, rect, pointer);
         }
         if !self.clean_view && self.ui.addon_host.has_viewport_overlays() {
-            self.ui.addon_host.render_viewport_overlays(
-                &painter,
-                rect,
-                &self.game.cam,
-                &self.game.scene,
-            );
+            if self.game.play.is_some() || self.game.is_play_starting() {
+                self.ui.addon_host.render_viewport_overlays(
+                    &painter,
+                    rect,
+                    &self.game.cam,
+                    &self.game.scene,
+                );
+            } else {
+                self.ui.addon_host.with_doc(&self.game.doc, |h| {
+                    h.render_viewport_overlays(
+                        &painter,
+                        rect,
+                        &self.game.cam,
+                        &self.game.scene,
+                    );
+                });
+            }
             self.apply_addon_doc_commands();
         }
         if let (Some(start), Some(end), false) = (self.marquee, pointer, self.clean_view) {
@@ -6045,6 +6097,10 @@ impl Editor {
                 (screen.max.x - insets[2].max(4.0) - drawer_w).max(screen.min.x + 160.0),
                 screen.max.y - insets[3].max(4.0),
             ];
+            if let Some(view) = self.mobile_ui.panel_view() {
+                let size = (view.height()*0.21).clamp(36.0, 74.0);
+                return Rect::from_min_size(egui::pos2(view.right()-size-4.0, view.top()+2.0), Vec2::splat(size));
+            }
             if let Some(w) = self.mobile_ui.layout.widget("view_cube") {
                 let pl = w.placement(portrait);
                 let base_sz = match w.kind {
@@ -6099,14 +6155,8 @@ impl Editor {
         // The selector's meshes depend only on the view's rotation and where
         // it sits: kept until either changes (SelectorCache).
         let rot = glam::Mat3::from_mat4(view);
-        let view_key: [u32; 11] = {
-            let c = rot.to_cols_array();
-            let mut k = [0u32; 11];
-            for (i, v) in c.iter().enumerate() { k[i] = v.to_bits(); }
-            k[9] = center.x.to_bits();
-            k[10] = center.y.to_bits();
-            k
-        };
+        let view_key = selector_key(rot, center, cube_scale);
+        let now = rustudio_core::time::Instant::now();
         let pointer = ui
             .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
             .filter(|p| !self.plugin_ui.core_gui_at(*p));
@@ -6134,8 +6184,10 @@ impl Editor {
         // An existing content download can gain the selector while this
         // editor is running. Only cache a mesh after a successful read.
         if SELECTOR.get().is_none() {
-            if let Some(geometry) = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")
-                .and_then(|bytes| rustudio_core::mesh::parse(&bytes).ok())
+            if let Some(geometry) = self.selector_cache.try_load(0, now, || {
+                let bytes = selector_bytes("rbxasset://models/ViewSelector/Basic.mesh")?;
+                rustudio_core::mesh::parse(&bytes).ok()
+            })
             {
                 let _ = SELECTOR.set(geometry);
             }
@@ -6191,7 +6243,8 @@ impl Editor {
             // Retain that rasterization instead of re-typesetting projected text.
             let texture_key = egui::Id::new(("selector-decal", label, inside));
             let texture = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(texture_key));
-            let texture = texture.or_else(|| {
+            let slot = 1 + face_index * 2 + usize::from(inside);
+            let texture = texture.or_else(|| self.selector_cache.try_load(slot, now, || {
                 let id = format!("rbxasset://textures/ViewSelector/{}{}.png", label.to_lowercase(), if inside { "_hover" } else { "" });
                 let bytes = selector_bytes(&id)?;
                 let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
@@ -6199,7 +6252,7 @@ impl Editor {
                 let t = ui.ctx().load_texture(id, image, egui::TextureOptions::LINEAR);
                 ui.ctx().data_mut(|d| d.insert_temp(texture_key,t.clone()));
                 Some(t)
-            });
+            }));
             if let Some(texture) = texture {
                 let face_key = (label, texture.id());
                 if let Some((_, mesh)) = self.selector_cache.faces.iter().find(|f| f.0 == (face_key, view_key)) {
@@ -6672,9 +6725,57 @@ fn selector_prep(geometry: &'static rustudio_core::mesh::MeshData) -> &'static S
 /// texture).
 #[derive(Default)]
 pub struct SelectorCache {
-    body: Option<([u32; 11], std::sync::Arc<egui::Mesh>)>,
+    retry_at: [Option<rustudio_core::time::Instant>; 1 + SELECTOR_FACES.len() * 2],
+    body: Option<([u32; 12], std::sync::Arc<egui::Mesh>)>,
     #[allow(clippy::type_complexity)]
-    faces: Vec<(((&'static str, egui::TextureId), [u32; 11]), std::sync::Arc<egui::Mesh>)>,
+    faces: Vec<(((&'static str, egui::TextureId), [u32; 12]), std::sync::Arc<egui::Mesh>)>,
+}
+
+fn selector_key(rotation: glam::Mat3, center: egui::Pos2, scale: f32) -> [u32; 12] {
+    let mut key = [0; 12];
+    key[..9].copy_from_slice(&rotation.to_cols_array().map(f32::to_bits));
+    key[9..].copy_from_slice(&[center.x.to_bits(), center.y.to_bits(), scale.to_bits()]);
+    key
+}
+
+impl SelectorCache {
+    fn try_load<T>(&mut self, slot: usize, now: rustudio_core::time::Instant, load: impl FnOnce() -> Option<T>) -> Option<T> {
+        let retry = &mut self.retry_at[slot];
+        if retry.is_some_and(|deadline| now < deadline) {
+            return None;
+        }
+        let loaded = load();
+        *retry = loaded.is_none().then(|| now + std::time::Duration::from_secs(1));
+        loaded
+    }
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn scale_invalidates_projected_mesh() {
+        let key = |scale| selector_key(glam::Mat3::IDENTITY, egui::Pos2::ZERO, scale);
+        assert_ne!(key(20.0), key(29.0));
+    }
+
+    #[test]
+    fn missing_files_retry_independently_and_recover() {
+        let mut cache = SelectorCache::default();
+        let now = rustudio_core::time::Instant::now();
+        for slot in [0, SELECTOR_FACES.len() * 2] {
+            assert_eq!(cache.try_load(slot, now, || None::<u8>), None);
+            for ms in 1..1000 {
+                let t = now + std::time::Duration::from_millis(ms);
+                assert_eq!(cache.try_load(slot, t, || panic!("repeated read")), None::<u8>);
+            }
+            assert_eq!(cache.try_load(1, now, || Some(1)), Some(1));
+            let later = now + std::time::Duration::from_secs(1);
+            assert_eq!(cache.try_load(slot, later, || Some(2)), Some(2));
+            assert_eq!(cache.try_load(slot, later, || Some(3)), Some(3));
+        }
+    }
 }
 
 /// Outlines kept from earlier frames (newest last), at most this many.
@@ -8122,6 +8223,89 @@ pub(crate) mod gizmo_tests {
         ed.collect_attachment_gizmos();
         assert_eq!(ed.game.extra_adorn.len(), 5, "selected attachment emits sphere + 2 arrows");
         assert_eq!(ed.adorn_picks.len(), 1, "selected attachment emits 1 pickable sphere");
+    }
+
+    #[test]
+    fn edit_viewport_collects_workspace_and_core_gui_adornments_once() {
+        use rustudio_render::adorn::AdornShape;
+
+        let (mut app, part, rect) = scale_test_editor(Vec3::splat(2.0), Vec3::new(0.0, 2.0, 0.0));
+        let ed = &mut app.ed;
+        let ws = ed.game.doc.workspace().unwrap();
+        let root = ed.game.doc.dom.root_ref();
+        let cg = ed.game.doc.find_child(root, "CoreGui").unwrap_or_else(|| {
+            ed.game.doc.insert(root, rbx_dom_weak::InstanceBuilder::new("CoreGui"))
+        });
+
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SelectionBox")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5))
+                .with_property("LineThickness", Variant::Float32(0.15)),
+        );
+        ed.game.doc.insert(
+            ws,
+            rbx_dom_weak::InstanceBuilder::new("SurfaceSelection")
+                .with_property("Adornee", Variant::Ref(part)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("SelectionSphere")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("Transparency", Variant::Float32(0.0))
+                .with_property("SurfaceTransparency", Variant::Float32(0.5)),
+        );
+        ed.game.doc.insert(
+            cg,
+            rbx_dom_weak::InstanceBuilder::new("BoxHandleAdornment")
+                .with_property("Adornee", Variant::Ref(part))
+                .with_property("AlwaysOnTop", Variant::Bool(false)),
+        );
+
+        // Populate `plugin_ui.core` just like `plugin_ui_after_tick` does in interactive Edit mode.
+        ed.plugin_ui.core.sync_plugin(&ed.game.doc, &rustudio_core::doc::Marks::All);
+        ed.game.extra_adorn.clear();
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(rect), ..Default::default() },
+            |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| ed.viewport_ui(ui));
+            },
+        );
+        out.textures_delta.clear();
+
+        // Interactive Edit viewport must not inject `plugin_ui.core` adornments into `extra_adorn`,
+        // because `finish_view_gui` already collects Workspace + CoreGui adornments via `self.game.gui`.
+        assert!(
+            ed.game.extra_adorn.is_empty(),
+            "viewport_ui must not duplicate doc adornments into extra_adorn (got {})",
+            ed.game.extra_adorn.len()
+        );
+
+        let draws = ed.game.collect_viewport_adornments();
+        // SelectionBox (1 surface + 12 edge bars) + SurfaceSelection (4 bars)
+        // + SelectionSphere (1 surface + 1 outline) + BoxHandleAdornment (1 box) = 20 draws total.
+        assert_eq!(draws.len(), 20, "expected each Workspace/CoreGui adornment exactly once");
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Box).count(), 18);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::Sphere).count(), 1);
+        assert_eq!(draws.iter().filter(|d| d.shape == AdornShape::OutlineSphere).count(), 1);
+
+        // Editor gizmos in `extra_adorn` still combine cleanly alongside the single doc collection.
+        let att = ed.game.doc.insert(
+            part,
+            rbx_dom_weak::InstanceBuilder::new("Attachment")
+                .with_name("Att0")
+                .with_property("Visible", Variant::Bool(true)),
+        );
+        ed.game.doc.selection = vec![att];
+        ed.collect_attachment_gizmos();
+        assert_eq!(ed.game.extra_adorn.len(), 5);
+        assert_eq!(ed.game.collect_viewport_adornments().len(), 25);
     }
 
     #[test]

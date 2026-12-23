@@ -46,6 +46,15 @@ pub mod app;
 mod viewport_fullscreen;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_loop;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_pacing;
+#[cfg(not(target_arch = "wasm32"))]
+mod present_trace;
+#[cfg(target_arch = "wasm32")]
+mod present_trace {
+    /// (the web build has no native frame timeline)
+    pub fn mark(_: &'static str) {}
+}
 pub use rustudio_player::{account, asset_report, emote_wheel, game, game_view, keys, offscreen, run_harness, player_app, play};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_watchdog;
@@ -64,6 +73,7 @@ pub mod file_dialog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hypr;
 mod beta_features;
+pub mod studio_import;
 pub mod studio_settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fidelity;
@@ -71,12 +81,15 @@ pub mod fidelity;
 pub mod engine_tables;
 pub mod icons;
 mod window_chrome;
+mod editor_chrome;
 pub mod bytecode_panel;
 pub mod drafts_panel;
 pub mod live_drafts;
+pub mod live_scripting;
 pub mod live_sync;
 pub mod mcp;
 pub mod assistant;
+pub mod generator_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_sync;
 pub mod layout_store;
@@ -132,6 +145,7 @@ pub mod studio_panels;
 pub mod start_page;
 pub mod group_icons;
 pub mod touch_scroll;
+pub mod touch_text_menu;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ui_shots;
 pub mod viewport;
@@ -167,6 +181,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        or File > Experience Settings (settings)
   --play               start Play (F5) right after loading
   --team-create U P    join the live Team Create server for universe U, place P
+  --read-only          with --team-create, join in Read-Only safe mode (no outgoing edits)
   --no-ui              no rustudio UI: the window (exactly --window WxH) shows the
                        3D view alone, no menus, ribbon, Explorer, Properties,
                        Output or status bar (none of them is built). Without
@@ -194,6 +209,10 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
                        with --bench). Silent unless --audio. Hides Play Core UI
                        (topbar, leaderboard, chat) by default unless --show-core-ui
                        or RUSTUDIO_SHOW_CORE_UI=1. With --no-ui or --play-only only
+  --device-scale S     with --headless: draw at device pixel scale S (1.5, 2, ...)
+                       as a Roblox client on a HiDPI display: --window WxH stays
+                       the logical view the GUI lays out in (and --click / --ldrag
+                       positions are in it), frames and shots are W*S x H*S px
   --show-core-ui       show Play Core UI (topbar, leaderboard, chat, backpack)
   --no-core-ui         hide Play Core UI while keeping game UI (PlayerGui) visible
   --no-render          --headless with no GPU at all: scripts, physics, sound
@@ -256,7 +275,7 @@ usage: rustudio [FILE] [--demo] [--play] [--screenshot OUT.png] [--self-test OUT
   --wheel N@S[:X,Y]    turn the mouse wheel N notches over the 3D view's centre
                        (or at view position X,Y)
   --type TEXT@S        type TEXT at S seconds (into a focused TextBox)
-  --rdrag DX,DY@S      right-drag over the 3D view by DX,DY pixels
+  --rdrag DX,DY@S[:X,Y] right-drag over the 3D view by DX,DY pixels (centre, or at X,Y)
   --rhold S:HOLD       hold the right mouse button from S seconds for HOLD seconds
   --ldrag X1,Y1>X2,Y2@S  left-drag in the 3D view between view positions
   --lhold X,Y@S:HOLD   press the left button at X,Y at S seconds, let go HOLD seconds later
@@ -561,6 +580,11 @@ pub fn run_android(android_app: android_activity::AndroidApp) -> eframe::Result<
 /// command or a harness run (`src/main.rs` calls this).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run() -> eframe::Result<()> {
+    #[cfg(target_os = "ios")]
+    rustudio_engine::mouse_lock::install_capture(|want| {
+        let engage = want && crate::virtual_mouse::is_physical_mouse_active();
+        rustudio_core::ios_ffi::set_pointer_capture(engage);
+    });
     // `rustudio mcp`: the stdio MCP bridge to the open windows (src/mcp/
     // bridge.rs). No window, nothing else on stdout.
     {
@@ -820,6 +844,7 @@ pub fn run() -> eframe::Result<()> {
     let mut actions: Vec<(f32, app::HarnessAction)> = Vec::new();
     let mut open_roblox: Option<u64> = None;
     let mut team_create: Option<(u64, u64)> = None;
+    let mut team_create_read_only = false;
     let mut roblox_picker: Option<cloud_ui::PickerTab> = None;
     let mut roblox_settings = false;
     let mut local_copy = false;
@@ -829,6 +854,7 @@ pub fn run() -> eframe::Result<()> {
     let mut portrait = false;
     let mut headless = false;
     let mut no_render = false;
+    let mut device_scale: Option<f32> = None;
     let mut show_core_ui: Option<bool> = None;
     let mut seconds_given = false;
     let mut fixed_dt: Option<f64> = None;
@@ -969,7 +995,7 @@ pub fn run() -> eframe::Result<()> {
                 let v = args.next().unwrap_or_default();
                 match app::HarnessAction::parse_rdrag(&v) {
                     Some(x) => actions.extend(x),
-                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS)"),
+                    None => eprintln!("--rdrag: can't read {v:?} (DX,DY@SECONDS[:X,Y])"),
                 }
             }
             "--clients" => {
@@ -1013,6 +1039,16 @@ pub fn run() -> eframe::Result<()> {
                 device = Some(id);
             }
             "--portrait" => portrait = true,
+            "--device-scale" => {
+                let v = args.next().unwrap_or_default();
+                match offscreen::parse_device_scale(&v) {
+                    Some(s) => device_scale = Some(s),
+                    None => {
+                        eprintln!("--device-scale: can't read {v:?} (a scale above 0, at most 8: 1.5, 2)");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--seconds" => {
                 seconds = args.next().and_then(|s| s.parse().ok()).unwrap_or(seconds);
                 seconds_given = true;
@@ -1218,6 +1254,7 @@ pub fn run() -> eframe::Result<()> {
                     _ => { eprintln!("--team-create requires UNIVERSE_ID PLACE_ID"); std::process::exit(2); }
                 }
             }
+            "--read-only" => team_create_read_only = true,
             "--open-roblox" => {
                 let v = args.next().unwrap_or_default();
                 match rustudio_account::parse_place_ref(&v) {
@@ -1284,6 +1321,10 @@ pub fn run() -> eframe::Result<()> {
         eprintln!("--headless / --no-render: only with --no-ui (or --play-only); the editor's own UI needs a window");
         std::process::exit(2);
     }
+    if device_scale.is_some() && !headless {
+        eprintln!("--device-scale: only with --headless or --no-render (a window takes its display's scale)");
+        std::process::exit(2);
+    }
     if no_ui && (selftest.is_some() || ui_shots.is_some()) {
         eprintln!("--no-ui: --self-test and --ui-shots drive the editor's UI; run them without --no-ui");
         std::process::exit(2);
@@ -1346,6 +1387,7 @@ pub fn run() -> eframe::Result<()> {
         ui_shots: ui_shots.map(ui_shots::UiShots::new),
         open_roblox: open_roblox.map(|p| (p, local_copy)),
         team_create,
+        team_create_read_only,
         roblox_picker,
         roblox_settings,
         ui_due: Vec::new(),
@@ -1384,6 +1426,7 @@ pub fn run() -> eframe::Result<()> {
     // RusTudio Addons: built-in themes always load; Desktop user addons auto-load
     // only for interactive, non-deterministic runs unless opted in via --addon / --with-addons.
     addons::init(addons::discovery_config_for_harness(&harness, layout_store::enabled(&harness)));
+    editor_chrome::load_style();
     // (a --profile-capture run keeps the settings it chose)
     if harness.run.profile.is_none() {
         rustudio_core::profiler::load_saved_config();
@@ -1429,14 +1472,20 @@ pub fn run() -> eframe::Result<()> {
     if std::env::var_os("RUSTUDIO_CONTROL").is_some() {
         viewport = viewport.with_active(false).with_window_level(egui::WindowLevel::AlwaysOnBottom);
     }
-    let wgpu_options = offscreen::wgpu_options(bench_mode && !(bench_vsync && harness.run.bench.is_some()));
+    let mut wgpu_options = offscreen::wgpu_options(bench_mode && !(bench_vsync && harness.run.bench.is_some()));
+    studio_settings::apply_graphics_mode(&mut wgpu_options);
     // --headless / --no-render: no window at all (src/offscreen.rs).
     if headless {
         let px = [size[0].round() as u32, size[1].round() as u32];
         let code = offscreen::run(
             wgpu_options,
             // (RUSTUDIO_HEADLESS_HZ paces a bench too: frame work at a display's rate)
-            offscreen::Options { size: px, render: !no_render, paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some() },
+            offscreen::Options {
+                size: px,
+                render: !no_render,
+                paced: !bench_mode || std::env::var_os("RUSTUDIO_HEADLESS_HZ").is_some(),
+                scale: device_scale.unwrap_or(1.0),
+            },
             move |ctx, rs| app::RustudioApp::new_in(ctx, rs, None, open, harness, demo),
             app::RustudioApp::frame,
         );

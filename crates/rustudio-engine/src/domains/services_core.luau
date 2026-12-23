@@ -217,7 +217,7 @@ end
 -- on the caller's thread it failed "The current thread cannot call
 -- 'GetEngineFeature'". SetCore doesn't yield (no Yields tag in the API
 -- dump), so the caller doesn't wait for a handler that does. A handler's
--- error reaches the caller as Roblox words it [verified: RobloxPlayer 0.747
+-- error reaches the caller as Roblox words it [verified: Roblox client
 -- string "SetCore: Unexpected error while invoking callback: %s"].
 function __rs_core_set_core(name, val)
 	local h = set_core_handlers[name]
@@ -760,32 +760,27 @@ M["AvatarCreationService.HandleSelfieConsentResult"] = function() end
 M["AvatarCreationService.HandleSelfieQRResult"] = function() end
 M["AvatarCreationService.CreateCageMeshPartsWithScaleForExportAsync"] = function() return Instance.new("Folder") end
 
-M["MarketplaceService.IsPurchaseSimulated"] = function() return false end
-M["MarketplaceService.PlayerCanMakePurchases"] = function() return false end
 M["MarketplaceService.GetAvailableSubscriptionProductsAsync"] = function() return {} end
 M["MarketplaceService.GetRobuxBalance"] = function() return 0 end
 M["MarketplaceService.GetSubscriptionPurchaseInfoAsync"] = function() return {} end
 M["MarketplaceService.GetUserSubscriptionDetailsInternalAsync"] = function() return {} end
 M["MarketplaceService.PerformBulkPurchase"] = function() return {} end
-M["MarketplaceService.PerformPurchase"] = function() return {} end
-M["MarketplaceService.PerformPurchaseV2"] = function() return {} end
 M["MarketplaceService.PerformSubscriptionPurchase"] = function() return "" end
 for _, n in {
-	"ClearProductInfoCaches", "PrepareCollectiblesPurchase", "PromptCollectiblesPurchase",
+	"PrepareCollectiblesPurchase", "PromptCollectiblesPurchase",
 	"PromptNativePurchase", "PromptNativePurchaseWithLocalPlayer",
 	"PromptNativePurchaseWithLocalPlayerWithPaymentSessionId", "PromptNativePurchaseWithPaymentSessionId",
 	"PromptRobloxPurchase", "PromptThirdPartyPurchase", "RedeemGamePassFreeTrial",
 	"RefreshBulkPurchase", "ReportAssetSale", "ReportRobuxUpsellStarted",
 	"SignalAssetTypePurchased", "SignalCheckPlayerHasRobloxSubscription",
 	"SignalClientPurchaseSuccess", "SignalMockPurchasePremium", "SignalMockPurchaseRobloxSubscription",
-	"SignalPromptBulkPurchaseFinished", "SignalPromptBundlePurchaseFinished",
+	"SignalPromptBundlePurchaseFinished",
 	"SignalPromptGamePassPurchaseFinished", "SignalPromptPremiumPurchaseFinished",
 	"SignalPromptProductPurchaseFinished", "SignalPromptPurchaseFinished",
 	"SignalPromptRobloxSubscriptionPurchaseFinished", "SignalPromptSubscriptionPurchaseFinished",
 	"SignalRobuxTransferCompleted", "SignalServerLuaDialogClosed",
 	"SignalUserSubscriptionStatusChanged", "PerformCancelSubscription",
 	"PerformSubscriptionPurchaseV2", "PerformSubscriptionPurchaseV3Async",
-	"PerformSubscriptionPurchaseWithRobuxAsync",
 } do
 	M["MarketplaceService." .. n] = function() end
 end

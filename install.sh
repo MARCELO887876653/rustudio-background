@@ -1,12 +1,12 @@
 #!/bin/sh
 # Install rustudio for the current user on Linux: uses a bundled binary or builds,
 # then adds it to your PATH, your app launcher and your icon theme.
-#
+
 #   ./install.sh               install bundle (or build source) into ~/.local
 #   ./install.sh --no-build    install the binary already in target/release
 #   ./install.sh --prefix DIR  install somewhere else (default: ~/.local)
 #   ./install.sh --uninstall   remove everything this script installed
-#
+
 # Your places, settings, sign-in and the downloaded Studio content
 # (~/.local/share/rustudio, ~/.config/rustudio) are never touched.
 set -eu

@@ -66,10 +66,13 @@ pub struct HumBody {
     pub seat_local: rp::Pose,
     /// Held by an Anchored HumanoidRootPart (`anchor_humanoid`).
     anchored: bool,
+    /// Simulated authoritatively by a remote owning client (`set_humanoid_remote_owned`):
+    /// kinematic position-based body preserving replicated velocities and touch detection.
+    pub remote_owned: bool,
     /// The root's pose and velocities after the last world tick (a level-2
     /// assembly moves on every 2nd tick only: `MidSolve`), kept so that a
     /// teleport or a velocity write shows at once. None = the body as it is.
-    shown: Option<(Xform, Vec3, Vec3)>,
+    pub(super) shown: Option<(Xform, Vec3, Vec3)>,
     /// The assembly's level (ticks per solve, assembly byte) and the
     /// ticks left before it may rise (`ARB_DEBOUNCE`).
     lvl: u8,
@@ -140,7 +143,7 @@ pub enum OwnRole {
 pub struct Ghost {
     body: rp::RigidBodyHandle,
     /// (the original's collider, the copy).
-    colliders: Vec<(rp::ColliderHandle, rp::ColliderHandle)>,
+    pub(super) colliders: Vec<(rp::ColliderHandle, rp::ColliderHandle)>,
     role: OwnRole,
 }
 
@@ -161,7 +164,7 @@ pub struct Ghost {
 /// the wall lanes of tools/fidelity lose 5 points: open, PROGRESS.md.)
 pub const ALLOWED_PENETRATION: f32 = 0.05;
 pub const DEPENETRATION_PER_SOLVE: f32 = 0.7;
-/// The same numbers in Studio's contact rows (CollisionConnector vtable
+/// The same numbers in Studio's contact rows (contact connector
 /// Studio slot 10, Studio, the LDL-PGS solver's): the position
 /// term is −cfg[] × (slop + separation), cfg[] = 0.7 and the slop
 /// = clamp((|g| + 0.1) × cfg[] / |ω|², cfg[],
@@ -256,7 +259,7 @@ pub struct MidSolve {
     colliders: HashSet<rp::ColliderHandle>,
     /// RUSTUDIO_SOLVER=studio (CHAR-3, T11): the other side's stand-ins touch this tick.
     /// The network interpolator writes a remote assembly's pose once a frame, after the
-    /// frame's ticks (Studio → world vtbl[1] → …
+    /// frame's ticks (Studio → world dispatch → …
     /// Studio, STEP §7a), and setPV is a property wake (SLEEP §7.2); the copy is a
     /// non-sim record at rest otherwise. Measured (Lab B, probes/studio/runs-T11B): the
     /// client's NPC copy reads its replicated pose before and after every frame's ticks,
@@ -285,6 +288,10 @@ impl rp::PhysicsHooks for OwnerHooks<'_> {
             (Some(GhostOfClient | GhostOfServer), _) | (_, Some(GhostOfClient | GhostOfServer)) => None,
             _ => Some(rp::SolverFlags::COMPUTE_RIGID_IMPULSES),
         }
+    }
+
+    fn filter_intersection_pair(&self, c: &rp::PairFilterContext) -> bool {
+        self.3.filter_intersection(c, self.4)
     }
 
     /// (character colliders only: ActiveHooks::MODIFY_SOLVER_CONTACTS) The
@@ -453,7 +460,7 @@ pub(super) struct Sample {
     w: Vec3,
 }
 
-/// The receiver's per-primitive interpolation state (prim, ctor Studio), with
+/// The receiver's per-primitive interpolation state (prim, constructor), with
 /// the sender and the wire in front of it. Read (Windows 0.744), CHAR-NOTES round CHAR-5:
 /// * a packet's sample goes in Studio (clock offset, `offset`) and
 ///   Studio (`interval`, the ring of ≤ 10 samples, the trim);
@@ -531,7 +538,7 @@ fn repl_net(to_server: bool) -> (f64, f64) {
 
 impl Repl {
     // Live constants (Windows 0.744; StudioAppSettings of in a hidden Studio for the D-flags).
-    /// DFIntTargetTimeDelayFacctorTenths (default 10 at Studio, live 20) / 10.0.
+    /// DFIntTargetTimeDelayFacctorTenths (default 10, live 20) / 10.0.
     const K: f32 = 2.0;
     /// DFIntInterpolationAwareTargetTimeLerpHundredth 13 / 100.0.
     const LERP: f32 = 0.13;
@@ -539,7 +546,7 @@ impl Repl {
     const EXCEED: f32 = 3.0;
     /// DFIntInterpolationMaxDelayMSec 500 / 1000.0.
     const MAX_GAP: f32 = 0.5;
-    /// The ring's capacity (Studio = 10) and NumFramesToKeepAfterInterpolation (1).
+    /// The ring's capacity (default 10) and NumFramesToKeepAfterInterpolation (1).
     const CAP: usize = 10;
     const KEEP: usize = 1;
 
@@ -803,7 +810,7 @@ impl Physics {
                 let com = offset.inverse() * rv(pm.com);
                 rp::MassProperties::new(com, pm.mass, rv(pm.inertia))
             };
-            // Contacts use the part's own friction () and elasticity.
+            // Contacts use the part's own friction and elasticity.
             let props = client
                 .and_then(|c| c.s2c.get(r).map(|cr| crate::physics::phys_props(c.doc, *cr)))
                 .unwrap_or_else(|| crate::physics::phys_props(doc, *r));
@@ -880,7 +887,7 @@ impl Physics {
                 eprintln!("HUMDBG   {name} {:?} doc {:.4}", p.mp.mass(), part_mass(doc, p.part).mass);
             }
         }
-        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
+        self.hums.by_model.insert(model, HumBody { body, root, parts: list, ctl: None, seat: None, seat_local: rp::Pose::IDENTITY, anchored: false, remote_owned: false, shown: None, lvl: 1, debounce: 0, rose: false, hold: None, span: 1, ref_v: None, hits: Vec::new(), lambda: HashMap::default(), sig: sig_hash, solve0: None, arb: [0, 0], gravity_override: None });
     }
 
     /// What a character's body depends on besides its pose: each part's
@@ -1034,6 +1041,8 @@ impl Physics {
         let vel = self.world.bodies.get(h.body).map(|b| (b.linvel(), b.angvel()));
         let seat = h.seat.map(|(s, _)| s);
         let grav_override = h.gravity_override;
+        let remote_owned = h.remote_owned;
+        let shown_saved = h.shown;
         let ctl = self.hums.by_model.get_mut(&model).and_then(|h| h.ctl.take());
         // The parts' poses relative to the root as the document has them,
         // at the body's own pose.
@@ -1045,7 +1054,15 @@ impl Physics {
         if let Some(h) = self.hums.by_model.get_mut(&model) {
             h.ctl = ctl;
             h.gravity_override = grav_override;
-            if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
+            if remote_owned {
+                h.remote_owned = true;
+                h.ctl = None;
+                h.shown = shown_saved;
+                if let Some(b) = self.world.bodies.get_mut(h.body) {
+                    b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+                    b.set_next_kinematic_position(*b.position());
+                }
+            } else if let (Some((v, w)), Some(b)) = (vel, self.world.bodies.get_mut(h.body)) {
                 b.set_linvel(v, true);
                 b.set_angvel(w, true);
             }
@@ -1210,7 +1227,7 @@ impl Physics {
         list.sort_unstable_by_key(|(b, _)| b.into_raw_parts());
         // RUSTUDIO_SOLVER=studio: the other side's copy takes the owner's pose and velocity
         // once a frame, when the network interpolator writes it (Studio →
-        // world vtbl[1], after a frame's ticks, STEP §7); between, a copy is a
+        // world dispatch, after a frame's ticks, STEP §7); between, a copy is a
         // non-sim record that keeps its pose (§7a step 5) and is touched only on the tick
         // after the write (`MidSolve::remote_awake`). Under rapier the stand-ins follow
         // every tick.
@@ -1416,7 +1433,9 @@ impl Physics {
     ) -> Option<(Xform, Vec3)> {
         if articulate {
             if let Some(existing) = self.hums.articulated.get(&model) {
-                if existing.ragdoll_synth == ragdoll_synth {
+                let stale_synth = existing.ragdoll_synth
+                    && existing.non_rigid_motors.iter().any(|&jr| !joint_enabled(doc, jr));
+                if existing.ragdoll_synth == ragdoll_synth && !stale_synth {
                     return None;
                 }
             }
@@ -1519,7 +1538,7 @@ impl Physics {
                 let m1 = self.world.bodies.get(b1).map(|b| b.mass()).unwrap_or(1.0);
                 let desc = crate::solver::joints::instance::Desc {
                     class: crate::solver::joints::instance::Class::BallSocket {
-                        max_friction: 5.0,
+                        max_friction: 0.5,
                         restitution: 0.0,
                         twist_lower: -45.0,
                         twist_upper: 45.0,
@@ -1709,9 +1728,13 @@ impl Physics {
     /// `humanoid_root`.
     pub fn humanoid_root_shown(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let (xf, v, w) = self.humanoid_root(model)?;
-        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+        let Some(hb) = self.hums.by_model.get(&model) else {
             return Some((xf, v, w));
         };
+        if hb.remote_owned {
+            return Some((xf, v, w));
+        }
+        let body = hb.body;
         let rot = glam::Quat::from_mat3(&xf.rot).normalize();
         match self.studio.as_ref().and_then(|sv| sv.shown_pose(body, xf.pos, rot)) {
             Some((pos, rot)) => Some((Xform { pos, rot: glam::Mat3::from_quat(rot) }, v, w)),
@@ -1721,7 +1744,7 @@ impl Physics {
 
     /// After a world tick: the contact points that pushed on each character
     /// and may bounce. Studio's live solver (the primal one: its contact rows
-    /// are Studio, vtable slot 11) gives a row its restitution term only
+    /// are Studio) gives a row its restitution term only
     /// while the impulse it kept from its last solve is zero (connector
     ///), i.e. on a contact that is new or that last ended up carrying
     /// nothing. Measured (T10): a character running into a loose block at 16
@@ -2003,7 +2026,7 @@ impl Physics {
             if crate::physics::hum_debug() {
                 if let (Some((xf, _, w)), Some(v)) = (now, self.humanoid_com_velocity(m)) {
                     // (after the tick, as Studio's StepPhysics shows it:
-                    // checks/humanoid-physics/ticks)
+                    // )
                     eprintln!(
                         "HUMPOST {} {:.4} {:.4} {:.4} | {:.4} {:.4} {:.4} | {:.4} {:.4} {:.4} | {:.5} {:.5}",
                         self.steps, xf.pos.x, xf.pos.y, xf.pos.z, v.x, v.y, v.z, w.x, w.y, w.z, xf.rot.y_axis.z, xf.rot.y_axis.x
@@ -2107,6 +2130,11 @@ impl Physics {
     /// The root's world pose and velocities as the body is this tick.
     pub fn humanoid_root_now(&self, model: Ref) -> Option<(Xform, Vec3, Vec3)> {
         let h = self.hums.by_model.get(&model)?;
+        if h.remote_owned {
+            if let Some(s) = h.shown {
+                return Some(s);
+            }
+        }
         let b = self.world.bodies.get(h.body)?;
         let p = *b.position();
         let xf = xform(&p);
@@ -2118,7 +2146,84 @@ impl Physics {
     /// character: 53.0114 where the root part's own point moves at 52.9998).
     pub fn humanoid_com_velocity(&self, model: Ref) -> Option<Vec3> {
         let h = self.hums.by_model.get(&model)?;
+        if h.remote_owned {
+            return Some(h.shown.map_or(Vec3::ZERO, |(_, v, _)| v));
+        }
         Some(gv(self.world.bodies.get(h.body)?.linvel()))
+    }
+
+    /// Switches a character body between server-simulated dynamic mode and
+    /// remote-owned kinematic mode (replicated from an owning client).
+    /// In remote-owned mode the server skips gravity and Humanoid forces while
+    /// retaining replicated velocities, limb colliders, and touch queries.
+    pub fn set_humanoid_remote_owned(&mut self, model: Ref, remote: bool) {
+        let Some(hb) = self.hums.by_model.get_mut(&model) else { return };
+        if hb.remote_owned == remote {
+            return;
+        }
+        let body = hb.body;
+        let seat_joint = hb.seat.take().and_then(|(_, j)| j);
+        let anchored = hb.anchored;
+        if let Some(j) = seat_joint {
+            self.world.impulse_joints.remove(j, true);
+        }
+        if remote {
+            let cur_state = self.world.bodies.get(body).map(|b| {
+                let xf = xform(b.position());
+                (xf, gv(b.linvel()), gv(b.angvel()))
+            });
+            hb.remote_owned = true;
+            hb.ctl = None;
+            hb.hold = None;
+            if hb.shown.is_none() {
+                hb.shown = cur_state;
+            }
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                let pos = *b.position();
+                b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+                b.set_next_kinematic_position(pos);
+            }
+        } else {
+            let restored = hb.shown.take();
+            hb.remote_owned = false;
+            hb.hold = None;
+            if !anchored {
+                if let Some(b) = self.world.bodies.get_mut(body) {
+                    b.set_body_type(rp::RigidBodyType::Dynamic, true);
+                    if let Some((xf, v, w)) = restored {
+                        b.set_position(pose(&xf), true);
+                        b.set_linvel(rv(v), true);
+                        b.set_angvel(rv(w), true);
+                    }
+                }
+                self.reset_motion_history(body);
+            }
+        }
+    }
+
+    pub fn is_humanoid_remote_owned(&self, model: Ref) -> bool {
+        self.hums.by_model.get(&model).is_some_and(|h| h.remote_owned)
+    }
+
+    /// Applies a validated client-owned character root pose and velocities onto
+    /// a remote-owned kinematic character body and propagates collider transforms.
+    pub fn apply_remote_humanoid_pose(&mut self, model: Ref, root: &Xform, lin_vel: Vec3, ang_vel: Vec3) {
+        let Some(h) = self.hums.by_model.get_mut(&model) else { return };
+        let body = h.body;
+        let p = pose(root);
+        h.shown = Some((*root, lin_vel, ang_vel));
+        h.hold = None;
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            if !b.is_kinematic() {
+                b.set_body_type(rp::RigidBodyType::KinematicPositionBased, true);
+            }
+            b.set_position(p, true);
+            b.set_next_kinematic_position(p);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        self.broadphase_dirty = true;
     }
 
     /// The assembly's mass (AssemblyMass).
@@ -2235,10 +2340,13 @@ impl Physics {
     /// `owned_*` and `foreign*` collections before populating vehicle/assembly movers.
     pub fn set_client_movers(&mut self, cd: &Document, c2s: &rustudio_core::RefMap, client_model: Ref) {
         let Some(cws) = cd.workspace() else { return };
+        if !cd.exists(client_model) {
+            return;
+        }
         let all_movers: Vec<Ref> = cd
             .dom
             .descendants_of(client_model)
-            .filter(|i| is_mover_class(&i.class))
+            .filter(|i| is_mover_class(&i.class) || (self.studio.is_some() && i.class == "LineForce"))
             .map(|i| i.referent())
             .collect();
         for r in all_movers {
@@ -2285,6 +2393,21 @@ impl Physics {
                     }
                 } else {
                     self.movers.remove(&sr);
+                }
+                continue;
+            }
+            if self.studio.is_some() && cd.class_of(r).as_deref() == Some("LineForce") {
+                if !bool_prop(cd, r, "Enabled", true) {
+                    continue;
+                }
+                let a0 = ref_prop(cd, r, "Attachment0");
+                let a1 = ref_prop(cd, r, "Attachment1");
+                let parts = [a0, a1].into_iter().flatten().filter_map(|a| rustudio_core::body::attachment_part(cd, a));
+                self.hums.desc_remap.extend(parts.filter_map(|p| c2s.get(&p).map(|s| (p, *s))));
+                let desc = self.studio_desc(cd, cws, r);
+                self.hums.desc_remap.clear();
+                if let Some(desc) = desc {
+                    self.hums.foreign_descs.push((r, desc));
                 }
                 continue;
             }
@@ -2338,6 +2461,131 @@ impl Physics {
             }
             self.hums.foreign.insert(r, m);
         }
+    }
+
+    /// Applies serialized character movers received from a remote/local guest
+    /// (`ClientMoverSpec`) onto `allowed_model`, reusing the same Rapier and
+    /// Studio solver paths as `set_client_movers`.
+    pub fn apply_remote_client_movers(
+        &mut self,
+        server: &Document,
+        c2s: &rustudio_core::RefMap,
+        allowed_model: Ref,
+        specs: &[ClientMoverSpec],
+    ) {
+        if specs.is_empty() {
+            return;
+        }
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let mut dom = WeakDom::new(InstanceBuilder::new("DataModel"));
+        let root = dom.root_ref();
+        let ws = dom.insert(root, InstanceBuilder::new("Workspace"));
+        let model = dom.insert(ws, InstanceBuilder::new("Model"));
+        let mut tmp_c2s: rustudio_core::RefMap = rustudio_core::RefMap::default();
+        let mut part_stubs: HashMap<Ref, Ref> = HashMap::default();
+
+        let ensure_part = |dom: &mut WeakDom,
+                           tmp_c2s: &mut rustudio_core::RefMap,
+                           part_stubs: &mut HashMap<Ref, Ref>,
+                           wire_part: Ref|
+         -> Option<Ref> {
+            let sp = *c2s.get(&wire_part)?;
+            if let Some(&stub) = part_stubs.get(&sp) {
+                return Some(stub);
+            }
+            let mut b = InstanceBuilder::new("Part");
+            if let Some(cf) = server.prop(sp, "CFrame") {
+                b = b.with_property("CFrame", cf);
+            }
+            if let Some(sz) = server.prop(sp, "Size") {
+                b = b.with_property("Size", sz);
+            }
+            let stub = dom.insert(model, b);
+            tmp_c2s.insert(stub, sp);
+            part_stubs.insert(sp, stub);
+            Some(stub)
+        };
+
+        let mut used_refs: HashSet<Ref> = HashSet::default();
+        for spec in specs.iter().take(64) {
+            if !(is_mover_class(&spec.class) || spec.class == "LineForce") {
+                continue;
+            }
+            let Some(&sp) = c2s.get(&spec.part) else { continue };
+            if self.hums.of_part.get(&sp) != Some(&allowed_model) {
+                continue;
+            }
+            let Some(parent_stub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, spec.part) else {
+                continue;
+            };
+            let att0_ref = match spec.att0 {
+                Some((wp, xf)) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                    let Some(pstub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, wp) else {
+                        continue;
+                    };
+                    Some(dom.insert(
+                        pstub,
+                        InstanceBuilder::new("Attachment").with_property("CFrame", xf.orthonormalized().to_cframe()),
+                    ))
+                }
+                Some(_) => continue,
+                None => None,
+            };
+            let att1_ref = match spec.att1 {
+                Some((wp, xf)) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                    ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, wp).map(|pstub| {
+                        dom.insert(
+                            pstub,
+                            InstanceBuilder::new("Attachment").with_property("CFrame", xf.orthonormalized().to_cframe()),
+                        )
+                    })
+                }
+                _ => None,
+            };
+            let mut b = InstanceBuilder::new(spec.class.as_str());
+            if spec.inst.is_some() && dom.get_by_ref(spec.inst).is_none() && used_refs.insert(spec.inst) {
+                b = b.with_referent(spec.inst);
+            }
+            if let Some(a0) = att0_ref {
+                b = b.with_property("Attachment0", Variant::Ref(a0));
+            }
+            if let Some(a1) = att1_ref {
+                b = b.with_property("Attachment1", Variant::Ref(a1));
+            }
+            for (k, v) in &spec.props {
+                let variant = match v {
+                    ClientMoverProp::Bool(x) => Variant::Bool(*x),
+                    ClientMoverProp::Float(x) if !x.is_nan() => Variant::Float32(*x),
+                    ClientMoverProp::Enum(x) => Variant::Enum(rbx_dom_weak::types::Enum::from_u32(*x)),
+                    ClientMoverProp::Vec2([x, y]) if !x.is_nan() && !y.is_nan() => {
+                        Variant::Vector2(rbx_dom_weak::types::Vector2::new(*x, *y))
+                    }
+                    ClientMoverProp::Vec3([x, y, z]) if !x.is_nan() && !y.is_nan() && !z.is_nan() => {
+                        Variant::Vector3(rbx_dom_weak::types::Vector3::new(*x, *y, *z))
+                    }
+                    ClientMoverProp::CFrame(xf) if xf.pos.is_finite() && xf.rot.is_finite() => {
+                        Variant::CFrame(xf.orthonormalized().to_cframe())
+                    }
+                    ClientMoverProp::Ref(wr) => {
+                        if let Some(pstub) = ensure_part(&mut dom, &mut tmp_c2s, &mut part_stubs, *wr) {
+                            Variant::Ref(pstub)
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                };
+                b = b.with_property(k.as_str(), variant);
+            }
+            let mover_ref = dom.insert(parent_stub, b);
+            if let Some(wr) = spec.wire_inst {
+                if let Some(&sr) = c2s.get(&wr) {
+                    tmp_c2s.insert(mover_ref, sr);
+                }
+            }
+        }
+        let tmp_doc = Document::from_play_dom(dom, String::new());
+        self.set_client_movers(&tmp_doc, &tmp_c2s, model);
     }
 
     /// Clears all per-frame client-owned / foreign movers before populating
@@ -2619,7 +2867,7 @@ impl Physics {
     /// it go again. A seated character is the seat's.
     pub fn anchor_humanoid(&mut self, model: Ref, at: Option<Xform>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
-        if hb.seat.is_some() {
+        if hb.seat.is_some() || hb.remote_owned {
             return;
         }
         let body = hb.body;
@@ -2666,6 +2914,9 @@ impl Physics {
     /// another machine simulates, moved by its states).
     pub fn seat_humanoid(&mut self, model: Ref, seat: Option<(Ref, Xform)>) {
         let Some(hb) = self.hums.by_model.get(&model) else { return };
+        if hb.remote_owned {
+            return;
+        }
         let body = hb.body;
         let had = hb.seat;
         match seat {
@@ -2837,6 +3088,44 @@ impl Physics {
         out
     }
 
+    /// Runs `humanoid_touching` at the current pose plus any intermediate swept
+    /// root positions (preventing high-speed tunneling through thin server parts
+    /// when a client steps multiple frames between 60 Hz host ticks).
+    pub fn humanoid_touching_at_positions(&mut self, model: Ref, extra_positions: &[Vec3]) -> HashSet<(Ref, Ref)> {
+        if extra_positions.is_empty() {
+            return self.humanoid_touching(model);
+        }
+        let Some(body) = self.hums.by_model.get(&model).map(|h| h.body) else {
+            return HashSet::default();
+        };
+        let Some(orig_pose) = self.world.bodies.get(body).map(|b| *b.position()) else {
+            return HashSet::default();
+        };
+        let mut out = HashSet::default();
+        for &pos in extra_positions {
+            if !pos.is_finite() {
+                continue;
+            }
+            if let Some(b) = self.world.bodies.get_mut(body) {
+                let mut tmp = orig_pose;
+                tmp.translation = rv(pos);
+                b.set_position(tmp, false);
+            }
+            self.world
+                .bodies
+                .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+            out.extend(self.humanoid_touching(model));
+        }
+        if let Some(b) = self.world.bodies.get_mut(body) {
+            b.set_position(orig_pose, false);
+        }
+        self.world
+            .bodies
+            .propagate_modified_body_positions_to_colliders(&mut self.world.colliders);
+        out.extend(self.humanoid_touching(model));
+        out
+    }
+
     /// The character's active contacts with other assemblies: (world
     /// point, normal toward the character).
     fn humanoid_contacts(&self, model: Ref) -> Vec<(Vec3, Vec3)> {
@@ -2974,18 +3263,21 @@ impl Physics {
         const WATER_DRAG_SCALE: f32 = 4560.0;
         const DRAG_OCT_K: f32 = -(WATER_VISCOSITY * WATER_DRAG_SCALE / 8.0) * 0.25;
 
-        let Some((t_lo, t_hi)) = self.terrain_bounds else { return (Vec3::ZERO, Vec3::ZERO) };
-        if self.voxels.is_none() || self.gravity.abs() < 1e-6 {
+        let (Some(voxels), Some((t_lo, t_hi))) = (self.voxels.as_deref(), self.terrain_water_bounds) else {
+            return (Vec3::ZERO, Vec3::ZERO);
+        };
+        if self.gravity.abs() < 1e-6 {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(hb) = self.hums.by_model.get(&model) else { return (Vec3::ZERO, Vec3::ZERO) };
-        if hb.anchored || hb.seat.is_some() {
+        if hb.anchored || hb.remote_owned || hb.seat.is_some() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
         let Some(b) = self.world.bodies.get(hb.body) else { return (Vec3::ZERO, Vec3::ZERO) };
         if !b.is_dynamic() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
+        let sampler = voxels.sampler();
         let body_pose = *b.position();
         let com = gv(b.center_of_mass());
         let v_com = gv(b.linvel());
@@ -3037,7 +3329,7 @@ impl Physics {
                     for iz in [-1.0f32, 1.0] {
                         let c_local = Vec3::new(ix * 0.25 * hp.size.x, iy * 0.25 * hp.size.y, iz * 0.25 * hp.size.z);
                         let p_w = p_xf.pos + rot * c_local;
-                        let sub = self.octant_water_submerge(p_w, oct_half_h);
+                        let sub = Self::octant_water_submerge_with(voxels, &sampler, p_w, oct_half_h);
                         if sub <= 0.0 {
                             continue;
                         }
@@ -3098,7 +3390,7 @@ impl Physics {
         self.ghosts_follow();
         self.hums.mid.colliders.clear();
         let mut models = std::mem::take(&mut self.hums.force_models);
-        models.extend(self.hums.by_model.iter().filter_map(|(&model, hb)| hb.ctl.is_some().then_some(model)));
+        models.extend(self.hums.by_model.iter().filter_map(|(&model, hb)| (!hb.remote_owned && hb.ctl.is_some()).then_some(model)));
         for &model in &models {
             let Some(hb) = self.hums.by_model.get_mut(&model) else { continue };
             let handle = hb.body;
@@ -3323,13 +3615,13 @@ impl Physics {
             }
         }
         // Uncontrolled character assemblies still experience terrain water buoyancy.
-        if self.voxels.is_some() && self.terrain_bounds.is_some() {
-            let idle: Vec<(Ref, rp::RigidBodyHandle)> = self
-                .hums
-                .by_model
-                .iter()
-                .filter_map(|(&m, hb)| (hb.ctl.is_none() && !hb.anchored && hb.seat.is_none()).then_some((m, hb.body)))
-                .collect();
+        if self.voxels.is_some() && self.terrain_water_bounds.is_some() {
+            let mut idle: Vec<(Ref, rp::RigidBodyHandle)> = Vec::new();
+            for (&m, hb) in &self.hums.by_model {
+                if hb.ctl.is_none() && !hb.anchored && hb.seat.is_none() {
+                    idle.push((m, hb.body));
+                }
+            }
             for (model, handle) in idle {
                 let dt_step = if let Some(sv) = self.studio.as_ref() {
                     let (lvl, own) = sv.next_solve(handle);
@@ -3463,7 +3755,7 @@ pub(super) fn world_inv_inertia(b: &rp::RigidBody) -> Mat3 {
 }
 
 /// A rapier rotation as glam's.
-fn quat_of(r: &rp::Rotation) -> glam::Quat {
+pub(super) fn quat_of(r: &rp::Rotation) -> glam::Quat {
     glam::Quat::from_xyzw(r.x, r.y, r.z, r.w)
 }
 
@@ -3485,4 +3777,129 @@ fn box_kept(lo: Vec3, hi: Vec3, v: Vec3, w: Vec3, t: f32) -> f32 {
         return 0.0;
     }
     o.x * o.y * o.z / vol
+}
+
+/// One serialized property of a client-owned character mover.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum ClientMoverProp {
+    Bool(bool),
+    Float(f32),
+    Enum(u32),
+    Vec2([f32; 2]),
+    Vec3([f32; 3]),
+    CFrame(Xform),
+    Ref(Ref),
+}
+
+/// Serializable description of a client-created or client-edited character
+/// mover (`VectorForce`, `LinearVelocity`, `AlignPosition`, `AlignOrientation`,
+/// `AngularVelocity`, `Torque`, `LineForce`, or legacy `Body*` / `RocketPropulsion`).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClientMoverSpec {
+    pub inst: Ref,
+    /// Wire `Ref` when this mover is a replicated instance on the character;
+    /// `None` when created locally by the client.
+    pub wire_inst: Option<Ref>,
+    pub class: String,
+    /// Wire `Ref` of the attached/parent character part.
+    pub part: Ref,
+    pub att0: Option<(Ref, Xform)>,
+    pub att1: Option<(Ref, Xform)>,
+    pub props: Vec<(String, ClientMoverProp)>,
+}
+
+/// Extracts all active client-created or client-edited movers under
+/// `client_model` with attachment/part refs resolved into wire `Ref`s via `c2s`.
+pub fn extract_client_movers(
+    cd: &Document,
+    c2s: &rustudio_core::RefMap,
+    client_model: Ref,
+) -> Vec<ClientMoverSpec> {
+    let Some(cws) = cd.workspace() else {
+        return Vec::new();
+    };
+    if !cd.is_ancestor(cws, client_model) {
+        return Vec::new();
+    }
+    let att_local = |a: Ref| match cd.prop(a, "CFrame") {
+        Some(Variant::CFrame(cf)) => Xform::from_cframe(&cf).orthonormalized(),
+        _ => Xform { pos: Vec3::ZERO, rot: Mat3::IDENTITY },
+    };
+    let mut specs = Vec::new();
+    for inst in cd.dom.descendants_of(client_model) {
+        let class = inst.class.as_str();
+        if !(is_mover_class(class) || class == "LineForce") {
+            continue;
+        }
+        let r = inst.referent();
+        let wire_inst = c2s.get(&r).copied();
+        let legacy = is_legacy_mover(class);
+        if !legacy && wire_inst.is_none() && !bool_prop(cd, r, "Enabled", true) {
+            continue;
+        }
+        let (wire_part, att0, att1) = if legacy {
+            let parent = inst.parent();
+            let Some(&wp) = c2s.get(&parent) else { continue };
+            (wp, None, None)
+        } else {
+            let Some(a0) = ref_prop(cd, r, "Attachment0") else { continue };
+            let Some(p0) = rustudio_core::body::attachment_part(cd, a0) else { continue };
+            let Some(&wp0) = c2s.get(&p0) else { continue };
+            let att1 = ref_prop(cd, r, "Attachment1").and_then(|a1| {
+                let p1 = rustudio_core::body::attachment_part(cd, a1)?;
+                let wp1 = *c2s.get(&p1)?;
+                Some((wp1, att_local(a1)))
+            });
+            (wp0, Some((wp0, att_local(a0))), att1)
+        };
+        let mut props: Vec<(String, ClientMoverProp)> = Vec::new();
+        for (k, v) in &inst.properties {
+            let ks = k.as_str();
+            if matches!(ks, "Attachment0" | "Attachment1" | "Name" | "Parent" | "Archivable") {
+                continue;
+            }
+            let cv = match v {
+                Variant::Bool(b) => ClientMoverProp::Bool(*b),
+                Variant::Float32(f) if !f.is_nan() => ClientMoverProp::Float(*f),
+                Variant::Float64(f) if !f.is_nan() => ClientMoverProp::Float(*f as f32),
+                Variant::Int32(n) => ClientMoverProp::Float(*n as f32),
+                Variant::Enum(e) => ClientMoverProp::Enum(e.to_u32()),
+                Variant::Vector2(v2) if !v2.x.is_nan() && !v2.y.is_nan() => {
+                    ClientMoverProp::Vec2([v2.x, v2.y])
+                }
+                Variant::Vector3(v3) if !v3.x.is_nan() && !v3.y.is_nan() && !v3.z.is_nan() => {
+                    ClientMoverProp::Vec3([v3.x, v3.y, v3.z])
+                }
+                Variant::CFrame(cf) => {
+                    let xf = Xform::from_cframe(cf);
+                    if xf.pos.is_finite() && xf.rot.is_finite() {
+                        ClientMoverProp::CFrame(xf.orthonormalized())
+                    } else {
+                        continue;
+                    }
+                }
+                Variant::Ref(t) if ks == "Target" => {
+                    let Some(&wt) = c2s.get(t) else { continue };
+                    ClientMoverProp::Ref(wt)
+                }
+                _ => continue,
+            };
+            props.push((ks.to_string(), cv));
+        }
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+        specs.push(ClientMoverSpec {
+            inst: r,
+            wire_inst,
+            class: class.to_string(),
+            part: wire_part,
+            att0,
+            att1,
+            props,
+        });
+        if specs.len() >= 64 {
+            break;
+        }
+    }
+    specs.sort_by_key(|s| rbx_dom_weak::ref_order(s.inst));
+    specs
 }

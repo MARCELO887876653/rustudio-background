@@ -53,18 +53,18 @@ pub struct CloudsLook {
 /// Clouds.Cover / Density / Color defaults (the class's).
 const DEFAULT_COVER: f32 = 0.5;
 const DEFAULT_DENSITY: f32 = 0.7;
-/// CoverDensityQuality.z / .w at Studio's top quality levels (RenderDoc).
+/// CoverDensityQuality.z / .w 's top quality levels (RenderDoc).
 const QUALITY_STEPS: f32 = 18.0;
 const QUALITY_W: f32 = 17.0;
 /// DetailScale (RenderDoc, CloudsParams[4]).
 const DETAIL_SCALE: [f32; 2] = [0.25, 0.25];
-/// The wind offset per stud/s of GlobalWind per second, in km ([Studio]),
-/// its wrap ([Studio]) and the wind's longest ([Studio]).
+/// The wind offset per stud/s of GlobalWind per second, in km ,
+/// its wrap and the wind's longest .
 const WIND_KM: f32 = 0.00084;
 const WIND_WRAP: f32 = 32.051_28;
 const WIND_MAX: f32 = 600.0;
-/// Sun cover: Params1 (40, 10) set in the constructor Studio, the floor
-/// ( 0.5) and the smoothing base ([Studio] 0.15 per second).
+/// Sun cover: Params1 (40, 10) set in the constructor, the floor
+/// ( 0.5) and the smoothing base ( 0.15 per second).
 const COVER_K: f32 = 40.0;
 const COVER_DISK_TEXELS: f32 = 10.0;
 const COVER_FLOOR: f32 = 0.5;
@@ -75,25 +75,39 @@ fn child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -
     d.dom.get_by_ref(parent)?.children().iter().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
 }
 
-fn last_child_of_class(d: &Document, parent: rbx_dom_weak::types::Ref, class: &str) -> Option<rbx_dom_weak::types::Ref> {
-    d.dom.get_by_ref(parent)?.children().iter().rev().copied().find(|r| d.class_of(*r).is_some_and(|c| c == class))
+fn first_descendant_of_class(
+    d: &Document,
+    parent: rbx_dom_weak::types::Ref,
+    class: &str,
+) -> Option<rbx_dom_weak::types::Ref> {
+    // Studio uses a forward depth-first pre-order search under Terrain.
+    let children = d.dom.get_by_ref(parent)?.children();
+    for &r in children {
+        if d.class_of(r).is_some_and(|c| c == class) {
+            return Some(r);
+        }
+        if let Some(found) = first_descendant_of_class(d, r, class) {
+            return Some(found);
+        }
+    }
+    None
 }
 
-/// The place's active clouds (Workspace.Terrain's newest Clouds, Enabled).
+/// The place's active clouds (first descendant Clouds under Workspace.Terrain, if Enabled).
 pub fn look(d: &Document) -> Option<CloudsLook> {
     let ws = d.workspace()?;
     let terrain = child_of_class(d, ws, "Terrain")?;
-    let c = last_child_of_class(d, terrain, "Clouds")?;
-    if matches!(d.prop(c, "Enabled"), Some(Variant::Bool(false))) {
+    let c = first_descendant_of_class(d, terrain, "Clouds")?;
+    if matches!(d.visual_prop(c, "Enabled"), Some(Variant::Bool(false))) {
         return None;
     }
-    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.prop(c, n)).unwrap_or(dflt);
-    let color = match d.prop(c, "Color") {
+    let f = |n: &str, dflt: f32| crate::scene::f32_of(d.visual_prop(c, n)).unwrap_or(dflt);
+    let color = match d.visual_prop(c, "Color") {
         Some(Variant::Color3(c)) => [c.r, c.g, c.b],
         Some(Variant::Color3uint8(c)) => [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0],
         _ => [1.0; 3],
     };
-    let wind = crate::scene::vec3_of(d.prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
+    let wind = crate::scene::vec3_of(d.visual_prop(ws, "GlobalWind")).unwrap_or(Vec3::ZERO);
     let lighting = d.find_child(d.dom.root_ref(), "Lighting");
     let fog = match crate::lighting::active_atmosphere(d, lighting) {
         // (0, Offset, −0.14427 · clamp(Density)⁴, 0): fog_k is that in natural log.
@@ -128,7 +142,9 @@ pub fn sun_cover(active: bool) -> f32 {
 
 /// The sun's shadow softness with the clouds' share.
 pub fn shadow_softness(softness: f32, cover: f32) -> f32 {
-    (softness + 1.0 - cover).min(1.0)
+    let s = if softness.is_finite() { softness.clamp(0.0, 1.0) } else { 0.0 };
+    let c = if cover.is_finite() { cover.clamp(0.0, 1.0) } else { 0.0 };
+    (s + 1.0 - c).min(1.0)
 }
 
 #[repr(C)]
@@ -575,21 +591,42 @@ impl CloudsGpu {
         // (W + 1) >> 2 and >> 1, as Studio sizes them.
         let quarter = [((full[0] + 1) >> 2).max(1), ((full[1] + 1) >> 2).max(1)];
         let half = [((full[0] + 1) >> 1).max(1), ((full[1] + 1) >> 1).max(1)];
+        let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let make = |label: &str, s: [u32; 2]| {
-            device
-                .create_texture(&wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.work_format,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-                .create_view(&Default::default())
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: s[0], height: s[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.work_format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
         };
-        self.sized = Some(Sized { full, quarter, half, quarter_view: make("clouds quarter", quarter), half_view: make("clouds half", half) });
+        let quarter_tex = make("clouds quarter", quarter);
+        let half_tex = make("clouds half", half);
+        let val_err = crate::gpu_caps::pop_error_scope(val_scope);
+        let oom_err = crate::gpu_caps::pop_error_scope(oom_scope);
+        if let Some(err) = oom_err {
+            egui_wgpu::prewarm::disable_after_oom();
+            crate::gpu_health::mark_oom("clouds", &err.to_string());
+            self.sized = None;
+            return;
+        }
+        if let Some(err) = val_err {
+            log::warn!(target: "rustudio::gpu", "clouds target allocation failed ({}x{}): {err}", full[0], full[1]);
+            self.sized = None;
+            return;
+        }
+        self.sized = Some(Sized {
+            full,
+            quarter,
+            half,
+            quarter_view: quarter_tex.create_view(&Default::default()),
+            half_view: half_tex.create_view(&Default::default()),
+        });
     }
 
     /// The sun cover read back (if it has arrived), smoothed by dt.
@@ -702,7 +739,9 @@ impl CloudsGpu {
         self.offset.x = (self.offset.x - WIND_KM * wind.x * dt) % WIND_WRAP;
         self.offset.z = (self.offset.z - WIND_KM * wind.z * dt) % WIND_WRAP;
         self.ensure_size(device, full);
-        let s = self.sized.as_ref().unwrap();
+        let Some(s) = self.sized.as_ref() else {
+            return;
+        };
         let v = |a: [u32; 2]| [a[0] as f32, a[1] as f32, 1.0 / a[0] as f32, 1.0 / a[1] as f32];
         let cdq = [look.cover * look.cover, look.density, QUALITY_STEPS, QUALITY_W];
         let raw = CloudsRaw {
@@ -762,7 +801,7 @@ impl CloudsGpu {
         pass(encoder, "clouds upsample", &s.half_view, &self.up_pipe, &half_bg);
     }
 
-    /// Blend clouds at Studio’s fixed depth inside the main MSAA scene pass.
+    /// Blend clouds ’s fixed depth inside the main MSAA scene pass.
     pub fn draw_over_sky(
         &self,
         device: &wgpu::Device,
@@ -846,6 +885,31 @@ mod tests {
         assert!((shadow_softness(0.2, 1.0) - 0.2).abs() < 1e-6);
         assert!((shadow_softness(0.0, 0.506) - 0.494).abs() < 1e-6);
         assert_eq!(shadow_softness(0.9, 0.5), 1.0);
+    }
+
+    #[test]
+    fn clouds_picks_first_descendant_under_terrain() {
+        use rbx_dom_weak::{InstanceBuilder, WeakDom};
+        let dom = WeakDom::new(
+            InstanceBuilder::new("DataModel")
+                .with_child(
+                    InstanceBuilder::new("Workspace")
+                        .with_name("Workspace")
+                        .with_child(
+                            InstanceBuilder::new("Terrain")
+                                .with_child(
+                                    InstanceBuilder::new("Folder").with_child(
+                                        InstanceBuilder::new("Clouds").with_property("Cover", 0.25f32),
+                                    ),
+                                )
+                                .with_child(
+                                    InstanceBuilder::new("Clouds").with_property("Cover", 0.9f32),
+                                ),
+                        ),
+                ),
+        );
+        let doc = Document::from_play_dom(dom, "clouds order".into());
+        assert!((look(&doc).unwrap().cover - 0.25).abs() < 1e-6);
     }
 
     #[test]

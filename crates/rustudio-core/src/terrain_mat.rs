@@ -7,7 +7,7 @@
 //! FStringTerrainColorTable of an offline Studio (0.744).
 //!
 //! How Studio's terrain shaders use it (SmoothCluster VS / FS HQ;
-//! docs/MECHANICS.md "Round 21"):
+//! ):
 //! - every triangle carries three corner materials; each corner's texture
 //!   coordinate is the world position projected on one of 18 axes, times the
 //!   face's `tiling` / 4, turned by a random angle (× `rotation`) and moved by a
@@ -27,9 +27,9 @@ pub const VOXEL_STUDS: f32 = 4.0;
 /// CrackedLava's emissive strength: the light its texel's emissive mask (the
 /// KTX2 specular map's blue) adds before the albedo multiplies it (FS HQ:
 /// Σ bary × CB5 emissive × mask). Studio's static material defaults
-/// (Studio, filled by Studio) give every material tint white and
-/// strength 0 except CrackedLava (entry 15): strength 2.0 (Studio); CB5
-/// carries tint × strength (Studio).
+/// (Studio, filled) give every material tint white and
+/// strength 0 except CrackedLava (entry 15): strength 2.0 ; CB5
+/// carries tint × strength .
 pub const CRACKED_LAVA_EMISSIVE: f32 = 2.0;
 
 /// A terrain palette entry's emissive strength (tint white), in the free
@@ -91,7 +91,7 @@ fn tex(v: &Value) -> Option<Tex> {
         // close-ups (300 px a tile, 57 px a stud at 8 studs, FOV 70).
         tiling: f("tiling", 0.5) / VOXEL_STUDS,
         // Studio's CB2.y is 1 / detiling: the random offset
-        // (r, ⌊2.665 r⌋) × CB2.y in texture units (Studio).
+        // (r, ⌊2.665 r⌋) × CB2.y in texture units .
         detiling: { let d = f("detiling", 0.0); if d > 0.0 { 1.0 / d } else { 0.0 } },
         rotation: f("rotation", 0.0),
         blend_min: bf("min", 0.0),
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn recolor_follows_studios_hsv_ratios() {
         // Concrete (pre-2022): default 127,102,63 → 220,40,70 (Studio's CB4
-        // for this pair, re-terrain-color.md: ≈ (1.732, 1.94, −2.04)).
+        // for this pair: ≈ (1.732, 1.94, −2.04)).
         let u = |c: [u8; 3]| c.map(|x| x as f32 / 255.0);
         let [x, c, s] = recolor(u([127, 102, 63]), u([220, 40, 70]));
         assert!((x - 1.732).abs() < 0.01, "{x}");
@@ -351,16 +351,21 @@ pub fn palette_generation(doc: &crate::doc::Document, packs: u64) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     packs.hash(&mut h);
-    crate::doc::use_2022_materials(doc).hash(&mut h);
+    let use2022 = crate::doc::use_2022_materials(doc);
+    use2022.hash(&mut h);
     let parent = doc.workspace().unwrap_or(doc.dom.root_ref());
     if let Some(terrain) = doc.find_child(parent, "Terrain") {
         if let Some(bytes) = doc.prop(terrain, "MaterialColors").as_ref().and_then(material_colors_bytes) {
             bytes.hash(&mut h);
         }
     }
-    for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
-        if let Some(tex) = terrain_override(doc, m, crate::doc::use_2022_materials(doc)) {
-            m.hash(&mut h); tex.pack.hash(&mut h); tex.tiling.to_bits().hash(&mut h);
+    if let Some(ms) = doc.find_child(doc.dom.root_ref(), "MaterialService") {
+        for m in 2..crate::terrain::MATERIAL_SLOTS as u8 {
+            if let Some(tex) = terrain_override_with_ms(doc, ms, m, use2022) {
+                m.hash(&mut h);
+                tex.pack.hash(&mut h);
+                tex.tiling.to_bits().hash(&mut h);
+            }
         }
     }
     h.finish()
@@ -419,22 +424,59 @@ mod live_palette_tests {
     }
 }
 
-/// Resolve MaterialService's terrain override with the same base-material guard
-/// used for parts. An invalid name leaves the built-in terrain material active.
-pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<Tex> {
+const OVERRIDE_PROP_NAMES: [&str; crate::terrain::MATERIAL_SLOTS] = [
+    "AirName",
+    "WaterName",
+    "GrassName",
+    "SlateName",
+    "ConcreteName",
+    "BrickName",
+    "SandName",
+    "WoodPlanksName",
+    "RockName",
+    "GlacierName",
+    "SnowName",
+    "SandstoneName",
+    "MudName",
+    "BasaltName",
+    "GroundName",
+    "CrackedLavaName",
+    "AsphaltName",
+    "CobblestoneName",
+    "IceName",
+    "LeafyGrassName",
+    "SaltName",
+    "LimestoneName",
+    "PavementName",
+    "CardboardName",
+    "CarpetName",
+    "CeramicTilesName",
+    "ClayRoofTilesName",
+    "RoofShinglesName",
+    "LeatherName",
+    "PlasterName",
+    "RubberName",
+];
+
+fn terrain_override_with_ms(
+    doc: &crate::doc::Document,
+    ms: rbx_dom_weak::types::Ref,
+    m: u8,
+    use2022: bool,
+) -> Option<Tex> {
     use rbx_dom_weak::types::Variant;
     material(m, use2022)?;
+    let prop_name = *OVERRIDE_PROP_NAMES.get(m as usize)?;
+    let Variant::String(name) = doc.prop(ms, prop_name)? else { return None };
+    if name.is_empty() { return None; }
     // The slot's own name: a newer slot's table entry is a stand-in's.
     let base = crate::terrain::material_name(m);
-    let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
-    let Variant::String(name) = doc.prop(ms, &format!("{base}Name"))? else { return None };
-    if name.is_empty() { return None; }
     let expected = crate::doc::enum_item_value("Material", base)?;
     let v = doc.dom.descendants_of(ms).find(|v| v.class == "MaterialVariant" && v.name == name
         && matches!(doc.prop(v.referent(), "BaseMaterial"), Some(Variant::Enum(e)) if e.to_u32() == expected))?.referent();
-    let id = |key: &str| {
+    let id = |key: &str, content_key: &str| {
         let uri = crate::doc::content_string(doc.prop(v, key))
-            .or_else(|| crate::doc::content_string(doc.prop(v, &format!("{key}Content"))))?;
+            .or_else(|| crate::doc::content_string(doc.prop(v, content_key)))?;
         uri.strip_prefix("rbxassetid://").unwrap_or(&uri).parse::<u64>().ok()
     };
     let studs = match doc.prop(v, "StudsPerTile") { Some(Variant::Float32(v)) => v,
@@ -444,13 +486,25 @@ pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Opt
     // Laser Tag's Walkway → 13749139929), loaded like the built-in packs:
     // its KTX2 representations (matpack::build_acr), else the pack's maps.
     // A variant without one (not yet published) registers its loose maps.
-    let pack = match id("TexturePack") {
+    let pack = match id("TexturePack", "TexturePackContent") {
         Some(pack) => pack,
         None => crate::texture_pack::register_terrain_variant(crate::texture_pack::Pack {
-            color: Some(id("ColorMap")?), normal: id("NormalMap"), roughness: id("RoughnessMap"),
-            metalness: id("MetalnessMap"), tiling: 1.0, ..Default::default() }),
+            color: Some(id("ColorMap", "ColorMapContent")?),
+            normal: id("NormalMap", "NormalMapContent"),
+            roughness: id("RoughnessMap", "RoughnessMapContent"),
+            metalness: id("MetalnessMap", "MetalnessMapContent"),
+            tiling: 1.0,
+            ..Default::default()
+        }),
     };
     Some(Tex { pack, tiling: 1.0 / studs.max(0.01), blend_max: 1.0, blend_scale: 0.1, ..Default::default() })
+}
+
+/// Resolve MaterialService's terrain override with the same base-material guard
+/// used for parts. An invalid name leaves the built-in terrain material active.
+pub fn terrain_override(doc: &crate::doc::Document, m: u8, use2022: bool) -> Option<Tex> {
+    let ms = doc.find_child(doc.dom.root_ref(), "MaterialService")?;
+    terrain_override_with_ms(doc, ms, m, use2022)
 }
 
 /// Filters a binary Roblox place file (`<roblox!`) down to a tiny valid `.rbxl`
@@ -708,6 +762,16 @@ pub fn filter_rbxl_for_terrain(bytes: &[u8]) -> Option<Vec<u8>> {
 mod override_tests {
     use super::*;
     use rbx_dom_weak::{InstanceBuilder, types::{Variant, Enum}};
+    #[test]
+    fn override_prop_names_match_material_names() {
+        for m in 0..crate::terrain::MATERIAL_SLOTS as u8 {
+            assert_eq!(
+                OVERRIDE_PROP_NAMES[m as usize],
+                format!("{}Name", crate::terrain::material_name(m))
+            );
+        }
+    }
+
     #[test]
     fn override_lookup_requires_name_and_base_material_and_tracks_changes() {
         let mut doc = crate::doc::Document::empty();

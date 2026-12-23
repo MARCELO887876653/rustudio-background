@@ -2,7 +2,7 @@
 //! wedge–wedge and corner-wedge pairs, Studio's FaceVertex separating feature and
 //! its manifold; and the ball–wedge / ball–corner-wedge closest feature (GEOM §5).
 //! f32, Studio's order of operations where known. Mesh tables are
-//! the exe's (.data Studio..Studio, .rdata Studio..Studio).
+//! the reference .
 //!
 //! Helpers whose bodies are not known are marked `GEOM Open 4` with the
 //! reading taken.
@@ -11,7 +11,7 @@ use glam::Vec3;
 
 use super::narrow::{FaceVertex, Frame, PairState, Shape, Temps, MESH_BLOCK, MESH_WEDGE};
 
-/// .rdata Studio: ±FLT_MAX (the clamps of Studio).
+/// : ±FLT_MAX (the clamps).
 const BIG: f32 = f32::MAX;
 
 // ------------------------------------------------------------------ mesh tables
@@ -35,10 +35,10 @@ const VERTS: [[[u8; 5]; 8]; 3] = [
     [[3, 0, 3, 4, 255], [3, 2, 3, 7, 255], [3, 4, 5, 7, 255], [3, 0, 1, 6, 255], [3, 1, 2, 8, 255], [3, 5, 6, 8, 255], [0; 5], [0; 5]],
     [[3, 0, 2, 4, 255], [3, 0, 1, 7, 255], [3, 5, 6, 7, 255], [3, 3, 4, 5, 255], [4, 1, 2, 3, 6], [0; 5], [0; 5], [0; 5]],
 ];
-/// Wedge / corner vertex tables (.rdata Studio), × size.
+/// Wedge / corner vertex tables , × size.
 const WEDGE_V: [[f32; 3]; 6] = [[0.5, 0.5, 0.5], [0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [-0.5, 0.5, 0.5], [-0.5, -0.5, 0.5], [-0.5, -0.5, -0.5]];
 const CORNER_V: [[f32; 3]; 5] = [[0.5, -0.5, 0.5], [0.5, -0.5, -0.5], [-0.5, -0.5, -0.5], [-0.5, -0.5, 0.5], [0.5, 0.5, -0.5]];
-/// Face normals: block (.rdata Studio), wedge (Studio, face 1 computed),
+/// Face normals: block , wedge (Studio, face 1 computed),
 /// corner (Studio, faces 1, 2 computed); wedge plane offsets index Studio.
 const BLOCK_N: [[f32; 3]; 6] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]];
 const WEDGE_N: [[f32; 3]; 5] = [[0.0, 0.0, 1.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]];
@@ -294,7 +294,7 @@ fn separation(a: &Shape, b: &Shape, fv: &mut FaceVertex) -> f32 {
                 let (gn, _) = x.mq.plane(g);
                 let sc = ((-gn.x) * nq.x - nq.y * gn.y) - nq.z * gn.z;
                 if score < sc {
-                    // .rdata Studio = 0.4, Studio = 0.3.
+                    // , default 0.3.
                     if (sc - score).abs() < 0.4 && 0.3 < score {
                         fv.alt_q = prev;
                     }
@@ -529,7 +529,7 @@ fn edge_point(x: &Pq, fp: usize, k: usize, v0: usize, v1: usize, margin: f32, ou
     let mut n = pa - pb;
     let l2 = n.x * n.x + n.y * n.y + n.z * n.z;
     let l = l2.sqrt();
-    // Studio with eps 1e-20 (.rdata Studio): returns 0 when not normalised.
+    // Studio with eps 1e-20 : returns 0 when not normalised.
     let len = if l <= 1e-20 { 0.0 } else {
         let k = 1.0 / l;
         n = Vec3::new(n.x * k, n.y * k, n.z * k);

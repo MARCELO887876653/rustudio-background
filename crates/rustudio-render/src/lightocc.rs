@@ -7,7 +7,7 @@
 // through its 4-stud lighting voxels (a closed room keeps its light in,
 // but an open wall doesn't: the light gets round it). Lights with Shadows
 // off go through everything in both. Measured on corpus lightwall-soft /
-// lightwall-real (make_lightwall_place.py); docs/MECHANICS.md "Round 26".
+// lightwall-real (make_lightwall_place.py).
 //
 // rustudio fills the grid from the built-in parts' boxes (MeshParts and
 // unions are left out: their box is no guide to their shape) on a worker

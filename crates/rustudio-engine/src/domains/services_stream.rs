@@ -853,7 +853,7 @@ mod tests {
         idle_server_accepting(answer).0
     }
 
-    /// `idle_server`, plus a receiver that gets () once the connection is
+    /// `idle_server`, plus a receiver that gets once the connection is
     /// accepted.
     fn idle_server_accepting(answer: &'static str) -> ((u16, Receiver<Instant>), Receiver<()>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

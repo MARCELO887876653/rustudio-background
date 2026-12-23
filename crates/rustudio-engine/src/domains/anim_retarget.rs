@@ -1,6 +1,6 @@
 //! Animation retargeting (Workspace.Retargeting). For ordinary R15 the
 //! legacy FK correction and hip translation scale follow Studio 0.744
-//! (checks/retargeting/SPEC.md). Described rigs use the label-based FK
+//! . Described rigs use the label-based FK
 //! pass from Studio 0.750 (checks/retargeting/robust.md).
 //!
 //! Ordinary R15:

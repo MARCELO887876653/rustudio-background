@@ -14,7 +14,7 @@ use rustudio_render::render::LineVertex;
 
 use crate::anim_editor::host::AnimationEditorPlugin;
 use crate::anim_editor::ops as ace_ops;
-use crate::anim_editor::state::{ActiveDialog, EditorMode};
+use crate::anim_editor::state::{ActiveDialog, EditorMode, PlayState};
 use crate::anim_editor::ui_curve_editor::fit_curve_view;
 use crate::bee_animate::extras::{
     add_selected_prop, append_onion_and_path_lines, draw_camera_fx_overlays, draw_motion_path_dots,
@@ -72,9 +72,37 @@ pub struct BeeAnimatePlugin {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) project_file: Option<PathBuf>,
     pub(super) suspended: Option<(u64, Vec<u8>, i32)>,
+    pub(super) last_rig_root: Option<rbx_dom_weak::types::Ref>,
+    pub(super) last_rig_rev: Option<(u64, u64)>,
+    pub(super) last_rig_sig: Vec<(rbx_dom_weak::types::Ref, rbx_dom_weak::types::Ref, rbx_dom_weak::types::Ref, String)>,
 }
 
 impl BeeAnimatePlugin {
+    fn sync_active_rig_structure(&mut self, ctx: &mut NativeHostCtx<'_>) {
+        let Some(rig_ref) = self.inner.state.rig_cache.root_ref else {
+            self.last_rig_root = None;
+            self.last_rig_rev = None;
+            self.last_rig_sig.clear();
+            return;
+        };
+        let rev = (ctx.doc.tree_revision, ctx.doc.revision);
+        let same_rig = self.last_rig_root == Some(rig_ref);
+        if same_rig && self.last_rig_rev == Some(rev) {
+            return;
+        }
+        self.last_rig_root = Some(rig_ref);
+        self.last_rig_rev = Some(rev);
+        let sig: Vec<_> = super::rig_setup::list_rig_motors(ctx.doc, rig_ref)
+            .into_iter()
+            .map(|e| (e.motor_ref, e.part0_ref, e.part1_ref, e.part1_name))
+            .collect();
+        if same_rig && self.last_rig_sig != sig {
+            self.inner.refresh_rig_in_place(ctx.doc, None);
+            self.step_all(ctx.doc, Some(ctx.cam));
+        }
+        self.last_rig_sig = sig;
+    }
+
     pub(crate) fn restore_suspended(&mut self, ctx: &mut NativeHostCtx<'_>) {
         #[cfg(not(target_arch = "wasm32"))]
         if ctx.interactive && !ctx.is_playing {
@@ -261,6 +289,68 @@ impl BeeAnimatePlugin {
             }
         }
     }
+
+    /// Advances playback without rendering the editor drawer (e.g. while Mobile
+    /// Studio's eye toggle hides the HUD for clean animation showcase viewing).
+    /// Returns `true` when playback advanced or remains active and needs another frame.
+    pub(crate) fn advance_headless_playback(
+        &mut self,
+        ctx: &mut NativeHostCtx<'_>,
+        dt: f32,
+    ) -> bool {
+        if ctx.is_playing {
+            return false;
+        }
+        self.inner
+            .state
+            .event_preview
+            .get_or_insert_with(Default::default)
+            .prepare(ctx.doc, false);
+
+        if self.project.overview {
+            let end = self.end_tick();
+            let from = self.inner.state.playback.playhead.clamp(0, end);
+            if let Some(next) = self.step_scene_playback(from, dt) {
+                self.inner.state.playback.playhead = next;
+                self.step_all(ctx.doc, Some(ctx.cam));
+                self.dispatch_previews(ctx);
+                return true;
+            }
+            return false;
+        }
+
+        if self.extras.collapse_mode == CollapseMode::MiniBar {
+            if self.inner.state.animation_data.is_none() {
+                return false;
+            }
+            let stepped = crate::anim_editor::playback::step_playback(&mut self.inner.state, dt);
+            if stepped {
+                self.step_all(ctx.doc, Some(ctx.cam));
+            }
+            self.dispatch_previews(ctx);
+            return stepped
+                || matches!(
+                    self.inner.state.playback.play_state,
+                    PlayState::Play | PlayState::Reverse
+                );
+        }
+
+        if self.inner.state.rig_cache.root_ref.is_none()
+            || self.inner.state.animation_data.is_none()
+        {
+            return false;
+        }
+        let advanced = crate::anim_editor::ui_main::advance_playback(&mut self.inner.state, dt);
+        if advanced {
+            self.step_all(ctx.doc, Some(ctx.cam));
+        }
+        self.dispatch_previews(ctx);
+        advanced
+            || matches!(
+                self.inner.state.playback.play_state,
+                PlayState::Play | PlayState::Reverse
+            )
+    }
 }
 
 impl NativePlugin for BeeAnimatePlugin {
@@ -309,6 +399,7 @@ impl NativePlugin for BeeAnimatePlugin {
         if widget_open && !ctx.is_playing {
             self.restore_suspended(ctx);
             self.sync_actors(ctx);
+            self.sync_active_rig_structure(ctx);
         }
         self.inner.tick(ctx, widget_open);
         if widget_open && !ctx.is_playing {
@@ -412,10 +503,10 @@ impl NativePlugin for BeeAnimatePlugin {
                 .collapsible(false)
                 .open(&mut open)
                 .default_pos(egui::pos2(
-                    (panel_rect.right() - 398.).max(8.),
-                    (panel_rect.top() - 600.).max(8.),
+                    (panel_rect.right() - 364.).max(8.),
+                    (panel_rect.top() - 480.).max(118.),
                 ))
-                .default_size([356., 534.])
+                .default_size([356., 468.])
                 .min_size([309., 185.])
                 .constrain_to(ui.ctx().content_rect().shrink(6.))
                 .show(ui.ctx(), |ui| dock_act = self.inspector(ui, ctx));
@@ -477,10 +568,21 @@ impl NativePlugin for BeeAnimatePlugin {
                     self.scene_ui(ui, ctx);
                 });
             } else {
-                ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
-                    ui.set_clip_rect(main_rect);
-                    self.inner.render_widget(ui, ctx);
-                });
+                let showed_rig_prompt = if self.inner.state.rig_cache.root_ref.is_none() {
+                    ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
+                        ui.set_clip_rect(main_rect);
+                        self.show_start_screen_rig_prompt(ui, ctx)
+                    })
+                    .inner
+                } else {
+                    false
+                };
+                if !showed_rig_prompt {
+                    ui.scope_builder(UiBuilder::new().max_rect(main_rect), |ui| {
+                        ui.set_clip_rect(main_rect);
+                        self.inner.render_widget(ui, ctx);
+                    });
+                }
                 if self.inner.state.animation_data.is_some() {
                     bar_act = ui
                         .scope_builder(UiBuilder::new().max_rect(bar), |ui| {
@@ -632,7 +734,10 @@ impl NativePlugin for BeeAnimatePlugin {
                 Ok(b) => self.project.confirm_load = Some(b),
                 Err(e) => self.project.message = e.to_string(),
             },
-            _ => self.inner.on_file_dialog(tag, path, ctx),
+            _ => {
+                self.project.overview = false;
+                self.inner.on_file_dialog(tag, path, ctx);
+            }
         }
     }
 
@@ -646,6 +751,7 @@ impl NativePlugin for BeeAnimatePlugin {
         if tag == super::project::OPEN {
             self.project.confirm_load = Some(bytes)
         } else {
+            self.project.overview = false;
             self.inner.on_file_dialog_bytes(tag, name, bytes, ctx);
         }
     }

@@ -1,23 +1,15 @@
-//! Studio's scene environment probe: the indoor reflection cube that
-//! DefaultUnifiedTiledFS samples as PrefilteredEnvIndoorTexture and blends
-//! toward PrefilteredEnvBlendTargetTexture by CB0[32].w.
+//! Indoor scene environment probe: captures and filters the indoor reflection
+//! cube and blends between probe slots as the camera moves.
 //!
-//! Every step is ported from the Studio binary (0.744) and checked
-//! against RenderDoc captures of the Laser Tag template
-//! (checks/laser-tag-parity/render/findings.md):
-//!
-//! * Region (Studio tracker, Studio trigger, Studio step,
-//!   Studio ray, Studio filter, Studio commit, Studio
-//!   sight check): 32 rays on a Fibonacci sphere from the camera, one a
-//!   frame, 256 studs; at least 85 % must hit; hits further than 1.5 x IQR
-//!   outside the 25th..75th distance percentiles are dropped; the box of the
-//!   rest and the seed, merged with the current box when that's smaller.
-//! * Capture (Studio faces, Studio FastConvolution): the box
-//!   centre, one 90-degree face a frame, then the convolution of mips 1 and
-//!   2 (one face a frame for mip 1, two for mip 2). Mips 3+ keep the default
-//!   indoor cube both slots start with.
-//! * Blend: CB0[32].w climbs by min(0.05 x turn + 0.05 x
-//!   move, 0.2) + 0.05 x dt a frame; at 1 the slots swap.
+//! * Region: 32 rays on a Fibonacci sphere from the camera, one a frame,
+//!  256 studs; at least 85 % must hit; hits further than 1.5 x IQR outside
+//!  the 25th..75th distance percentiles are dropped; the box of the rest and
+//!  the seed is merged with the current box when smaller.
+//! * Capture: captures one 90-degree face a frame from the box centre, then
+//!  convolves mips 1 and 2 (one face a frame for mip 1, two for mip 2).
+//!  Mips 3+ keep the default indoor cube both slots start with.
+//! * Blend: blend weight climbs by min(0.05 x turn + 0.05 x move, 0.2) +
+//!  0.05 x dt a frame; at 1 the slots swap.
 
 use glam::Vec3;
 
@@ -29,7 +21,7 @@ use rustudio_render::render::env_probe_gpu::{capture_tasks, ProbeFrame, Task};
 pub const RAYS: usize = 32;
 /// FInt Studio: ray length, studs.
 pub const RAY_LENGTH: f32 = 256.0;
-/// FInt Studio: percent of the rays that must hit (Studio = 100).
+/// FInt Studio: percent of the rays that must hit (default 100).
 pub const MIN_HIT_PERCENT: f32 = 85.0;
 /// Studio: distance quantiles; Studio: fence.
 pub const Q_LO: f64 = 0.25;
@@ -139,7 +131,7 @@ impl EnvProbe {
     }
 
     /// One frame. `ray(origin, dir, len)` is the world ray (Studio's raycast
-    /// at Studio): the distance to the first part hit. `revision` is
+    /// ): the distance to the first part hit. `revision` is
     /// the scene's content generation (Studio's world revision).
     pub fn update(
         &mut self,

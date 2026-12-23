@@ -34,9 +34,10 @@ pub struct RunHarness {
     pub from_play: bool,
     pub play_started: Option<Instant>,
     /// Play's simulated seconds since it started, when frames step a fixed dt
-    /// (RUSTUDIO_FIXED_DT): then the harness clock is this one, so a run's shots
-    /// and exit come at the same game time however loaded the machine is.
-    pub play_game_time: Option<f32>,
+    /// (`--fixed-dt` / `RUSTUDIO_FIXED_DT`): then the harness clock is this one,
+    /// kept in `f64` so long fixed-step runs do not accumulate `f32` rounding
+    /// drift across thousands of frames.
+    pub play_game_time: Option<f64>,
     /// Frame times (ms) since Play started, for the fidelity report.
     pub frame_ms: Vec<f32>,
     pub last_frame: Option<Instant>,
@@ -114,11 +115,23 @@ impl RunHarness {
         self.no_ui || self.result.is_some()
     }
 
+    /// Advances `play_game_time` by one fixed-step frame without accumulating
+    /// `f32` rounding drift (uses the exact `f64` `sim_clock` step when active).
+    pub fn advance_play_game_time(&mut self, step: f32, fixed_dt: Option<f32>) {
+        let dt = match (fixed_dt, rustudio_core::sim_clock::dt_f64()) {
+            (Some(f), Some(exact)) if (step - f).abs() <= f32::EPSILON => exact,
+            _ => f64::from(step),
+        };
+        *self.play_game_time.get_or_insert(0.0) += dt;
+    }
+
     /// Seconds on the harness clock (None before Play when --from-play).
     pub fn now(&self) -> Option<f32> {
         if self.from_play {
-            if self.play_started.is_some() && self.play_game_time.is_some() {
-                return self.play_game_time;
+            if self.play_started.is_some() {
+                if let Some(t) = self.play_game_time {
+                    return Some(t as f32);
+                }
             }
             self.play_started.map(|t| rustudio_core::sim_clock::since(t).as_secs_f32())
         } else {
@@ -405,6 +418,13 @@ impl RunHarness {
             path
         };
         if due && !self.screenshot_requested {
+            if game.frame_no <= 1
+                && !game.gui.world_batches.is_empty()
+                && ctx.fonts(|fonts| fonts.font_atlas_has_dirty())
+            {
+                ctx.request_repaint();
+                return None;
+            }
             self.screenshot_requested = true;
             game.write_asset_report();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -633,8 +653,12 @@ pub enum HarnessAction {
     Text(String),
     /// Shift held down or let go.
     Shift(bool),
-    /// The right mouse button over the 3D view's centre, down or up.
-    RightButton(bool),
+    /// The right mouse button over the 3D view's centre (or at view position
+    /// X,Y), down or up.
+    RightButton(Option<(f32, f32)>, bool),
+    /// Hover the 3D view's centre before a right-button press so egui marks
+    /// the viewport hovered ahead of the press frame.
+    PointerCenter,
     /// Raw mouse motion (pixels), as a grabbed cursor reports it.
     MouseMotion(f32, f32),
     /// The cursor at a view position (`--ldrag`), and the left button there
@@ -865,26 +889,42 @@ impl HarnessAction {
         let (at, hold) = s.split_once(':')?;
         let (at, hold): (f32, f32) = (at.trim().parse().ok()?, hold.trim().parse().ok()?);
         Some(vec![
-            (at, HarnessAction::RightButton(true)),
-            (at + hold, HarnessAction::RightButton(false)),
+            ((at - 0.05).max(0.0), HarnessAction::PointerCenter),
+            (at, HarnessAction::RightButton(None, true)),
+            (at + hold, HarnessAction::RightButton(None, false)),
         ])
     }
 
-    /// `--rdrag DX,DY@S`: right-drag over the view: press at S, move DX,DY
+    /// `--rdrag DX,DY@S` or `--rdrag DX,DY@S:X,Y`: right-drag over the view
+    /// (centre, or view position X,Y): pre-hover, press at S, move DX,DY
     /// pixels in 10 steps over 0.5 s, let go at S + 0.6.
     pub fn parse_rdrag(s: &str) -> Option<Vec<(f32, HarnessAction)>> {
-        let (what, at) = s.split_once('@')?;
-        let at: f32 = at.trim().parse().ok()?;
+        let (what, when) = s.split_once('@')?;
+        let (at_s, pos) = match when.split_once(':') {
+            Some((at_s, xy)) => {
+                let (px, py) = xy.split_once(',')?;
+                (at_s, Some((px.trim().parse().ok()?, py.trim().parse().ok()?)))
+            }
+            None => (when, None),
+        };
+        let at: f32 = at_s.trim().parse().ok()?;
         let (x, y) = what.split_once(',')?;
         let (dx, dy): (f32, f32) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
-        let mut v = vec![(at, HarnessAction::RightButton(true))];
+        let hover = match pos {
+            Some((px, py)) => HarnessAction::PointerAt(px, py),
+            None => HarnessAction::PointerCenter,
+        };
+        let mut v = vec![
+            ((at - 0.05).max(0.0), hover),
+            (at, HarnessAction::RightButton(pos, true)),
+        ];
         for k in 1..=10 {
             v.push((
                 at + 0.05 * k as f32,
                 HarnessAction::MouseMotion(dx / 10.0, dy / 10.0),
             ));
         }
-        v.push((at + 0.6, HarnessAction::RightButton(false)));
+        v.push((at + 0.6, HarnessAction::RightButton(pos, false)));
         Some(v)
     }
 }
@@ -1052,8 +1092,12 @@ impl HarnessInput {
                     self.mods = m;
                     raw.events.push(egui::Event::ModifiersChanged(m));
                 }
-                HarnessAction::RightButton(pressed) => {
-                    let p = if locked { held_at } else { vp.center() };
+                HarnessAction::RightButton(pos, pressed) => {
+                    let p = if locked {
+                        held_at
+                    } else {
+                        pos.map_or(vp.center(), |(x, y)| vp.min + egui::vec2(x, y) * view_scale)
+                    };
                     if !locked {
                         raw.events.push(egui::Event::PointerMoved(p));
                     }
@@ -1063,6 +1107,11 @@ impl HarnessInput {
                         pressed,
                         modifiers: egui::Modifiers::NONE,
                     });
+                }
+                HarnessAction::PointerCenter => {
+                    if !locked {
+                        raw.events.push(egui::Event::PointerMoved(vp.center()));
+                    }
                 }
                 HarnessAction::PointerAt(x, y) => {
                     if !locked {
@@ -1296,5 +1345,74 @@ mod tests {
         assert_eq!(resolve_show_core_gui(None, Some("0"), false), (false, true));
         assert_eq!(resolve_show_core_gui(None, Some("false"), false), (false, true));
         assert_eq!(resolve_show_core_gui(Some(false), Some("1"), false), (false, true));
+    }
+
+    #[test]
+    fn rdrag_and_rhold_prehover_and_support_optional_position() {
+        let drag = HarnessAction::parse_rdrag("120,-40@5.0").expect("rdrag");
+        assert_eq!(drag.len(), 13);
+        assert!(drag[0].0 < 5.0);
+        assert!(matches!(drag[0].1, HarnessAction::PointerCenter));
+        assert!(matches!(drag[1], (t, HarnessAction::RightButton(None, true)) if (t - 5.0).abs() < 1e-6));
+        assert!(matches!(drag[12], (t, HarnessAction::RightButton(None, false)) if (t - 5.6).abs() < 1e-6));
+
+        let drag_at = HarnessAction::parse_rdrag("120,-40@5.0:300,250").expect("rdrag with xy");
+        assert_eq!(drag_at.len(), 13);
+        assert!(matches!(drag_at[0].1, HarnessAction::PointerAt(x, y) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+        assert!(matches!(drag_at[1].1, HarnessAction::RightButton(Some((x, y)), true) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+        assert!(matches!(drag_at[12].1, HarnessAction::RightButton(Some((x, y)), false) if (x - 300.0).abs() < 1e-6 && (y - 250.0).abs() < 1e-6));
+
+        let hold = HarnessAction::parse_rhold("2.0:0.5").expect("rhold");
+        assert_eq!(hold.len(), 3);
+        assert!(hold[0].0 < 2.0);
+        assert!(matches!(hold[0].1, HarnessAction::PointerCenter));
+        assert!(matches!(hold[1].1, HarnessAction::RightButton(None, true)));
+        assert!(matches!(hold[2].1, HarnessAction::RightButton(None, false)));
+    }
+
+    #[test]
+    fn play_game_time_accumulates_without_f32_drift() {
+        let mut h = super::RunHarness {
+            input: super::HarnessInput::default(),
+            shot_after: None,
+            log_out: None,
+            started: rustudio_core::time::Instant::now(),
+            screenshot: None,
+            screenshot_requested: false,
+            start_play: false,
+            bench: None,
+            profile: None,
+            camera: None,
+            shots: Vec::new(),
+            shot_next: 0,
+            shot_lines: Vec::new(),
+            from_play: true,
+            play_started: Some(rustudio_core::sim_clock::now()),
+            play_game_time: None,
+            frame_ms: Vec::new(),
+            last_frame: None,
+            no_ui: true,
+            no_render: true,
+            show_core_gui: false,
+            show_core_gui_explicit: true,
+            end_after: None,
+            fail_on_error: false,
+            result: None,
+            end_value: None,
+            run_frames: Vec::new(),
+            run_last: None,
+            run_playing: true,
+            finished: false,
+            held: 0.0,
+        };
+        let step = 1.0f32 / 120.0;
+        for _ in 0..4800 {
+            h.advance_play_game_time(step, Some(step));
+        }
+        // In f32, 4800 additions of (1.0f32 / 120.0) drift by +1.21 ms (40.00121);
+        // f64 keeps the error under 5 µs (and exact with sim_clock::dt_f64()).
+        let t = h.play_game_time.unwrap();
+        assert!((t - 40.0).abs() < 1e-5, "unexpected drift: {t}");
+        assert!((h.now().unwrap() - 40.0).abs() < 1e-4, "unexpected now(): {:?}", h.now());
     }
 }

@@ -15,7 +15,7 @@ pub enum Level {
     Info,
     Warn,
     Error,
-    /// Studio's `RBX::MESSAGE_SYSTEM` (purple, bold): save / publish / system notices.
+    /// Studio's `MessageSystem` (purple, bold): save / publish / system notices.
     System,
 }
 
@@ -27,7 +27,7 @@ pub struct LogLine {
 
 /// `RUSTUDIO_LOG_TEE=FILE`: every Output line is also appended to FILE as it
 /// is logged (the Output keeps only its newest lines; per-frame traces such
-/// as checks/humanoid-physics/feel need them all).
+/// as need them all).
 pub fn tee_log(text: &str) {
     use std::io::Write;
     static TEE: OnceLock<Option<Mutex<std::io::BufWriter<std::fs::File>>>> = OnceLock::new();

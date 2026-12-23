@@ -115,6 +115,8 @@ pub struct Opt {
 
 pub const SOLVERS: &[(&str, &str)] = &[("studio", "Studio solver (default)"), ("rapier", "Legacy (rapier)")];
 
+const CURSOR_STYLES: &[(&str, &str)] = &[("beam", "Beam"), ("block", "Block"), ("underline", "Underline")];
+
 /// Screen orientation / rotation lock choices for mobile devices.
 pub const ROTATION_LOCK_MODES: &[(&str, &str)] = &[
     ("auto", "Off (Auto)"),
@@ -333,8 +335,8 @@ pub const OPTS: &[Opt] = &[
     Opt { key: "shadows", cat: "Performance", label: "Shadow quality", desc: "Reduced draws smaller sun shadow tiles. Off also disables local light shadows.", env: "RUSTUDIO_PERF_SHADOWS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "grass", cat: "Performance", label: "Grass detail", desc: "Reduced grows fewer blades over a shorter distance.", env: "RUSTUDIO_PERF_GRASS", kind: OptKind::Choice(&[("full", "Full"), ("reduced", "Reduced"), ("off", "Off")]) },
     Opt { key: "bloom", cat: "Performance", label: "Glow effects", desc: "Controls the bloom glow around bright surfaces.", env: "RUSTUDIO_PERF_BLOOM", kind: OptKind::Choice(&[("on", "On"), ("off", "Off")]) },
-    Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
-    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate when Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
+    Opt { key: "fps", cat: "Performance", label: "Editor frame limit", desc: "Limits scheduled editor and playtest redraws. Display refresh matches your monitor; Unlimited runs uncapped with Low latency presentation. Input and window changes can redraw immediately.", env: "RUSTUDIO_PERF_FPS", kind: OptKind::Choice(FPS_PRESETS) },
+    Opt { key: "present", cat: "Performance", label: "Presentation", desc: "Low latency shows each finished frame at the next screen refresh without waiting for one, like Studio, and paces redraws to the frame limit (the screen's refresh rate on Display refresh, or uncapped on Unlimited). Wait for vsync blocks each frame on the refresh. Applies after a restart.", env: "RUSTUDIO_PERF_PRESENT", kind: OptKind::Choice(&[("mailbox", "Low latency"), ("fifo", "Wait for vsync")]) },
     Opt { key: "idle", cat: "Performance", label: "Idle grass animation", desc: "Pauses grass animation redraws while the editor is idle.", env: "RUSTUDIO_PERF_IDLE", kind: OptKind::Choice(&[("animate", "Animate"), ("pause", "Pause when idle")]) },
     Opt { key: "background", cat: "Performance", label: "Hidden window", desc: "Keeps a running playtest and Team Create going while the window is on another workspace or minimized, without drawing (as Studio does behind other windows). Pause freezes them until the window shows again.", env: "RUSTUDIO_PERF_BACKGROUND", kind: OptKind::Choice(&[("run", "Keep running"), ("pause", "Pause")]) },
     Opt {
@@ -525,6 +527,14 @@ pub const OPTS: &[Opt] = &[
         kind: OptKind::Bool,
     },
     Opt {
+        key: "team_create_read_only",
+        cat: "Team Create",
+        label: "Read-only safe mode",
+        desc: "Joins Team Create sessions without sending any edits, script commits, comments, or cloud saves to the server. Local edits stay in this window and Ctrl+S saves a local file. Applies on the next Team Create join.",
+        env: "RUSTUDIO_TEAM_CREATE_READ_ONLY",
+        kind: OptKind::Bool,
+    },
+    Opt {
         key: "core_scripts",
         cat: "Play",
         label: "Roblox's CoreScripts",
@@ -603,6 +613,30 @@ pub const OPTS: &[Opt] = &[
         desc: "Use rustudio's native 2D GUI gizmos or Roblox's built-in UIEditor plugin. Applies when opening a place or restarting.",
         env: "RUSTUDIO_BUILTIN_UI_EDITOR",
         kind: OptKind::Choice(TOOL_IMPLS),
+    },
+    Opt {
+        key: "script_cursor",
+        cat: "Script Editor",
+        label: "Cursor style",
+        desc: "Cursor for regular editing without Vim Mode.",
+        env: "RUSTUDIO_SCRIPT_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
+    },
+    Opt {
+        key: "vim_cursor",
+        cat: "Script Editor",
+        label: "Vim cursor style",
+        desc: "Cursor for Normal and Visual modes when the Vim Mode addon is enabled.",
+        env: "RUSTUDIO_VIM_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
+    },
+    Opt {
+        key: "vim_insert_cursor",
+        cat: "Script Editor",
+        label: "Vim Insert cursor style",
+        desc: "Cursor while typing in Vim Insert mode.",
+        env: "RUSTUDIO_VIM_INSERT_CURSOR",
+        kind: OptKind::Choice(CURSOR_STYLES),
     },
     Opt {
         key: "addon_ui_theme",
@@ -720,7 +754,7 @@ pub fn init(persist: bool) {
     {
     let file = file_for(
         persist,
-        std::env::var_os("RUSTUDIO_DETERMINISTIC").is_some(),
+        crate::deterministic(),
         std::env::var_os("RUSTUDIO_SETTINGS_FILE").map(PathBuf::from),
     );
     let Some(f) = file else { return };
@@ -1048,6 +1082,22 @@ pub fn project_any_path() -> bool {
     }
 }
 
+/// Join Team Create sessions in Read-Only (Safe) mode by default:
+/// `RUSTUDIO_TEAM_CREATE_READ_ONLY=1` when set, then saved, then off.
+pub fn resolve_team_create_read_only(env: Option<&str>, saved: Option<&Value>) -> bool {
+    match env {
+        Some(v) => v == "1",
+        None => saved.and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+pub fn team_create_read_only() -> bool {
+    resolve_team_create_read_only(
+        env("RUSTUDIO_TEAM_CREATE_READ_ONLY").as_deref(),
+        saved("team_create_read_only").as_ref(),
+    )
+}
+
 pub fn live_data_now() -> bool {
     resolve_live_data(env("RUSTUDIO_LIVE_DATA").as_deref(), saved("live_data").as_ref())
 }
@@ -1245,6 +1295,8 @@ pub fn client_link() -> bool {
 /// importing src/studio_settings.rs. The studio crate installs the reader at
 /// start-up (`studio_settings::init`); with none installed, `or` stands.
 static STUDIO_FLAG: std::sync::OnceLock<fn(&str, &str) -> Option<bool>> = std::sync::OnceLock::new();
+static STUDIO_ENUM: std::sync::OnceLock<fn(&str, &str) -> Option<u32>> = std::sync::OnceLock::new();
+static STUDIO_NUM: std::sync::OnceLock<fn(&str, &str) -> Option<f64>> = std::sync::OnceLock::new();
 
 pub fn studio_flag(class: &str, prop: &str, or: bool) -> bool {
     match STUDIO_FLAG.get().and_then(|read| read(class, prop)) {
@@ -1257,6 +1309,31 @@ pub fn studio_flag(class: &str, prop: &str, or: bool) -> bool {
 pub fn install_studio_flag(read: fn(&str, &str) -> Option<bool>) {
     let _ = STUDIO_FLAG.set(read);
 }
+
+pub fn studio_enum(class: &str, prop: &str, or: u32) -> u32 {
+    match STUDIO_ENUM.get().and_then(|read| read(class, prop)) {
+        Some(v) => v,
+        None => or,
+    }
+}
+
+/// Installs `studio_enum`'s reader, once (studio_settings::init).
+pub fn install_studio_enum(read: fn(&str, &str) -> Option<u32>) {
+    let _ = STUDIO_ENUM.set(read);
+}
+
+pub fn studio_num(class: &str, prop: &str, or: f64) -> f64 {
+    match STUDIO_NUM.get().and_then(|read| read(class, prop)) {
+        Some(n) if n.is_finite() => n,
+        _ => or,
+    }
+}
+
+/// Installs `studio_num`'s reader, once (studio_settings::init).
+pub fn install_studio_num(read: fn(&str, &str) -> Option<f64>) {
+    let _ = STUDIO_NUM.set(read);
+}
+
 
 /// Play start, before the physics is built: re-reads the options the
 /// physics keeps for a whole session. Returns the solver.
@@ -1335,6 +1412,7 @@ pub fn weak_gpu() -> bool {
 /// A Performance/Interface Choice row's default when nothing is saved or set.
 fn choice_default(key: &str) -> Option<&'static str> {
     match key {
+        "vim_cursor" => return Some("block"),
         "rotation_lock" => return Some("auto"),
         "virtual_mouse_sensitivity" | "virtual_mouse_scroll_speed" => return Some("1.0x"),
         _ => {}
@@ -1360,7 +1438,11 @@ fn choice_default(key: &str) -> Option<&'static str> {
             _ => None,
         };
     }
-    (key == "quality" && weak_gpu()).then_some("automatic")
+    // Studio's frame-rate manager is on by default (RenderSettings.EnableFRM,
+    // "Defaults to true"), so its editor viewport lowers quality to hold the
+    // frame rate; manual full quality held a large place near 17 fps on an
+    // integrated GPU.
+    (key == "quality").then_some("automatic")
 }
 
 pub fn performance_choice(key: &str) -> usize {
@@ -1383,6 +1465,7 @@ pub fn performance_value(key: &str) -> &'static str {
 pub fn shown(o: &Opt) -> Shown {
     match o.key {
         key if o.cat == "Performance" => Shown::Choice(performance_choice(key)),
+        "script_cursor" | "vim_cursor" | "vim_insert_cursor" => Shown::Choice(performance_choice(o.key)),
         "camera_sensitivity" => Shown::Float(camera_sensitivity()),
         "play_mouse_sensitivity" => Shown::Float(play_mouse_sensitivity()),
         "camera_invert_y" => Shown::Bool(camera_invert_y()),
@@ -1401,6 +1484,7 @@ pub fn shown(o: &Opt) -> Shown {
         "spin_guard" => Shown::Bool(spin_guard_now()),
         "client_link" => Shown::Bool(client_link_now()),
         "live_data" => Shown::Bool(live_data_now()),
+        "team_create_read_only" => Shown::Bool(team_create_read_only()),
         "core_scripts" => Shown::Bool(core_scripts()),
         "builtin_plugins" => Shown::Bool(builtin_plugins()),
         "builtin_toolbox" => Shown::Choice(usize::from(builtin_tool_impl(BuiltinTool::Toolbox) == ToolImpl::Roblox)),
@@ -1457,6 +1541,7 @@ pub fn bool_default(key: &str) -> bool {
             | "explorer_increment_names"
             | "virtual_mouse"
             | "virtual_mouse_natural_scroll"
+            | "team_create_read_only"
     )
 }
 
@@ -1772,8 +1857,9 @@ pub fn set_virtual_mouse_layout(layout: &VirtualMouseLayout) {
     set_virtual_mouse_layout_for(mobile_ui(), layout);
 }
 
-/// The Editor frame limit's presets (any other whole number can be typed in).
+/// The Editor frame limit's presets (any other number can be typed in).
 pub const FPS_PRESETS: &[(&str, &str)] = &[
+    ("display", "Display refresh"),
     ("unlimited", "Unlimited"),
     ("30", "30 FPS"),
     ("60", "60 FPS"),
@@ -1786,11 +1872,55 @@ pub const FPS_PRESETS: &[(&str, &str)] = &[
     ("360", "360 FPS"),
 ];
 
-/// The Editor frame limit in frames per second (None: Unlimited). A preset
-/// or a typed number, from RUSTUDIO_PERF_FPS or the saved setting.
+/// Resolved Editor frame limit mode.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FpsLimit {
+    /// Pace redraws to the display's refresh rate (default).
+    Display,
+    /// Do not pace redraws (uncapped on Mailbox / Low latency presentation).
+    Unlimited,
+    /// Explicit redraw cap in frames per second.
+    Cap(f32),
+}
+
+/// The Editor frame limit mode from `RUSTUDIO_PERF_FPS` or the saved setting
+/// (defaults to `FpsLimit::Display`, matching the screen's refresh rate).
+pub fn fps_limit_mode() -> FpsLimit {
+    let Some(v) = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned)) else {
+        return FpsLimit::Display;
+    };
+    parse_fps_limit(&v).unwrap_or(FpsLimit::Display)
+}
+
+/// The explicit numeric Editor frame limit in frames per second, if set.
 pub fn fps_limit() -> Option<f32> {
-    let v = env("RUSTUDIO_PERF_FPS").or_else(|| saved("fps")?.as_str().map(str::to_owned))?;
-    parse_fps(&v)
+    match fps_limit_mode() {
+        FpsLimit::Cap(f) => Some(f),
+        FpsLimit::Display | FpsLimit::Unlimited => None,
+    }
+}
+
+/// Parses a frame limit string: `""` / `"display"` / `"auto"` / `"refresh"` →
+/// `Display`, `"unlimited"` / `"uncapped"` / `"off"` / `"0"` → `Unlimited`,
+/// `"144"` / `"97.5 fps"` → `Cap(f)`, invalid text → `None`.
+pub fn parse_fps_limit(v: &str) -> Option<FpsLimit> {
+    let t = v.trim();
+    if t.is_empty()
+        || t.eq_ignore_ascii_case("display")
+        || t.eq_ignore_ascii_case("display refresh")
+        || t.eq_ignore_ascii_case("auto")
+        || t.eq_ignore_ascii_case("refresh")
+    {
+        return Some(FpsLimit::Display);
+    }
+    if t.eq_ignore_ascii_case("unlimited")
+        || t.eq_ignore_ascii_case("uncapped")
+        || t.eq_ignore_ascii_case("off")
+        || t == "0"
+    {
+        return Some(FpsLimit::Unlimited);
+    }
+    parse_fps(t).map(FpsLimit::Cap)
 }
 
 /// "144", "144 FPS", "97.5" → frames per second; "unlimited", 0 or junk → None.
@@ -2376,6 +2506,28 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn script_and_vim_cursors_can_be_changed_and_reset_independently() {
+        assert_eq!(performance_value("script_cursor"), "beam");
+        assert_eq!(performance_value("vim_cursor"), "block");
+        assert_eq!(performance_value("vim_insert_cursor"), "beam");
+
+        set_choice("script_cursor", "underline", "beam");
+        set_choice("vim_cursor", "beam", "beam");
+        assert_eq!(performance_value("script_cursor"), "underline");
+        assert_eq!(performance_value("vim_cursor"), "beam");
+        assert_eq!(saved("vim_cursor"), Some(Value::String("beam".into())));
+
+        set_choice("script_cursor", "beam", "beam");
+        assert_eq!(saved("script_cursor"), None);
+        assert_eq!(performance_value("script_cursor"), "beam");
+        assert_eq!(performance_value("vim_cursor"), "beam");
+
+        set_choice("vim_cursor", "block", "beam");
+        assert_eq!(saved("vim_cursor"), None);
+        assert_eq!(performance_value("vim_cursor"), "block");
+    }
+
+    #[test]
     fn frame_limit_takes_presets_and_typed_numbers() {
         assert_eq!(parse_fps("unlimited"), None);
         assert_eq!(parse_fps("144"), Some(144.0));
@@ -2384,6 +2536,18 @@ mod tests {
         assert_eq!(parse_fps("-5"), None);
         assert_eq!(parse_fps("5000"), Some(1000.0));
         assert_eq!(parse_fps("abc"), None);
+
+        assert_eq!(parse_fps_limit(""), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("display"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("Display refresh"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("auto"), Some(FpsLimit::Display));
+        assert_eq!(parse_fps_limit("unlimited"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("Unlimited"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("0"), Some(FpsLimit::Unlimited));
+        assert_eq!(parse_fps_limit("144"), Some(FpsLimit::Cap(144.0)));
+        assert_eq!(parse_fps_limit(" 97.5 fps"), Some(FpsLimit::Cap(97.5)));
+        assert_eq!(parse_fps_limit("-5"), None);
+        assert_eq!(parse_fps_limit("abc"), None);
     }
 
     #[test]
@@ -2425,6 +2589,10 @@ mod tests {
         assert!(!resolve_live_data(Some("0"), Some(&json!(true))));
         assert!(!resolve_live_data(Some(""), Some(&json!(true))));
         assert!(resolve_live_data(Some("1"), Some(&json!(false))));
+        assert!(!resolve_team_create_read_only(None, None));
+        assert!(resolve_team_create_read_only(None, Some(&json!(true))));
+        assert!(!resolve_team_create_read_only(Some("0"), Some(&json!(true))));
+        assert!(resolve_team_create_read_only(Some("1"), Some(&json!(false))));
         // CoreScripts: on by default, off with "0" / "false" / "off" or saved false.
         assert!(resolve_core_scripts(None, None));
         assert!(!resolve_core_scripts(None, Some(&json!(false))));

@@ -1,11 +1,11 @@
 #!/bin/sh
 # Builds rustudio.app (and a zip of it) for macOS.
-#
+
 #   tools/macos/bundle.sh                # this Mac's architecture
 #   tools/macos/bundle.sh --universal    # Apple Silicon + Intel in one app
-#
+
 # Output: target/macos/rustudio.app and target/macos/rustudio-<version>-macos-<arch>.zip
-#
+
 # The app is ad-hoc signed, not notarized: the first time, open it with
 # right-click > Open (or System Settings > Privacy & Security > Open Anyway).
 set -eu

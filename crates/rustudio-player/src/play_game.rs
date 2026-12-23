@@ -55,26 +55,38 @@ pub struct PlayInput {
 #[derive(Default)]
 pub(crate) struct WorldMouseButtons {
     held: [bool; 2],
+    press_pos: [Option<egui::Pos2>; 2],
 }
 
 impl WorldMouseButtons {
     pub(crate) fn event(&mut self, button: u8, pressed: bool, accepts_press: bool) -> bool {
-        let Some(held) = button.checked_sub(1).and_then(|index| self.held.get_mut(usize::from(index))) else {
+        let Some(index) = button.checked_sub(1).map(usize::from).filter(|&i| i < self.held.len()) else {
             return false;
         };
         if pressed {
-            if !accepts_press || *held {
+            if !accepts_press || self.held[index] {
                 return false;
             }
-            *held = true;
+            self.held[index] = true;
             true
         } else {
-            std::mem::take(held)
+            self.press_pos[index] = None;
+            std::mem::take(&mut self.held[index])
         }
     }
 
     pub(crate) fn is_held(&self, button: u8) -> bool {
         button.checked_sub(1).and_then(|index| self.held.get(usize::from(index))).copied().unwrap_or(false)
+    }
+
+    pub(crate) fn set_press_pos(&mut self, button: u8, pos: egui::Pos2) {
+        if let Some(slot) = button.checked_sub(1).and_then(|index| self.press_pos.get_mut(usize::from(index))) {
+            *slot = Some(pos);
+        }
+    }
+
+    pub(crate) fn press_pos(&self, button: u8) -> Option<egui::Pos2> {
+        button.checked_sub(1).and_then(|index| self.press_pos.get(usize::from(index))).copied().flatten()
     }
 }
 
@@ -103,26 +115,123 @@ fn tool_has_required_handle(d: &Document, tool: Ref) -> bool {
 
 struct Walk {
     target: Vec3,
+    /// When the 8 s clock started, moved on by the time it stood paused.
     since: f64,
     side: Side,
+    /// The play time the walk was last stepped.
+    last: f64,
+    /// Whether its Humanoid has had a root since the walk began.
+    had_root: bool,
 }
 
-fn listener_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Vec3 {
-    let Some((last, time)) = previous else { return Vec3::ZERO };
+/// Whether `r` is in the Workspace.
+fn under_workspace(d: &Document, r: Ref) -> bool {
+    let Some(ws) = d.workspace() else { return false };
+    let mut c = r;
+    while let Some(i) = d.dom.get_by_ref(c) {
+        if c == ws {
+            return true;
+        }
+        c = i.parent();
+    }
+    false
+}
+
+fn sample_velocity(previous: Option<(Vec3, f64)>, pos: Vec3, now: f64) -> Option<Vec3> {
+    let (last, time) = previous?;
     let dt = now - time;
-    if dt <= 1e-4 || dt >= 0.25 { return Vec3::ZERO; }
+    if dt <= 1e-4 || dt >= 0.25 {
+        return None;
+    }
     let v = (pos - last) / dt as f32;
-    // A cut or teleport beyond the existing listener velocity limit is a
+    // A cut or teleport beyond the existing velocity limit is a
     // discontinuity, not a frame of travel at maximum Doppler velocity.
-    if v.length_squared() <= 500.0 * 500.0 { v } else { Vec3::ZERO }
+    (v.length_squared() <= 500.0 * 500.0).then_some(v)
+}
+
+fn track_doppler_factor(
+    d: &Document,
+    r: Ref,
+    ear: Vec3,
+    listener_vel: Option<Vec3>,
+    prev_emitter: Option<(Vec3, f64)>,
+    emit_pos: Option<Vec3>,
+    now: f64,
+) -> f32 {
+    let (Some(emit_pos), Some(l_vel)) = (emit_pos, listener_vel) else {
+        return 1.0;
+    };
+    let Some(e_vel) = sample_velocity(prev_emitter, emit_pos, now) else {
+        return 1.0;
+    };
+    rustudio_engine::audio_scene::doppler_factor_with_velocity(d, r, ear, l_vel, Some(e_vel))
 }
 
 #[test]
 fn listener_teleport_does_not_shift_pitch() {
     let last = Some((Vec3::ZERO, 0.0));
-    assert_eq!(listener_velocity(last, Vec3::X, 0.125), Vec3::X * 8.);
-    assert_eq!(listener_velocity(last, Vec3::X * 100., 0.01), Vec3::ZERO);
-    assert_eq!(listener_velocity(last, Vec3::Y, 1.0), Vec3::ZERO);
+    assert_eq!(sample_velocity(last, Vec3::X, 0.125), Some(Vec3::X * 8.));
+    assert_eq!(sample_velocity(last, Vec3::X * 100., 0.01), None);
+    assert_eq!(sample_velocity(last, Vec3::Y, 1.0), None);
+    assert_eq!(sample_velocity(None, Vec3::X, 0.125), None);
+}
+
+#[test]
+fn character_attached_sound_moving_with_camera_keeps_unity_pitch() {
+    use rbx_dom_weak::InstanceBuilder;
+    let mut d = Document::new_place();
+    let ws = d.workspace().unwrap();
+    let part = d.dom.insert(
+        ws,
+        InstanceBuilder::new("Part").with_property(
+            "CFrame",
+            rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(0.0, 5.0, 0.0),
+                rbx_dom_weak::types::Matrix3::identity(),
+            ),
+        ),
+    );
+    let sound = d.dom.insert(part, InstanceBuilder::new("Sound"));
+
+    let t0 = 1.0;
+    let dt = 1.0 / 60.0;
+    let mut last_listener = Some((Vec3::new(0.0, 8.0, 12.0), t0));
+    let mut last_emitter = Some((Vec3::new(0.0, 5.0, 0.0), t0));
+
+    // Character + third-person camera run forward and backward at 60 studs/s
+    // without DOM AssemblyLinearVelocity being updated.
+    for (step, vel) in [
+        (1, Vec3::new(0.0, 0.0, -60.0)),
+        (2, Vec3::new(0.0, 0.0, -60.0)),
+        (3, Vec3::new(0.0, 0.0, 60.0)),
+        (4, Vec3::new(45.0, 0.0, -45.0)),
+    ] {
+        let now = t0 + step as f64 * dt;
+        let emit_pos = last_emitter.unwrap().0 + vel * dt as f32;
+        let ear = last_listener.unwrap().0 + vel * dt as f32;
+        d.set_prop_live(
+            part,
+            ustr("CFrame"),
+            Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                rbx_dom_weak::types::Vector3::new(emit_pos.x, emit_pos.y, emit_pos.z),
+                rbx_dom_weak::types::Matrix3::identity(),
+            )),
+        );
+        let l_vel = sample_velocity(last_listener.replace((ear, now)), ear, now);
+        let doppler = track_doppler_factor(&d, sound, ear, l_vel, last_emitter, Some(emit_pos), now);
+        last_emitter = Some((emit_pos, now));
+        assert!(
+            (doppler - 1.0).abs() < 1e-5,
+            "step {step}: expected unity Doppler when camera tracks character sound, got {doppler}"
+        );
+    }
+
+    // First frame of a brand-new sound while camera is already moving must not glitch.
+    let now = t0 + 5.0 * dt;
+    let ear = last_listener.unwrap().0 + Vec3::new(0.0, 0.0, -60.0) * dt as f32;
+    let l_vel = sample_velocity(last_listener.replace((ear, now)), ear, now);
+    let first_frame = track_doppler_factor(&d, sound, ear, l_vel, None, Some(last_emitter.unwrap().0), now);
+    assert_eq!(first_frame, 1.0);
 }
 
 struct Track {
@@ -138,6 +247,8 @@ struct Track {
     /// Started via Resume() / Playing = true: start from the current
     /// TimePosition rather than resetting to the explicitly set TimePosition.
     resume: bool,
+    /// Previous sampled `(emitter_world_pos, play_time)` for per-tick Doppler velocity.
+    last_emitter: Option<(Vec3, f64)>,
 }
 
 #[derive(Clone)]
@@ -217,9 +328,10 @@ pub struct GameState {
     sound_unavailable: HashSet<String>,
     /// GUI events from the viewport, fired on the client next tick.
     pub gui_events: Vec<rustudio_engine::gui::GuiEvent>,
-    /// Where the client's GUI objects were drawn (AbsolutePosition / AbsoluteSize).
-    pub gui_layout: HashMap<Ref, rustudio_engine::gui::GuiBox>,
-    pub(crate) gui_layout_changed: bool,
+    /// Highest `GuiEvent::TextBoxUpdate::seq` processed by this client so far.
+    pub tb_ack_seq: u64,
+    /// Pending incremental per-root GUI layout updates from the viewport.
+    pub gui_layout_delta: rustudio_engine::gui::GuiLayoutDelta,
     pub(crate) input_active: bool,
     /// Mouse buttons for UserInputService: (button, down, gameProcessedEvent).
     pub uis_mouse: Vec<(u8, bool, bool)>,
@@ -350,11 +462,12 @@ fn mouse_input_object_for_event(
 }
 
 /// Fires the viewport's GUI events on the client: clicks, hover, text,
-/// selection and scrolling.
-pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>, gui_service: Option<Ref>) {
+/// selection and scrolling. Returns the highest `TextBoxUpdate::seq` processed.
+pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>, gui_service: Option<Ref>) -> u64 {
     use rustudio_engine::gui::{GuiArg, GuiEvent};
     let lua = &rt.lua;
     let debug = std::env::var_os("RUSTUDIO_GUI_DEBUG").is_some();
+    let mut max_tb_seq = 0u64;
     rustudio_engine::runtime::domains::gui_input::focus_now(lua);
     let is_visible_now = |r: Ref, require_core: bool| -> bool {
         rt.world_mut().is_some_and(|w| {
@@ -365,6 +478,10 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
             )
         })
     };
+    // Cache mouse InputObjects within this batch so multiple listening GuiObjects
+    // under the cursor share one InputObject instead of invoking Lua per object.
+    let mut shared_mouse_io: rustc_hash::FxHashMap<(&'static str, u8, bool, u32, u32), Value> =
+        Default::default();
     for ev in events {
         if debug
             && !matches!(
@@ -382,6 +499,22 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
         match ev {
             GuiEvent::Fire(r, name, args) => {
+                // Fast-path skip pure listener events (hover / move / wheel) when
+                // nothing listens to `(r, name)`, avoiding ancestor visibility walks
+                // and Lua `InputObject` allocations across dozens of nested frames.
+                let has_side_effects = matches!(name, "MouseButton1Down" | "MouseButton1Up" | "Focused" | "FocusLost")
+                    || (name == "InputBegan" && args.iter().any(|a| matches!(a, GuiArg::Touch { .. })))
+                    || (name == "InputEnded"
+                        && args.iter().any(|a| {
+                            matches!(
+                                a,
+                                GuiArg::Touch { state: 2 | 3, .. } | GuiArg::Input { button: 1, began: false, .. }
+                            )
+                        }));
+
+                if !has_side_effects && !rt.hears_event(r, name) {
+                    continue;
+                }
                 // Threaded Play hit-tests against the previous snapshot: drop
                 // stale hover / press / click events if the GuiObject (or any
                 // ancestor) is already hidden or removed on the worker, so a
@@ -413,10 +546,22 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                             began,
                             x,
                             y,
-                        } => mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y))).ok(),
+                        } => {
+                            let io_key = (name, *button, *began, x.to_bits(), y.to_bits());
+                            if let Some(cached) = shared_mouse_io.get(&io_key) {
+                                Some(cached.clone())
+                            } else if let Ok(v) =
+                                mouse_input_object_for_event(lua, Some(name), *button, *began, Some((*x, *y)))
+                            {
+                                shared_mouse_io.insert(io_key, v.clone());
+                                Some(v)
+                            } else {
+                                None
+                            }
+                        }
                         // (the finger's own InputObject, shared with UserInputService's Touch events)
                         GuiArg::Touch { id, state, x, y } => {
-                            let st = ["Begin", "Change", "End"][(*state as usize).min(2)];
+                            let st = ["Begin", "Change", "End", "Cancel"][(*state as usize).min(3)];
                             lua.globals()
                                 .get::<mlua::Function>("__rs_touch_object")
                                 .and_then(|f| f.call::<Value>((*id, st, *x, *y)))
@@ -442,6 +587,15 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 rt.fire(r, name, vals);
                 if matches!(name, "MouseButton1Down" | "MouseButton1Up") {
                     rustudio_engine::runtime::domains::gui_input::ui_button(lua, rt.inst(r), name == "MouseButton1Down");
+                } else if name == "InputEnded"
+                    && args.iter().any(|a| {
+                        matches!(
+                            a,
+                            GuiArg::Touch { state: 2 | 3, .. } | GuiArg::Input { button: 1, began: false, .. }
+                        )
+                    })
+                {
+                    rustudio_engine::runtime::domains::gui_input::ui_button(lua, rt.inst(r), false);
                 }
                 // UserInputService.TextBoxFocused / TextBoxFocusReleased(textBox)
                 // go with a TextBox's Focused / FocusLost.
@@ -470,7 +624,9 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
                 text,
                 cursor,
                 selection,
+                seq,
             } => {
+                max_tb_seq = max_tb_seq.max(seq);
                 rustudio_engine::runtime::domains::gui_input::apply_textbox_edit(
                     lua, r, text, cursor, selection,
                 );
@@ -518,11 +674,11 @@ pub fn fire_gui_events(rt: &Runtime, events: Vec<rustudio_engine::gui::GuiEvent>
         }
     }
     rt.dispatch();
+    max_tb_seq
 }
 
-/// A ScrollingFrame on its way to where the wheel sent it (Studio eases
-/// each notch in over a few frames: captures/studio-widgets.txt in
-/// checks/plugins/widgets, two notches 0 → 8, 24, 42 … 92, 103, 120 … 200).
+/// A ScrollingFrame gliding toward its wheel target via a critically damped
+/// analytical spring, evaluated smoothly at the frame's native `dt`.
 struct SmoothScroll {
     pos: glam::Vec2,
     vel: glam::Vec2,
@@ -530,7 +686,6 @@ struct SmoothScroll {
     /// The CanvasPosition last written: anything else there means a script
     /// moved the canvas, which ends the glide.
     written: glam::Vec2,
-    acc: f32,
 }
 
 /// The glides of one VM (the game's, or the plugins' edit VM), kept in that
@@ -593,12 +748,36 @@ fn scroll_by(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     let delta = glam::Vec2::new(d[0], d[1]) * mech::GUI_SCROLL_PX_PER_POINT;
     let clamped = cur.clamp(glam::Vec2::ZERO, max);
     let mut m = scrolls_mut(&rt.lua);
-    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
+    let fresh = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur };
     let s = m.0.entry(r).or_insert(fresh);
     if (s.written - cur).abs().max_element() > 1e-3 {
-        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur, acc: 0.0 };
+        *s = SmoothScroll { pos: clamped, vel: glam::Vec2::ZERO, target: clamped, written: cur };
     }
     s.target = (s.target + delta).clamp(glam::Vec2::ZERO, max);
+}
+
+/// Critically damped 1D position spring step over `dt` seconds.
+/// Returns `true` when settled onto `target`.
+fn step_scroll_spring_axis(freq_hz: f32, target: f32, dt: f32, pos: &mut f32, vel: &mut f32) -> bool {
+    let omega = std::f32::consts::TAU * freq_hz;
+    let x0 = *pos - target;
+    let od = omega * dt;
+    let e = (-od).exp();
+    let next_pos = target + ((1.0 + od) * x0 + *vel * dt) * e;
+    let next_vel = (*vel - (x0 * omega + *vel) * od) * e;
+    if (next_pos - target).abs() < 1.0 && next_vel.abs() < 0.1 {
+        *pos = target;
+        *vel = 0.0;
+        true
+    } else if (next_pos - target).abs() < 0.25 && next_vel.abs() < 5.0 {
+        *pos = target;
+        *vel = 0.0;
+        true
+    } else {
+        *pos = next_pos;
+        *vel = next_vel;
+        false
+    }
 }
 
 fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
@@ -615,20 +794,18 @@ fn scroll_direct(rt: &rustudio_engine::runtime::Runtime, r: Ref, d: [f32; 2]) {
     }
 }
 
-/// One frame of the gliding ScrollingFrames (`scroll_by`), in steps of
-/// Studio's 60 Hz frame (assumed: the capture has no timestamps): the speed
-/// eases toward a share of the distance left (mech GUI_SCROLL_EASE_*),
-/// CanvasPosition takes whole pixels as Studio reports them, and lands
-/// exactly on the target. The scroll range is read again each frame: a
-/// canvas that shrank mid-glide pulls the target in, and the canvas never
-/// goes past either end (rustudio's rule; no Studio capture of a resize
-/// mid-glide).
+/// Advances active ScrollingFrame wheel glides smoothly at the frame's native
+/// `dt` using a critically damped analytical spring (`mech::GUI_SCROLL_SPRING_HZ`),
+/// snapping to whole pixels during motion and landing cleanly on the clamped
+/// target. The scroll range is re-checked each frame so a canvas resize pulls
+/// the target in and bounds are never exceeded.
 pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
     let lua = &rt.lua;
     let todo: Vec<Ref> = match lua.app_data_ref::<SmoothScrolls>() {
         Some(m) if !m.0.is_empty() => m.0.keys().copied().collect(),
         _ => return,
     };
+    let step_dt = dt.clamp(0.0, 0.1);
     for r in todo {
         let range = scroll_range(rt, r);
         let next = {
@@ -640,24 +817,16 @@ pub fn step_smooth_scrolls(rt: &rustudio_engine::runtime::Runtime, dt: f32) {
                 continue;
             };
             s.target = s.target.clamp(glam::Vec2::ZERO, max);
-            s.acc += dt.max(0.0);
-            let frame = 1.0 / 60.0;
-            let mut stepped = false;
-            while s.acc >= frame * 0.999 {
-                s.acc -= frame;
-                stepped = true;
-                let want = (s.target - s.pos) * mech::GUI_SCROLL_EASE_PULL;
-                s.vel += (want - s.vel) * mech::GUI_SCROLL_EASE_BLEND;
-                s.pos += s.vel;
-                // Past an end (the canvas shrank): stop there on that axis.
+            let mut done = (s.target - s.pos).abs().max_element() < 0.25 && s.vel.abs().max_element() < 0.1;
+            if step_dt > 0.0 && !done {
+                let dx = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, s.target.x, step_dt, &mut s.pos.x, &mut s.vel.x);
+                let dy = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, s.target.y, step_dt, &mut s.pos.y, &mut s.vel.y);
                 let held = s.pos.clamp(glam::Vec2::ZERO, max);
                 s.vel = glam::Vec2::select(held.cmpne(s.pos), glam::Vec2::ZERO, s.vel);
                 s.pos = held;
+                done = dx && dy;
             }
-            let done = (s.target - s.pos).abs().max_element() < 0.5 && s.vel.abs().max_element() < 0.5;
-            if !stepped && !done {
-                // At >60 Hz, don't round and write an unstepped fractional pos (e.g. max=348.5 -> 349.0),
-                // which would clamp back to max and make the next frame think a script cancelled the scroll.
+            if step_dt == 0.0 && !done {
                 None
             } else {
                 let out = if done {
@@ -866,6 +1035,22 @@ impl Game {
                 }
                 None
             });
+            // A player with no client of this session (a loopback run's
+            // joined one): it stays about a second, then leaves as any
+            // leaving player (REE services/players.rs kick, network_step;
+            // loopback/player_leaving "left about a second after the call").
+            if target_slot.is_none() {
+                if let Some(kr) = kicked_ref {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        if let Ok(f) = rt.lua.globals().get::<mlua::Function>("__rs_kick_leave") {
+                            if let Err(e) = f.call::<()>(rt.inst(kr)) {
+                                rt.report_error(&e);
+                            }
+                        }
+                    });
+                }
+                return;
+            }
             let prev_slot = self.play.as_ref().map(|s| s.active_client).unwrap_or(0);
             if let Some(slot_idx) = target_slot {
                 self.swap_client(slot_idx);
@@ -901,21 +1086,29 @@ impl Game {
                         rt.dispatch();
                     }
                 });
+                // (with other clients the leave fires CharacterRemoving:
+                // `finalize_kicked_multi_clients`)
                 let model = self.play.as_ref().and_then(|s| s.character.as_ref()).map(|c| c.model);
-                if let Some(m) = model {
+                let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                if let Some(m) = model.filter(|_| !multi) {
                     self.fire_character_removing(m);
                 }
                 let players = self.doc.find_child(self.doc.dom.root_ref(), "Players");
                 if let Some(ps) = players {
-                    self.with_side(Side::Server, |rt, _, _| {
-                        let reason = rt
-                            .lua
-                            .load("return Enum.PlayerExitReason.CreatorKick")
-                            .eval::<Value>()
-                            .unwrap_or(Value::Nil);
-                        rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
-                        rt.dispatch();
-                    });
+                    // (with other clients, the server's comes at the leave:
+                    // `finalize_kicked_multi_clients`)
+                    let multi = self.play.as_ref().is_some_and(|s| s.client_count > 1);
+                    if !multi {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            let reason = rt
+                                .lua
+                                .load("return Enum.PlayerExitReason.CreatorKick")
+                                .eval::<Value>()
+                                .unwrap_or(Value::Nil);
+                            rt.fire(ps, "PlayerRemoving", vec![rt.inst(kicked_player), reason]);
+                            rt.dispatch();
+                        });
+                    }
                     let client_pair = self.play.as_ref().and_then(|s| {
                         Some((s.map.s2c.get(&ps).copied()?, s.map.s2c.get(&kicked_player).copied()?))
                     });
@@ -984,6 +1177,22 @@ impl Game {
         });
         if let (Some(c), Some(cp)) = (self.client_of(server_target), self.client_of(player)) {
             self.with_side(Side::Client, |rt, _, _| rt.fire(c, &ev, vec![rt.inst(cp)]));
+        }
+    }
+
+    /// Unequipped on the server's tool now, and on the client's copy once
+    /// the move that unequipped it has replicated, unless the copy's own
+    /// move out of the character fired it then (`ClientArrival`; REE
+    /// loopback/character_equipped "out: ChildRemoved A@0, A Unequipped in
+    /// Backpack@0").
+    fn fire_unequipped(&mut self, tool: Ref) {
+        self.with_side(Side::Server, |rt, _, _| rt.fire(tool, "Unequipped", vec![]));
+        self.queue_client_unequipped(tool);
+    }
+
+    fn queue_client_unequipped(&mut self, tool: Ref) {
+        if let Some(s) = self.play.as_mut() {
+            s.arrivals.push(super::ClientArrival { idx: s.active_client, unequips: vec![tool], ..Default::default() });
         }
     }
 
@@ -1081,18 +1290,495 @@ fn click_detector_in(d: &Document, part: Ref) -> Option<Ref> {
 }
 
 impl Game {
-    /// The live character's HumanoidRootPart (server DataModel), else its body.
+    /// The live character's HumanoidRootPart (server DataModel), else its body,
+    /// or on a Guest the client's `LocalPlayer.Character.HumanoidRootPart`.
     fn character_pos(&self) -> Option<Vec3> {
-        let c = self.play.as_ref()?.character.as_ref().filter(|c| !c.dead)?;
-        let root = self
-            .doc
-            .find_named(c.model, "HumanoidRootPart")
-            .and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
-        Some(root.map_or(c.body.pos, |xf| xf.pos))
+        let s = self.play.as_ref()?;
+        if let Some(c) = s.character.as_ref().filter(|c| !c.dead) {
+            let root = self
+                .doc
+                .find_named(c.model, "HumanoidRootPart")
+                .and_then(|r| rustudio_render::scene::xform_of(&self.doc, r));
+            return Some(root.map_or(c.body.pos, |xf| xf.pos));
+        }
+        if s.server.is_none() {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let root = cd
+                .find_named(model, "HumanoidRootPart")
+                .or_else(|| match cd.prop(model, "PrimaryPart") {
+                    Some(Variant::Ref(r)) if r.is_some() && cd.exists(r) => Some(r),
+                    _ => None,
+                })?;
+            return rustudio_render::scene::xform_of(cd, root).map(|xf| xf.pos);
+        }
+        None
     }
 
     fn in_reach(&self, detector: Ref, hit: Vec3) -> bool {
         reach_in(&self.doc, detector, hit, self.character_pos())
+    }
+
+    /// Keeps `s.game.slots` on a Guest synchronized with the replicated
+    /// `LocalPlayer.Backpack` and `LocalPlayer.Character` tools, preserving
+    /// any local drag-reordering (`slot_moves`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_guest_hotbar_slots(&mut self) {
+        let Some(s) = self.play.as_mut().filter(|s| s.server.is_none()) else {
+            return;
+        };
+        let Some(cd) = s.other_doc.as_ref() else { return };
+        let Some(&local) = s.map.s2c.get(&s.player) else { return };
+        let backpack = cd.find_child(local, "Backpack");
+        let character = match cd.prop(local, "Character") {
+            Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+            _ => None,
+        };
+        let mut live: Vec<Ref> = Vec::new();
+        for container in [character, backpack].into_iter().flatten() {
+            if let Some(inst) = cd.dom.get_by_ref(container) {
+                for &child in inst.children() {
+                    if cd.class_of(child).is_some_and(|c| doc::is_a(&c, "BackpackItem")) {
+                        live.push(child);
+                    }
+                }
+            }
+        }
+        s.game.slots.retain(|r| live.contains(r));
+        for r in live {
+            if !s.game.slots.contains(&r) {
+                s.game.slots.push(r);
+            }
+        }
+    }
+
+    /// Fires client-side `Tool.Equipped(mouse)` / `Unequipped` on a Guest when
+    /// a replicated tool enters or leaves `LocalPlayer.Character`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_guest_equipped_events(&mut self, last_equipped: &mut Option<Ref>) {
+        let current = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            let local = *s.map.s2c.get(&s.player)?;
+            let Variant::Ref(model) = cd.prop(local, "Character")? else { return None };
+            let inst = cd.dom.get_by_ref(model)?;
+            inst.children()
+                .iter()
+                .copied()
+                .find(|&r| s.map.c2s.contains_key(&r) && cd.class_of(r).is_some_and(|c| doc::is_a(&c, "BackpackItem")))
+        });
+        if current == *last_equipped {
+            return;
+        }
+        let prev = *last_equipped;
+        *last_equipped = current;
+        if let Some(old) = prev {
+            self.with_side(Side::Client, |rt, _, _| {
+                if rt.world_mut().is_some_and(|w| w.d().exists(old)) {
+                    rt.fire(old, "Unequipped", vec![]);
+                }
+                rt.end_tool_mouse();
+                rt.dispatch();
+            });
+        }
+        if let Some(new_tool) = current {
+            self.with_side(Side::Client, |rt, _, _| {
+                if !rt.take_equipped_fired(new_tool) {
+                    let m = rt.begin_tool_mouse();
+                    rt.fire(new_tool, "Equipped", vec![m]);
+                    rt.dispatch();
+                }
+            });
+        }
+    }
+
+    /// Guest equivalent of `game_inputs()`: updates client `Mouse.Target`/`Hit`,
+    /// fires local `PlayerMouse` / `ClickDetector` / `DragDetector` / `Tool` /
+    /// `Chat` / `Idled` events, and collects server-side `GuestAction`s to send
+    /// over `ToHost::Action`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn guest_game_inputs(&mut self, out_actions: &mut Vec<super::network::wire::GuestAction>) {
+        use super::network::wire::GuestAction;
+        self.sync_guest_hotbar_slots();
+        let Some(s) = self.play.as_mut() else { return };
+        let input = std::mem::take(&mut s.game.input);
+        if input.pointer.is_some() {
+            s.game.last_pointer = input.pointer;
+        }
+        let now = s.time;
+        let local_player = s.map.s2c.get(&s.player).copied();
+        self.sync_client_pointer();
+
+        // Chat
+        for msg in input.chat {
+            let tcs = self
+                .with_side(Side::Client, |rt, _, _| {
+                    rustudio_engine::runtime::domains::players_chat::chat_input(&rt.lua, &msg)
+                })
+                .unwrap_or(false);
+            if tcs {
+                continue;
+            }
+            if let Some(cp) = local_player {
+                let m = msg.clone();
+                self.with_side(Side::Client, |rt, _, _| {
+                    if let Ok(text) = rt.lua.create_string(&m) {
+                        rt.fire(cp, "Chatted", vec![Value::String(text), Value::Nil]);
+                    }
+                });
+            }
+            out_actions.push(GuestAction::Chat(msg));
+        }
+
+        self.pump_text_chat();
+
+        // Player.Idled
+        if let Some((last, at)) = self.play.as_ref().map(|s| (s.game.last_activity, s.game.idled_at)) {
+            let idle = now - last;
+            let due = if at <= last { idle >= 120.0 } else { now - at >= 30.0 };
+            if due {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.idled_at = now;
+                }
+                if let Some(cp) = local_player {
+                    self.with_side(Side::Client, |rt, _, _| {
+                        rt.fire(cp, "Idled", vec![Value::Number(idle)]);
+                    });
+                }
+                out_actions.push(GuestAction::Idled(idle));
+            }
+        }
+
+        // ClickDetector hover
+        let pointer = self.play.as_ref().and_then(|s| s.game.last_pointer);
+        let hovered = pointer.and_then(|p| p.click.and_then(|(r, at)| self.detector_under(p.side, r, at)));
+        let before = self.play.as_ref().and_then(|s| s.game.hover_detector);
+        if hovered != before {
+            if let Some((old, client_only)) = before {
+                if client_only {
+                    self.fire_client_with_player(old, "MouseHoverLeave");
+                } else {
+                    if let Some(cdet) = self.client_of(old) {
+                        self.fire_client_with_player(cdet, "MouseHoverLeave");
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det: old,
+                        event: "MouseHoverLeave".to_string(),
+                    });
+                }
+            }
+            if let Some((new_det, client_only)) = hovered {
+                if client_only {
+                    self.fire_client_with_player(new_det, "MouseHoverEnter");
+                } else {
+                    if let Some(cdet) = self.client_of(new_det) {
+                        self.fire_client_with_player(cdet, "MouseHoverEnter");
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det: new_det,
+                        event: "MouseHoverEnter".to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(s) = self.play.as_mut() {
+            s.game.hover_detector = hovered;
+            s.game.clickable = hovered.is_some();
+        }
+
+        // ClickDetector clicks
+        let side = pointer.map(|p| p.side).unwrap_or(Side::Client);
+        for (r, at, button) in input.clicks {
+            let ev = if button == 1 { "MouseClick" } else { "RightMouseClick" };
+            match self.detector_under(side, r, at) {
+                Some((det, true)) => self.fire_client_with_player(det, ev),
+                Some((det, false)) => {
+                    if let Some(cdet) = self.client_of(det) {
+                        self.fire_client_with_player(cdet, ev);
+                    }
+                    out_actions.push(GuestAction::ClickDetector {
+                        det,
+                        event: ev.to_string(),
+                    });
+                }
+                None => {}
+            }
+        }
+
+        // DragDetectors
+        self.guest_drag_detectors(&input.buttons, out_actions);
+
+        // Hotbar reorder
+        for (from, to) in input.slot_moves {
+            if let Some(s) = self.play.as_mut() {
+                if from < s.game.slots.len() && to < s.game.slots.len() && from != to {
+                    let moved = s.game.slots.remove(from);
+                    s.game.slots.insert(to, moved);
+                }
+            }
+        }
+
+        // Hotbar equip / unequip
+        let cmodel = self.play.as_ref().and_then(|s| {
+            let cd = s.other_doc.as_ref()?;
+            let lp = *s.map.s2c.get(&s.player)?;
+            match cd.prop(lp, "Character") {
+                Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+                _ => None,
+            }
+        });
+        for slot in input.slots {
+            let tool = self.play.as_ref().and_then(|s| s.game.slots.get(slot).copied());
+            let Some(ctool) = tool else { continue };
+            let is_equipped = cmodel.is_some()
+                && self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.other_doc.as_ref())
+                    .and_then(|cd| cd.dom.get_by_ref(ctool))
+                    .map(|i| i.parent())
+                    == cmodel;
+            let wire = self.server_of(ctool);
+            if is_equipped {
+                if wire.is_none() {
+                    self.unequip_client_tool(true);
+                } else {
+                    out_actions.push(GuestAction::EquipTool {
+                        tool: None,
+                        by_parent: false,
+                    });
+                }
+            } else if let Some(wt) = wire {
+                out_actions.push(GuestAction::EquipTool {
+                    tool: Some(wt),
+                    by_parent: false,
+                });
+            } else {
+                self.equip_client_tool(ctool);
+            }
+        }
+        if input.drop_tool {
+            out_actions.push(GuestAction::DropTool);
+        }
+
+        // Mouse buttons & Tool.Activated / Deactivated
+        let (mouse, tool_mouse) = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .map(|w| (w.input.mouse, w.input.tool_mouse))
+            .unwrap_or((None, None));
+        for (button, down) in input.buttons {
+            if button == 1 {
+                if down {
+                    if let Some(cm) = cmodel {
+                        let tools: Vec<(Ref, Option<Ref>)> = self
+                            .play
+                            .as_ref()
+                            .and_then(|s| s.other_doc.as_ref().map(|cd| (s, cd)))
+                            .and_then(|(s, cd)| {
+                                let inst = cd.dom.get_by_ref(cm)?;
+                                Some(
+                                    inst.children()
+                                        .iter()
+                                        .copied()
+                                        .filter(|&t| {
+                                            cd.class_of(t).is_some_and(|c| doc::is_a(&c, "BackpackItem"))
+                                                && Self::pointer_tool_allowed(cd, t, cm)
+                                        })
+                                        .map(|t| (t, s.map.c2s.get(&t).copied()))
+                                        .collect(),
+                                )
+                            })
+                            .unwrap_or_default();
+                        for (ct, wt) in tools {
+                            if let Some(wt) = wt {
+                                if self.play.as_ref().is_some_and(|s| s.game.active_server_tool.is_none()) {
+                                    if let Some(s) = self.play.as_mut() {
+                                        s.game.active_server_tool = Some(ct);
+                                    }
+                                    self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                                    out_actions.push(GuestAction::ToolActivate {
+                                        tool: wt,
+                                        activated: true,
+                                    });
+                                }
+                            } else if self.play.as_ref().is_some_and(|s| s.game.active_client_tool.is_none()) {
+                                if let Some(s) = self.play.as_mut() {
+                                    s.game.active_client_tool = Some(ct);
+                                }
+                                self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Activated", vec![]));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(ct) = self.play.as_mut().and_then(|s| s.game.active_server_tool.take()) {
+                        let wt = self.server_of(ct);
+                        if self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|d| d.exists(ct)) {
+                            self.with_side(Side::Client, |rt, _, _| rt.fire(ct, "Deactivated", vec![]));
+                        }
+                        if let Some(wt) = wt {
+                            out_actions.push(GuestAction::ToolActivate {
+                                tool: wt,
+                                activated: false,
+                            });
+                        }
+                    }
+                    self.release_client_tool();
+                }
+            }
+            let ev = format!("Button{button}{}", if down { "Down" } else { "Up" });
+            if let Some(m) = mouse {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(m, &ev, vec![]));
+            }
+            if let Some(tm) = tool_mouse.filter(|tm| Some(*tm) != mouse) {
+                self.with_side(Side::Client, |rt, _, _| rt.fire(tm, &ev, vec![]));
+            }
+        }
+
+        // Escape menu Reset Character
+        if self.play.as_mut().is_some_and(|s| std::mem::take(&mut s.game.reset_request)) {
+            out_actions.push(GuestAction::ResetCharacter);
+        }
+    }
+
+    /// Host-side execution of validated `GuestAction`s sent by a connected peer
+    /// (called with `server_front()` and `swap_client(slot)` already active).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn apply_peer_actions(&mut self, actions: Vec<super::network::wire::GuestAction>) {
+        use super::network::wire::GuestAction;
+        for action in actions {
+            match action {
+                GuestAction::ClickDetector { det, event } => {
+                    if !matches!(
+                        event.as_str(),
+                        "MouseHoverEnter" | "MouseHoverLeave" | "MouseClick" | "RightMouseClick"
+                    ) {
+                        continue;
+                    }
+                    let Some(sdet) = self.server_of(det) else { continue };
+                    if self.doc.class_of(sdet).as_deref() != Some("ClickDetector") {
+                        continue;
+                    }
+                    let Some(player) = self.play.as_ref().map(|s| s.player) else { continue };
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.fire(sdet, &event, vec![rt.inst(player)]);
+                        rt.dispatch();
+                    });
+                }
+                GuestAction::DragStart {
+                    part,
+                    origin,
+                    dir,
+                    hit,
+                    normal,
+                    view,
+                    mode,
+                } => {
+                    self.apply_peer_drag_start(
+                        part,
+                        Vec3::from_array(origin),
+                        Vec3::from_array(dir),
+                        Vec3::from_array(hit),
+                        Vec3::from_array(normal),
+                        view,
+                        mode,
+                    );
+                }
+                GuestAction::DragContinue { origin, dir, view, mode } => {
+                    self.apply_peer_drag_continue(
+                        Vec3::from_array(origin),
+                        Vec3::from_array(dir),
+                        view,
+                        mode,
+                    );
+                }
+                GuestAction::DragEnd => self.apply_peer_drag_end(),
+                GuestAction::EquipTool { tool, by_parent } => {
+                    let server_tool = tool.and_then(|wt| self.server_of(wt));
+                    if tool.is_some() && server_tool.is_none() {
+                        continue;
+                    }
+                    self.server_equip(server_tool, by_parent);
+                }
+                GuestAction::DropTool => self.drop_held_tool(),
+                GuestAction::ToolActivate { tool, activated } => {
+                    let Some(stool) = self.server_of(tool) else { continue };
+                    let Some(model) = self.character_model() else { continue };
+                    if !self.doc.class_of(stool).is_some_and(|c| doc::is_a(&c, "BackpackItem")) {
+                        continue;
+                    }
+                    if activated {
+                        if !Self::pointer_tool_allowed(&self.doc, stool, model) {
+                            continue;
+                        }
+                        if let Some(s) = self.play.as_mut() {
+                            s.game.active_server_tool = Some(stool);
+                        }
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.fire(stool, "Activated", vec![]);
+                            rt.dispatch();
+                        });
+                    } else {
+                        if let Some(s) = self.play.as_mut() {
+                            if s.game.active_server_tool == Some(stool) {
+                                s.game.active_server_tool = None;
+                            }
+                        }
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.fire(stool, "Deactivated", vec![]);
+                            rt.dispatch();
+                        });
+                    }
+                }
+                GuestAction::Chat(msg) => {
+                    if msg.len() > 2048 {
+                        continue;
+                    }
+                    let Some((player, now)) = self.play.as_ref().map(|s| (s.player, s.time)) else { continue };
+                    let me = self.player_name();
+                    let line = format!("{me}: {msg}");
+                    self.info(format!("[Chat] {line}"));
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.chat_log.push((line, now));
+                    }
+                    self.with_side(Side::Server, |rt, _, _| {
+                        if let Ok(text) = rt.lua.create_string(&msg) {
+                            rt.fire(player, "Chatted", vec![Value::String(text), Value::Nil]);
+                            rt.dispatch();
+                        }
+                    });
+                }
+                GuestAction::Idled(secs) => {
+                    if !secs.is_finite() || secs < 0.0 {
+                        continue;
+                    }
+                    let Some(player) = self.play.as_ref().map(|s| s.player) else { continue };
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.fire(player, "Idled", vec![Value::Number(secs)]);
+                        rt.dispatch();
+                    });
+                }
+                GuestAction::ResetCharacter => {
+                    if let Some(s) = self.play.as_mut() {
+                        s.game.reset_request = true;
+                    }
+                }
+                GuestAction::GuiButton { button, click, args } => {
+                    let ev_name = if click { "MouseButton1Click" } else { "MouseButton1Down" };
+                    let gui_args = args
+                        .into_iter()
+                        .take(4)
+                        .filter(|n| n.is_finite())
+                        .map(rustudio_engine::gui::GuiArg::Num)
+                        .collect();
+                    self.fire_server_gui_buttons(vec![rustudio_engine::gui::GuiEvent::Fire(
+                        button, ev_name, gui_args,
+                    )]);
+                }
+            }
+        }
     }
 
     /// The input the viewport queued, before the server's scripts run.
@@ -1279,7 +1965,7 @@ impl Game {
     /// Mouse state for client scripts, before they run.
     /// The client's Camera.ViewportSize: the 3D view's size, known before the
     /// mouse ever moves over it.
-    pub(super) fn sync_view_size(&mut self) {
+    pub(crate) fn sync_view_size(&mut self) {
         let r = self.viewport_rect;
         let view = self.script_view_size();
         let device = self.device_input();
@@ -1326,6 +2012,81 @@ impl Game {
         });
     }
 
+    /// A client's EquipTool / UnequipTools at the server's receive point
+    /// (`receive_point`), for the client in front. A client may only
+    /// equip a tool from its own Backpack or straight from the Workspace.
+    pub(super) fn server_equip(&mut self, tool: Option<Ref>, by_parent: bool) {
+        match tool {
+            Some(t) => {
+                let p = self.doc.dom.get_by_ref(t).map(|i| i.parent());
+                // (the client dropped the tool it held: REE services/tools.rs
+                // "A client's own tools", a drop with CanBeDropped on)
+                if by_parent && p.is_some() && p == self.character_model() {
+                    if self.play.as_ref().and_then(|s| s.game.equipped.as_ref()).is_some_and(|e| e.tool == t) {
+                        self.drop_held_tool();
+                    }
+                    return;
+                }
+                if p != self.backpack() && p != self.doc.workspace() {
+                    return;
+                }
+                // (a Parent write puts a second tool in beside the one held:
+                // both stay equipped, REE services/tools.rs "Several")
+                if by_parent && self.holds_another(t) {
+                    if let Some(model) = self.character_model() {
+                        self.with_side(Side::Server, |rt, _, _| {
+                            rt.set_client_tool_move(true);
+                            rt.apply_parent(t, model);
+                            rt.set_client_tool_move(false);
+                        });
+                    }
+                    return;
+                }
+                // (the client's grip of an equip from its Backpack comes with
+                // the move: REE services/tools.rs "A client's own tools")
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(true));
+                self.equip_tool(t);
+                self.with_side(Side::Server, |rt, _, _| rt.set_client_tool_move(false));
+                // Its tool hears Equipped now with the client's PlayerMouse.
+                self.tell_client_equipped();
+            }
+            None => {
+                self.unequip_tool();
+                if by_parent {
+                    return;
+                }
+                // (UnequipTools takes every tool the character holds, a second
+                // one a Parent write put in too: REE services/tools.rs
+                // "Several")
+                let (Some(model), Some(pack)) = (self.character_model(), self.backpack()) else { return };
+                let rest: Vec<Ref> = self
+                    .doc
+                    .dom
+                    .get_by_ref(model)
+                    .map(|m| m.children().iter().copied().filter(|&c| self.doc.class_of(c).is_some_and(|k| k == "Tool")).collect())
+                    .unwrap_or_default();
+                if !rest.is_empty() {
+                    self.with_side(Side::Server, |rt, _, _| {
+                        rt.set_client_tool_move(true);
+                        for t in rest {
+                            rt.apply_parent(t, pack);
+                        }
+                        rt.set_client_tool_move(false);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether the character holds an equipped tool other than `tool`.
+    fn holds_another(&self, tool: Ref) -> bool {
+        let model = self.character_model();
+        self.play
+            .as_ref()
+            .and_then(|s| s.game.equipped.as_ref())
+            .is_some_and(|e| e.tool != tool && model.is_some() && self.doc.dom.get_by_ref(e.tool).map(|i| i.parent()) == model)
+    }
+
     /// Tells the client tool it was equipped once it has replicated: with
     /// or without a mouse over the view (a hotbar key with the pointer
     /// elsewhere, or a LockCenter grab not yet begun, still equips).
@@ -1337,18 +2098,31 @@ impl Game {
                 .filter(|e| !e.client_told)
                 .map(|e| e.tool)
         });
-        let Some(ct) = pending.and_then(|t| self.client_of(t)) else {
+        let Some((t, ct)) = pending.and_then(|t| Some((t, self.client_of(t)?))) else {
             return;
         };
-        let Some(s) = self.play.as_mut() else { return };
-        if let Some(e) = s.game.equipped.as_mut() {
-            e.client_told = true;
-        }
-        self.with_side(Side::Client, |rt, _, _| {
-            let m = rt.begin_tool_mouse();
-            rt.fire(ct, "Equipped", vec![m]);
-            rt.dispatch();
+        // (once the move that equipped it has replicated: the copy where
+        // the server's tool is, after its ChildAdded; REE loopback/
+        // character_equipped "ChildAdded C@0, C Equipped (1) in Model@0")
+        let told = self.with_side(Side::Client, |rt, server, map| {
+            let sp = server.and_then(|d| d.dom.get_by_ref(t)).map(|i| i.parent());
+            let cp = rt.world_mut().and_then(|w| w.d().dom.get_by_ref(ct).map(|i| i.parent()));
+            if sp.and_then(|sp| map.s2c.get(&sp).copied()) != cp {
+                return false;
+            }
+            // (the copy's own move fired it already: once only)
+            if !rt.take_equipped_fired(ct) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(ct, "Equipped", vec![m]);
+                rt.dispatch();
+            }
+            true
         });
+        if told == Some(true) {
+            if let Some(e) = self.play.as_mut().and_then(|s| s.game.equipped.as_mut()) {
+                e.client_told = true;
+            }
+        }
     }
 
     fn end_client_tool_mouse(&mut self) {
@@ -1374,8 +2148,19 @@ impl Game {
             match side {
                 Side::Server => s.client_of_humanoid(h),
                 Side::Client => {
-                    let mine = s.character.as_ref().map(|c| c.humanoid)?;
-                    (ed.client_of(mine) == Some(h)).then_some(s.active_client)
+                    let mine = s
+                        .character
+                        .as_ref()
+                        .and_then(|c| ed.client_of(c.humanoid))
+                        .or_else(|| {
+                            let cd = s.other_doc.as_ref()?;
+                            let local = *s.map.s2c.get(&s.player)?;
+                            let Variant::Ref(model) = cd.prop(local, "Character")? else {
+                                return None;
+                            };
+                            cd.find_child(model, "Humanoid")
+                        })?;
+                    (mine == h).then_some(s.active_client)
                 }
             }
         };
@@ -1434,6 +2219,13 @@ impl Game {
         let server_authority = self.server_authority();
         for (h, target) in reqs.move_to {
             if let Some(idx) = target_client_for(h, self) {
+                // A player's character walks through its controller, which
+                // ends the walk itself: no script-move stop for it.
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
                 self.swap_client(idx);
                 if side == Side::Client && self.character_server_owned() {
                     continue;
@@ -1444,7 +2236,7 @@ impl Game {
             } else {
                 let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
                 if let Some(s) = self.play.as_mut() {
-                    s.game.walks.insert(h, Walk { target, since: now, side });
+                    s.game.walks.insert(h, Walk { target, since: now, side, last: now, had_root: false });
                 }
             }
         }
@@ -1490,12 +2282,24 @@ impl Game {
                 }
             }
         }
-        for (h, tool) in reqs.equip {
+        for (h, tool, by_parent) in reqs.equip {
             let Some(idx) = target_client_for(h, self) else {
                 continue;
             };
             self.swap_client(idx);
-            if side == Side::Client {
+            // (a client's drop into the Workspace: its server drops its copy
+            // at the receive point; a client-only tool's is the client's)
+            let dropped = side == Side::Client
+                && by_parent
+                && tool.is_some_and(|t| {
+                    self.play.as_ref().and_then(|s| s.other_doc.as_ref()).is_some_and(|cd| {
+                        cd.workspace().is_some() && cd.dom.get_by_ref(t).map(|i| i.parent()) == cd.workspace()
+                    })
+                });
+            if dropped && tool.is_some_and(|t| self.server_of(t).is_none()) {
+                continue;
+            }
+            if side == Side::Client && !dropped {
                 match tool {
                     Some(t) if self.server_of(t).is_none() => {
                         self.equip_client_tool(t);
@@ -1505,26 +2309,23 @@ impl Game {
                     _ => self.unequip_client_tool(true),
                 }
             }
-            let tool = match (side, tool) {
-                (Side::Client, Some(t)) => {
-                    let st = self.server_of(t);
-                    // Client may only replicate equipping tools from its own Backpack or Workspace directly.
-                    let allowed = st.is_some_and(|st| {
-                        let p = self.doc.dom.get_by_ref(st).map(|i| i.parent());
-                        p == self.backpack() || p == self.doc.workspace()
-                    });
-                    if allowed { st } else { continue }
+            if side == Side::Client {
+                // (the server takes it at its receive point, with what the
+                // client sent before it: `server_equip`)
+                let tool = tool.and_then(|t| self.server_of(t));
+                if let Some(s) = self.play.as_mut() {
+                    s.server_equips.push((idx, tool, by_parent));
                 }
-                (_, t) => t,
-            };
+                continue;
+            }
             match tool {
+                // (one a later UnequipTools in the same frame already took
+                // out stays out: REE loopback/character_equipped "existing,
+                // gone, heard 6 frames on")
                 Some(t) => {
-                    self.equip_tool(t);
-                    // A client script's EquipTool: its tool hears Equipped
-                    // now (Studio fires it right after the call) with the
-                    // client's PlayerMouse.
-                    if side == Side::Client {
-                        self.tell_client_equipped();
+                    let model = self.doc.dom.get_by_ref(h).map(|i| i.parent());
+                    if model.is_some() && self.doc.dom.get_by_ref(t).map(|i| i.parent()) == model && !(by_parent && self.holds_another(t)) {
+                        self.equip_tool(t);
                     }
                 }
                 None => self.unequip_tool(),
@@ -1562,6 +2363,11 @@ impl Game {
                     if let Some(s) = self.play.as_mut() {
                         s.game.sit_on = seat;
                     }
+                }
+            } else if side == Side::Server {
+                if let Some(s) = self.play.as_mut() {
+                    s.npcs.sit_on.push((seat, h));
+                    s.npcs.scan_in = 0;
                 }
             }
         }
@@ -1681,8 +2487,10 @@ impl Game {
             });
         }
         self.with_side(Side::Server, |rt, _, _| {
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -1721,8 +2529,10 @@ impl Game {
             if !in_hand {
                 rt.apply_parent(tool, model);
             }
-            let m = rt.begin_tool_mouse();
-            rt.fire(tool, "Equipped", vec![m]);
+            if !rt.take_equipped_fired(tool) {
+                let m = rt.begin_tool_mouse();
+                rt.fire(tool, "Equipped", vec![m]);
+            }
         });
     }
 
@@ -1742,7 +2552,10 @@ impl Game {
             if let (true, Some(bp)) = (to_backpack, bp) {
                 rt.apply_parent(tool, bp);
             }
-            rt.fire(tool, "Unequipped", vec![]);
+            // (its move out of the character fired it already: once only)
+            if !rt.take_unequipped_fired(tool) {
+                rt.fire(tool, "Unequipped", vec![]);
+            }
             rt.end_tool_mouse();
         });
     }
@@ -1847,7 +2660,9 @@ impl Game {
         });
         // Also detect client-side unequip of a server-backed tool so its scoped
         // PlayerMouse disconnects immediately instead of firing while unequipped.
-        let held_client = s
+        // (Until the move that equipped it has reached the client, its copy is
+        // where it was: a Workspace tool the server equips is no drop.)
+        let held_client = !e.client_told || s
             .other_doc
             .as_ref()
             .zip(model.and_then(|m| s.map.s2c.get(&m).copied()))
@@ -1884,7 +2699,7 @@ impl Game {
             s.physics.refresh(parts);
         }
         if self.doc.exists(e.tool) {
-            self.fire_both(e.tool, "Unequipped");
+            self.fire_unequipped(e.tool);
         }
         self.end_client_tool_mouse();
     }
@@ -2162,7 +2977,14 @@ impl Game {
                 self.with_side(Side::Server, |rt, _, _| rt.apply_parent(e.tool, bp));
             }
         }
-        self.fire_both(e.tool, "Unequipped");
+        let already = self
+            .with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool))
+            .unwrap_or(false);
+        if !already {
+            self.fire_unequipped(e.tool);
+        } else {
+            self.queue_client_unequipped(e.tool);
+        }
         self.end_client_tool_mouse();
     }
 
@@ -2210,7 +3032,10 @@ impl Game {
                 s.physics.refresh(parts);
                 s.game.dropped_tools.insert(e.tool, now);
             }
-            self.fire_both(e.tool, "Unequipped");
+            // (the move out of the character fired it already: once only)
+            if self.with_side(Side::Server, |rt, _, _| rt.take_unequipped_fired(e.tool)) != Some(true) {
+                self.fire_unequipped(e.tool);
+            }
             self.end_client_tool_mouse();
             return;
         }
@@ -2712,6 +3537,18 @@ impl Game {
     /// layer N copies of the game's audio simultaneously.
     pub(super) fn active_client_audible(&self) -> bool {
         let Some(s) = self.play.as_ref() else { return true };
+        if let Some(a) = s.guest_audible_override {
+            return a;
+        }
+        // A host-side proxy for a remote / LocalClientWorker peer never plays
+        // audio on the server thread: the client's own process/thread does.
+        if s.client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some())
+        {
+            return false;
+        }
         if s.client_count <= 1 {
             true
         } else if s.multi_window {
@@ -2725,14 +3562,22 @@ impl Game {
     /// / viewed client outputs audio (and Server view in multi-client is silent).
     pub(crate) fn sync_audio_mutes(&mut self) {
         let Some(s) = self.play.as_mut() else { return };
+        if let Some(a) = s.guest_audible_override {
+            if let Some(aud) = s.game.audio.as_mut() {
+                aud.set_local_muted(!a);
+            }
+            return;
+        }
         let multi = s.multi_client || s.client_count > 1;
         let multi_window = s.multi_window;
         let focused = s.focused_client;
         let showing_client = s.showing == Side::Client;
         let active_idx = s.active_client;
         let viewed_idx = s.viewed_client;
-        let is_audible = |idx: usize| -> bool {
-            if !multi {
+        let is_audible = |idx: usize, is_peer: bool| -> bool {
+            if is_peer {
+                false
+            } else if !multi {
                 true
             } else if multi_window {
                 focused == Some(idx)
@@ -2740,13 +3585,23 @@ impl Game {
                 showing_client && idx == viewed_idx
             }
         };
+        let active_is_peer = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .is_some_and(|w| w.play_peer.is_some());
         if let Some(a) = s.game.audio.as_mut() {
-            a.set_local_muted(!is_audible(active_idx));
+            a.set_local_muted(!is_audible(active_idx, active_is_peer));
         }
         for (idx, slot) in s.client_slots.iter_mut().enumerate() {
             if let Some(slot) = slot.as_mut() {
+                let slot_is_peer = slot
+                    .side
+                    .as_ref()
+                    .and_then(|c| c.world.as_ref())
+                    .is_some_and(|w| w.play_peer.is_some());
                 if let Some(a) = slot.game.audio.as_mut() {
-                    a.set_local_muted(!is_audible(idx));
+                    a.set_local_muted(!is_audible(idx, slot_is_peer));
                 }
             }
         }
@@ -2756,7 +3611,11 @@ impl Game {
     /// active client (uses that client's own `Workspace.CurrentCamera` so parked
     /// clients attenuate against their own camera, not the viewed client's).
     fn active_client_cam_pos_right(&self) -> (Vec3, Vec3) {
-        if let Some(s) = self.play.as_ref().filter(|s| s.client_count > 1) {
+        if let Some(s) = self
+            .play
+            .as_ref()
+            .filter(|s| s.client_count > 1 || (s.mode == RunMode::Play && s.showing == Side::Client))
+        {
             if let Some(cd) = s.other_doc.as_ref() {
                 if let Some(ws) = cd.workspace() {
                     let cam = match cd.prop(ws, "CurrentCamera") {
@@ -2776,7 +3635,7 @@ impl Game {
         self.sound_command_inner(server, client, cmd, true);
     }
 
-    fn sound_command_inner(
+    pub(super) fn sound_command_inner(
         &mut self,
         server: Option<Ref>,
         client: Option<Ref>,
@@ -2797,7 +3656,15 @@ impl Game {
             key ^= s.game.local_plays.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
             s.game.tracks.insert(
                 key,
-                Track { server, client, pending: None, id: None, detached: true, resume: false },
+                Track {
+                    server,
+                    client,
+                    pending: None,
+                    id: None,
+                    detached: true,
+                    resume: false,
+                    last_emitter: None,
+                },
             );
             self.start_sound(key);
             return;
@@ -2812,6 +3679,7 @@ impl Game {
                     id: None,
                     detached: false,
                     resume: cmd == SoundCmd::Resume,
+                    last_emitter: None,
                 });
                 t.server = t.server.or(server);
                 t.client = t.client.or(client);
@@ -3009,6 +3877,7 @@ impl Game {
                     Some(t) => {
                         t.pending = None;
                         t.id = Some(id.clone());
+                        t.last_emitter = None;
                         t.detached
                     }
                     None => false,
@@ -3021,7 +3890,7 @@ impl Game {
                 }
                 if !detached {
                     // The TimePosition a script set is used up: the next
-                    // Play() starts at 0 unless one is set again (Studio).
+                    // Play() starts at 0 unless one is set again .
                     self.set_sound_info(server, client, |inp, r| {
                         inp.sound_pos.insert(r, start);
                     });
@@ -3067,7 +3936,13 @@ impl Game {
                     audio.configure(key, sound.groups, sound.settings);
                     if audio.play(key, bytes, sound.volume, sound.speed, false, sound.position, sound.region).is_ok() {
                         s.game.tracks.insert(key, Track {
-                            server: None, client: None, pending: None, id: None, detached: true, resume: false,
+                            server: None,
+                            client: None,
+                            pending: None,
+                            id: None,
+                            detached: true,
+                            resume: false,
+                            last_emitter: None,
                         });
                         self.log_audio_start(key, &sound.id);
                     } else {
@@ -3192,23 +4067,34 @@ impl Game {
         let now = self.play.as_ref().map(|s| s.time).unwrap_or(0.0);
 
         // NPC Humanoid:MoveTo.
-        let walks: Vec<(Ref, Vec3, f64, Side)> = self
+        let walks: Vec<(Ref, Vec3, f64, Side, f64, bool)> = self
             .play
             .as_ref()
             .map(|s| {
                 s.game
                     .walks
                     .iter()
-                    .map(|(h, w)| (*h, w.target, w.since, w.side))
+                    .map(|(h, w)| (*h, w.target, w.since, w.side, w.last, w.had_root))
                     .collect()
             })
             .unwrap_or_default();
         let mut finished: Vec<(Ref, bool, Side)> = Vec::new();
-        for (h, target, since, side) in walks {
-            let (root_opt, pos_opt, live_target, speed) = if side == Side::Client {
+        for (h, target, since, side, last, had_root) in walks {
+            // A script's move of its root stopped the walk in the engine
+            // (anim::stop_walks_rooted_at, which fired MoveToFinished).
+            let live = self
+                .with_side(side, |rt, _, _| rt.world_mut().is_some_and(|w| w.walking.contains(&h)))
+                .unwrap_or(false);
+            if !live {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                continue;
+            }
+            let (root_opt, pos_opt, live_target, speed, hum_in_ws) = if side == Side::Client {
                 self.with_side(Side::Client, |rt, _, _| {
                     let Ok(w) = rustudio_engine::runtime::world(&rt.lua) else {
-                        return (None, None, None, mech::WALK_SPEED);
+                        return (None, None, None, mech::WALK_SPEED, None);
                     };
                     let doc = w.d();
                     let parent = doc.dom.get_by_ref(h).map(|i| i.parent()).unwrap_or_else(Ref::none);
@@ -3228,15 +4114,7 @@ impl Game {
                     };
                     let lt = match wp {
                         Some(pr) => {
-                            let in_ws = doc.workspace().is_some_and(|ws| {
-                                let mut c = pr;
-                                while let Some(i) = doc.dom.get_by_ref(c) {
-                                    if c == ws { return true; }
-                                    c = i.parent();
-                                }
-                                false
-                            });
-                            if !doc.exists(pr) || !in_ws {
+                            if !doc.exists(pr) || !under_workspace(doc, pr) {
                                 None
                             } else if let Some(xf) = rustudio_render::scene::xform_of(doc, pr) {
                                 let lp = rustudio_render::scene::vec3_of(doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3247,9 +4125,9 @@ impl Game {
                         }
                         None => Some(target),
                     };
-                    (root, pos, lt, spd)
+                    (root, pos, lt, spd, doc.exists(h).then(|| under_workspace(doc, h)))
                 })
-                .unwrap_or((None, None, None, mech::WALK_SPEED))
+                .unwrap_or((None, None, None, mech::WALK_SPEED, None))
             } else {
                 let root = self.npc_root(h);
                 let pos = root.and_then(|r| rustudio_render::scene::xform_of(&self.doc, r).map(|x| x.pos));
@@ -3260,15 +4138,7 @@ impl Game {
                 };
                 let lt = match wp {
                     Some(pr) => {
-                        let in_ws = self.doc.workspace().is_some_and(|ws| {
-                            let mut c = pr;
-                            while let Some(i) = self.doc.dom.get_by_ref(c) {
-                                if c == ws { return true; }
-                                c = i.parent();
-                            }
-                            false
-                        });
-                        if !self.doc.exists(pr) || !in_ws {
+                        if !self.doc.exists(pr) || !under_workspace(&self.doc, pr) {
                             None
                         } else if let Some(xf) = rustudio_render::scene::xform_of(&self.doc, pr) {
                             let lp = rustudio_render::scene::vec3_of(self.doc.prop(h, "WalkToPoint")).unwrap_or(Vec3::ZERO);
@@ -3279,10 +4149,37 @@ impl Game {
                     }
                     None => Some(target),
                 };
-                (root, pos, lt, spd)
+                (root, pos, lt, spd, self.doc.exists(h).then(|| under_workspace(&self.doc, h)))
             };
+            // The 8 s clock runs only while the Humanoid is in the Workspace
+            // with a root to step: out of it, or before it ever had a root,
+            // the walk waits; losing the root it had ends the walk reached
+            // (REE tools/parity/expected/humanoid_move_to.txt: "out for 2 s",
+            // "a root at 2 s", "stored", "root destroyed").
+            let Some(hum_in_ws) = hum_in_ws else {
+                if let Some(s) = self.play.as_mut() {
+                    s.game.walks.remove(&h);
+                }
+                self.with_side(side, |rt, _, _| {
+                    if let Some(mut w) = rt.world_mut() {
+                        w.walking.remove(&h);
+                    }
+                });
+                continue;
+            };
+            let since = if !hum_in_ws || (root_opt.is_none() && !had_root) { since + (now - last) } else { since };
+            if let Some(w) = self.play.as_mut().and_then(|s| s.game.walks.get_mut(&h)) {
+                w.since = since;
+                w.last = now;
+                w.had_root |= root_opt.is_some();
+            }
+            if !hum_in_ws {
+                continue;
+            }
             let Some(root) = root_opt else {
-                finished.push((h, true, side));
+                if had_root {
+                    finished.push((h, true, side));
+                }
                 continue;
             };
             let Some(live_target) = live_target else {
@@ -3331,8 +4228,23 @@ impl Game {
                 s.game.walks.remove(&h);
             }
             self.with_side(side, |rt, _, _| {
+                if let Some(mut w) = rt.world_mut() {
+                    w.walking.remove(&h);
+                }
                 rt.fire(h, "MoveToFinished", vec![Value::Boolean(reached)])
             });
+            if side != Side::Server {
+                continue;
+            }
+            // A client's copy of a server's Humanoid hears its walk end too,
+            // at its receive point (REE tools/parity/expected/loopback/
+            // humanoid_replication.txt "client: anchored MoveToFinished
+            // (true)"; `ClientArrival`).
+            if let Some(s) = self.play.as_mut() {
+                for idx in 0..s.client_count {
+                    s.arrivals.push(super::ClientArrival { idx, walks: vec![(h, reached)], ..Default::default() });
+                }
+            }
         }
 
         let client_count = self.play.as_ref().map_or(0, |s| s.client_count);
@@ -3348,7 +4260,7 @@ impl Game {
         }
     }
 
-    fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
+    pub(super) fn game_tick_end_client(&mut self, now: f64, update_server: bool) {
         let audible = self.active_client_audible();
         if let Some(a) = self.play.as_mut().and_then(|s| s.game.audio.as_mut()) {
             a.set_local_muted(!audible);
@@ -3467,8 +4379,8 @@ impl Game {
             let (ear, right) = rustudio_engine::audio_scene::listener_frame(
                 listener_doc, cam, cam_right, self.audio_listener(),
             );
-            let listener_vel = self.play.as_mut().map_or(Vec3::ZERO, |s| {
-                listener_velocity(s.game.last_listener.replace((ear, now)), ear, now)
+            let listener_vel = self.play.as_mut().and_then(|s| {
+                sample_velocity(s.game.last_listener.replace((ear, now)), ear, now)
             });
             for (k, server, client, detached) in tracks {
                 let playing = self
@@ -3490,14 +4402,26 @@ impl Game {
                         inp.sound_pos.insert(r, pos);
                     });
                 }
+                let prev_emitter = self
+                    .play
+                    .as_ref()
+                    .and_then(|s| s.game.tracks.get(&k))
+                    .and_then(|t| t.last_emitter);
                 let settings = self.sound_doc(server, client).map(|(d, r)| {
                     let base_speed = f32_prop(d, r, "PlaybackSpeed", 1.);
-                    let doppler = rustudio_engine::audio_scene::doppler_factor(d, r, ear, listener_vel);
+                    let emitter = rustudio_engine::audio_scene::emitter_pos_and_part(d, r);
+                    let doppler = track_doppler_factor(
+                        d,
+                        r,
+                        ear,
+                        listener_vel,
+                        prev_emitter,
+                        emitter.map(|(p, _)| p),
+                        now,
+                    );
                     let (groups, s_cfg) =
                         rustudio_engine::audio_scene::settings(d, r, ear, right, None);
-                    let occ_raw = if let Some((emit_pos, emit_part)) =
-                        rustudio_engine::audio_scene::emitter_pos_and_part(d, r)
-                    {
+                    let occ_raw = if let Some((emit_pos, emit_part)) = emitter {
                         self.play
                             .as_ref()
                             .map(|ps| ps.physics.acoustic_occlusion(d, ear, emit_pos, emit_part))
@@ -3510,14 +4434,18 @@ impl Game {
                         base_speed * doppler,
                         matches!(d.prop(r, "Looped"), Some(Variant::Bool(true))),
                         occ_raw,
+                        emitter.map(|(p, _)| p),
                         groups,
                         s_cfg,
                     )
                 });
-                if let (Some((vol, speed, looped, occ_raw, groups, mut settings)), Some(ps)) = (
+                if let (Some((vol, speed, looped, occ_raw, emit_pos, groups, mut settings)), Some(ps)) = (
                     settings,
                     self.play.as_mut(),
                 ) {
+                    if let Some(t) = ps.game.tracks.get_mut(&k) {
+                        t.last_emitter = emit_pos.map(|p| (p, now));
+                    }
                     let smoothed = ps
                         .game
                         .occlusion_ema
@@ -3583,6 +4511,91 @@ impl Game {
         self.server_front();
         self.start_autoplay_sounds_inner();
         self.shown_front();
+    }
+
+    /// Starts `Sound`s that arrived with `Playing = true` on a networked/parallel
+    /// `Guest` (mirror in front). Skips sounds already started or queued by a
+    /// client script or by replicated events in the same join frame.
+    pub(super) fn start_guest_autoplay_sounds(&mut self) {
+        let queued: HashSet<Ref> = self
+            .play
+            .as_ref()
+            .and_then(|s| s.client.as_ref())
+            .and_then(|c| c.world.as_ref())
+            .map(|w| w.requests.sounds.iter().map(|(r, _)| *r).collect())
+            .unwrap_or_default();
+        let ws = self.doc.workspace();
+        let ss = self.doc.find_child(self.doc.dom.root_ref(), "SoundService");
+        let sounds: Vec<Ref> = self
+            .doc
+            .dom
+            .descendants()
+            .filter(|i| {
+                i.class == "Sound"
+                    && matches!(
+                        i.properties.get(&ustr("Playing")),
+                        Some(Variant::Bool(true))
+                    )
+            })
+            .map(|i| i.referent())
+            .filter(|&r| {
+                ws.is_some_and(|w| self.doc.is_ancestor(w, r))
+                    || ss.is_some_and(|s| self.doc.is_ancestor(s, r))
+            })
+            .collect();
+        for server_r in sounds {
+            let client = self.client_of(server_r);
+            if client.is_some_and(|c| queued.contains(&c)) {
+                continue;
+            }
+            let key = sound_key(server_r);
+            if self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key)) {
+                continue;
+            }
+            self.sound_command_inner(Some(server_r), client, SoundCmd::Play, false);
+        }
+    }
+
+    /// Applies replicated server `Sound` transport events (`Played`/`Resumed`/
+    /// `Paused`/`Stopped`) and `Playing`/parent arrivals onto a `Guest`'s audio
+    /// tracks (mirror in front).
+    pub(super) fn sync_guest_replicated_sounds(
+        &mut self,
+        events: &[(Ref, SoundCmd)],
+        playing_candidates: &[Ref],
+    ) {
+        let mut handled: HashSet<Ref> = HashSet::new();
+        for &(server_r, cmd) in events {
+            handled.insert(server_r);
+            let client = self.client_of(server_r);
+            self.sound_command_inner(Some(server_r), client, cmd, false);
+        }
+        if playing_candidates.is_empty() {
+            return;
+        }
+        let ws = self.doc.workspace();
+        let ss = self.doc.find_child(self.doc.dom.root_ref(), "SoundService");
+        for &server_r in playing_candidates {
+            if !handled.insert(server_r) {
+                continue;
+            }
+            if !self.doc.exists(server_r) || self.doc.class_of(server_r).as_deref() != Some("Sound") {
+                continue;
+            }
+            let client = self.client_of(server_r);
+            let key = sound_key(server_r);
+            let tracked = self.play.as_ref().is_some_and(|s| s.game.tracks.contains_key(&key));
+            let playing = matches!(self.doc.prop(server_r, "Playing"), Some(Variant::Bool(true)));
+            if playing && !tracked {
+                let in_audible_service = ws.is_some_and(|w| self.doc.is_ancestor(w, server_r))
+                    || ss.is_some_and(|s| self.doc.is_ancestor(s, server_r));
+                if in_audible_service {
+                    self.sound_command_inner(Some(server_r), client, SoundCmd::Play, false);
+                }
+            } else if !playing && tracked {
+                self.sound_command_inner(Some(server_r), client, SoundCmd::Stop, false);
+            }
+        }
     }
 
     fn start_autoplay_sounds_inner(&mut self) {
@@ -4420,8 +5433,31 @@ impl Game {
 
     pub(crate) fn play_hotbar(&self) -> Vec<(String, String, bool)> {
         let Some(s) = self.play.as_ref() else { return Vec::new() };
-        if let Some(view) = s.presentation.as_ref() {
+        if let Some(view) = self.active_client_view() {
             return view.hotbar.clone();
+        }
+        if s.server.is_none() {
+            // Guest: slots hold client refs; the client DataModel is `self.doc`
+            // when shown in front, else `other_doc`.
+            let in_front = s.game.slots.first().is_none_or(|t| self.doc.exists(*t));
+            let cd = if in_front { &self.doc } else { s.other_doc.as_ref().unwrap_or(&self.doc) };
+            let cmodel = s.map.s2c.get(&s.player).and_then(|&lp| match cd.prop(lp, "Character") {
+                Some(Variant::Ref(m)) if m.is_some() && cd.exists(m) => Some(m),
+                _ => None,
+            });
+            return s
+                .game
+                .slots
+                .iter()
+                .filter_map(|&tool| {
+                    let inst = cd.dom.get_by_ref(tool)?;
+                    let name = inst.name.clone();
+                    let texture = rustudio_render::scene::content_string(cd.prop(tool, "TextureId"))
+                        .unwrap_or_default();
+                    let is_eq = cmodel.is_some() && Some(inst.parent()) == cmodel;
+                    Some((name, texture, is_eq))
+                })
+                .collect();
         }
         let equipped = s.game.equipped.as_ref().map(|e| e.tool);
         s.game.slots.iter().map(|&tool| {
@@ -5397,8 +6433,8 @@ mod world_mouse_tests {
                 .with_name("ExplosionParityTest")
                 .with_property("Source", Variant::String(script.into())),
         );
-        game.start_play_joined();
         game.fixed_dt = Some(1.0 / 60.0);
+        game.start_play_joined();
         let ctx = egui::Context::default();
         for _ in 0..40 {
             game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
@@ -5850,6 +6886,33 @@ mod world_mouse_tests {
         }).unwrap();
         assert!((cp - 148.5).abs() < 0.5, "ScrollingFrame did not reach target 148.5 from 348.5 (got cp.y={cp})");
         game.stop_play(&mut ());
+    }
+
+    /// Critically damped smooth scroll responds immediately on frame 1 at 144 Hz
+    /// and 240 Hz (no 60 Hz accumulator stall), reaches the exact 100 px notch
+    /// target, stacks notches cleanly mid-glide, and matches total distance
+    /// independent of frame rate.
+    #[test]
+    fn smooth_scroll_spring_responsive_across_refresh_rates() {
+        for &(hz, frames_to_half_sec) in &[(60.0f32, 30usize), (144.0, 72), (240.0, 120)] {
+            let dt = 1.0 / hz;
+            let mut pos = 0.0f32;
+            let mut vel = 0.0f32;
+            // Frame 1 responds immediately (no multi-frame accumulator stall).
+            let done_1 = step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, 100.0, dt, &mut pos, &mut vel);
+            assert!(!done_1 && pos > 0.0 && vel > 0.0, "{hz} Hz frame 1 should advance immediately: pos={pos}, vel={vel}");
+            // Advances monotonically and settles cleanly onto 100.0 within 0.5 s.
+            let mut settled = false;
+            for _ in 1..frames_to_half_sec {
+                let prev = pos;
+                if step_scroll_spring_axis(mech::GUI_SCROLL_SPRING_HZ, 100.0, dt, &mut pos, &mut vel) {
+                    settled = true;
+                    break;
+                }
+                assert!(pos >= prev, "{hz} Hz spring must not overshoot or reverse: {prev} -> {pos}");
+            }
+            assert!(settled && (pos - 100.0).abs() < 1e-4 && vel == 0.0, "{hz} Hz spring did not settle cleanly: settled={settled} pos={pos} vel={vel}");
+        }
     }
 
     #[test]

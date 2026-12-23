@@ -83,7 +83,7 @@ fn row(ui: &mut egui::Ui, width: f32, text: &str, check: bool, chip: Option<&str
         p.galley(pos2(cr.min.x + 4.0, cr.center().y - g.size().y / 2.0), g, theme::text());
         right = cr.min.x - 6.0;
     }
-    // names past the column end in an ellipsis (Studio)
+    // names past the column end in an ellipsis
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, col));
     job.wrap = egui::text::TextWrapping::truncate_at_width((right - left).max(10.0));
     let g = p.layout_job(job);

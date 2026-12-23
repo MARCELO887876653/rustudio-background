@@ -32,6 +32,6 @@ for each of the three.
 
 ## Known differences behind these numbers (to do, not signed off)
 
-`checks/humanoid-physics/RESULTS.md` "Open" and `PROGRESS.md`: the wall bounce (R6 77.4 against 80.9), T11
+` "Open" and `PROGRESS.md`: the wall bounce (R6 77.4 against 80.9), T11
 (pushing a server-owned character), T14 (Studio's contact rules and 60 Hz stepping for bodies that are not
 characters), T10 (a pushed block lags its pusher by one tick of friction).

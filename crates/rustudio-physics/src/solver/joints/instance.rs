@@ -26,7 +26,7 @@ fn clamp_f(x: f32) -> f32 {
     x.max(-f32::MAX).min(f32::MAX)
 }
 
-/// Responsiveness R → (K, D) = (0.25·R², R) (.rdata Studio = 0.25).
+/// Responsiveness R → (K, D) = (0.25·R², R) .
 fn kd(r: f32) -> (f32, f32) {
     (0.25 * r * r, r)
 }
@@ -147,7 +147,7 @@ impl Class {
     }
 }
 
-/// Persistent per-instance stepping state for legacy `RotateP` (Studio).
+/// Persistent per-instance stepping state for legacy `RotateP` .
 #[derive(Debug, Clone, Copy)]
 pub struct RotatePState {
     pub current_angle: f32,
@@ -156,7 +156,7 @@ pub struct RotatePState {
     pub axis_y: Vec3,
 }
 
-/// CylindricalConstraint's rotation part (its second apply table Studio, sub-object
+/// CylindricalConstraint's rotation part (its second apply table, sub-object
 /// Inst; JOINT I.3 [J2]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CylAngular {
@@ -214,7 +214,7 @@ pub struct Inst {
 }
 
 /// conn is 0 at construction and assigned at the connector's first registration
-/// with the solver (S.vtbl[9] Studio: `conn = ++[Studio]`, ORDER §1):
+/// with the solver (connector dispatch Studio: `conn = ++`, ORDER §1):
 /// `apply` gives a key to each connector the first time it is active in the world.
 fn key(_next: &mut u64) -> u64 {
     0
@@ -285,8 +285,8 @@ fn body_ang_vel(next: &mut u64) -> Conn {
 }
 
 impl Inst {
-    /// An RBX::Constraints::Constraint (class ids 0..=17): its Edge sub-object () answers
-    /// vtbl[0x78] (SLEEP §2.1) with Studio = true (Hinge, BallSocket, Rope, Spring,
+    /// An Constraint (class ids 0..=17): its Edge sub-object answers
+    /// dispatch (SLEEP §2.1) with Studio = true (Hinge, BallSocket, Rope, Spring,
     /// AlignPosition, AlignOrientation read; the base class's slot). The legacy body movers
     /// (18..=20) are not edges between primitives.
     pub fn is_constraint_edge(&self) -> bool {
@@ -319,7 +319,7 @@ impl Inst {
                 Conn::new(Kind::LinServo(d::LinServo { p_a: Vec3::ZERO, p_b: Vec3::ZERO, axis_a: Vec3::X, target: 0.0, max_speed: 0.0, max_force: 0.0, k: 0.0, d: 0.0 }), key(next)),
                 sphere(next),
                 ];
-                // Cylindrical (Studio): + Align2Axes, AngularVelocity (kind 7), ServoMotor
+                // Cylindrical : + Align2Axes, AngularVelocity (kind 7), ServoMotor
                 // (kind 8), Cone (kind 0x16) — the sub-object's / / /
                 if *variant == 1 {
                     v.extend([a2a(next), motor(next), servo(next), cone(next)]);
@@ -354,9 +354,9 @@ impl Inst {
             Class::AngularVelocity { .. } => vec![body_ang_vel(next)],
             // I.15: BodyVelocity's ConstraintLinearVelocity (Studio: kind 9, 3 rows, mask 0, flag33 0xff)
             Class::BodyVelocity { .. } => vec![Conn::new(Kind::BodyLinVel { max_force: Vec3::ZERO, target: Vec3::ZERO }, key(next))],
-            // I.15: BodyAngularVelocity's creator Studio (kind 0x13, 3 rows, mask 0)
+            // I.15: BodyAngularVelocity's creator (kind 0x13, 3 rows, mask 0)
             Class::BodyAngularVelocity { .. } => vec![Conn::new(Kind::LegacyGyro { target: Vec3::ZERO, hi: Vec3::ZERO, lo: Vec3::ZERO, use_current: true }, key(next))],
-            // I.15: BodyGyro's creator Studio → Studio (kind 0xf, 3 rows; frame 2,
+            // I.15: BodyGyro's creator (kind 0xf, 3 rows; frame 2,
             //  = 0, legacy = 1, basis identity)
             Class::BodyGyro { .. } => {
                 let mut c = body_ang_vel(next);
@@ -368,9 +368,9 @@ impl Inst {
                 }
                 vec![c]
             }
-            // I.15: BodyPosition's creator Studio → Studio → Studio (LinearSpring, 3 rows)
+            // I.15: BodyPosition's creator (LinearSpring, 3 rows)
             Class::BodyPosition { .. } => vec![Conn::new(Kind::LinearSpring(d::LinearSpring { part: Vec3::ZERO, target: Vec3::ZERO, max_force: Vec3::ZERO, k: 0.0, d: 0.0 }), key(next))],
-            // I.13 (ctor Studio): the Line (), Plane (), Vector () wrappers'
+            // I.13 (constructor): the Line , Plane , Vector wrappers'
             // Single / Double / Triple-axis connectors
             Class::LinearVelocity { .. } => vec![
                 Conn::new(
@@ -416,7 +416,7 @@ impl Inst {
         self.force = None;
         match &desc.class {
             Class::Hinge { actuator, ang_resp, ang_speed, ang_vel, lower, upper, motor_max_acc, motor_max_torque, restitution, servo_max_torque, target, limits } => {
-                // attachment frames (Studio): Align2Axes A axis = CF0 X, B axis = CF1 X
+                // attachment frames : Align2Axes A axis = CF0 X, B axis = CF1 X
                 if let Kind::Align2Axes(c) = &mut self.conns[0].kind {
                     c.axis_a = a.x();
                     c.axis_b = b.x();
@@ -537,9 +537,9 @@ impl Inst {
                     m.max_acc = clamp_f(*motor_max_acc); // slot 5 (the base ctor clampF's it too)
                     m.max_force = clamp_f(*motor_max_force); // slot 6
                     m.target = *velocity; // slot 12 (not negated, unlike LinearVelocity's Line)
-                    // [J2] SingleAxisLinearVelocity ctor Studio: frame 0 (A), 0 (point
-                    // in A), |= 1 (force-limited), = +∞; the base ctor Studio then
-                    // writes / / from the Instance (Studio)
+                    // [J2] SingleAxisLinearVelocity constructor: frame 0 (A), 0 (point
+                    // in A), |= 1 (force-limited), = +∞; the base constructor then
+                    // writes / / from the Instance
                     m.frame = 0;
                     m.world_point = false;
                     m.force_limited = true;
@@ -576,11 +576,11 @@ impl Inst {
                     active |= 1 << 4;
                 }
                 if let (1, Some(g)) = (*variant, ang) {
-                    // [J2] apply table Studio. Rotation axis in A (Studio / Studio):
+                    // [J2] apply table. Rotation axis in A (Studio / Studio):
                     // ax = cos i·X0 + sin i·Y0, perp = cos i·Y0 − sin i·X0 (i = rad InclinationAngle,
                     // Inst); slot 7 Studio writes the A side from them.
-                    // [J3] the B side is the attachment writer Studio (main vtable slot 90,
-                    // Attachment1 branch): Align2Axes B = CF1 X (Studio), Servo / Cone =
+                    // [J3] the B side is the attachment writer Studio (main,
+                    // Attachment1 branch): Align2Axes B = CF1 X , Servo / Cone =
                     // CF1 Y — no inclination on Attachment1 (lab J6: the Wheel's X swings onto the
                     // inclined axis).
                     let inc = rad(g.inclination);
@@ -592,7 +592,7 @@ impl Inst {
                     if let Kind::Align2Axes(c) = &mut self.conns[5].kind {
                         c.axis_a = ax; // Studio
                         c.axis_b = bx;
-                        (c.s1_b, c.s2_b) = d::perp_pair_b(bx); // Studio → Studio
+                        (c.s1_b, c.s2_b) = d::perp_pair_b(bx); // Studio
                     }
                     if let Kind::Motor(m) = &mut self.conns[6].kind {
                         m.axis_a = ax;
@@ -613,12 +613,12 @@ impl Inst {
                         s.d = dd;
                         s.max_speed = g.speed; // slot 5 Studio →
                         s.limits = g.limits; // slot 2 Studio →
-                        s.upper = rad(g.upper); // slot 8 Studio → Studio
+                        s.upper = rad(g.upper); // slot 8 Studio
                         s.lower = rad(g.lower);
                         s.max_torque = clamp_f(g.servo_max_torque); // slot 11 Studio →
                     }
                     if let Kind::Cone(c) = &mut self.conns[8].kind {
-                        // slot 8: = Rot(ax, rad((U+L)/2))·perp, α () = rad|U−L|·0.5
+                        // slot 8: = Rot(ax, rad((U+L)/2))·perp, α = rad|U−L|·0.5
                         c.axis_a = Quat::from_axis_angle(ax, rad((g.upper + g.lower) * 0.5)) * perp;
                         c.axis_b = bperp;
                         c.alpha = rad((g.upper - g.lower).abs()) * 0.5;
@@ -701,14 +701,14 @@ impl Inst {
                     w.max_speed = *winch_speed; // slot 5
                     w.target = *winch_target; // slot 6
                 }
-                // slot 2 (Studio): WinchEnabled → the Winch instead of InsideOfSphere
+                // slot 2 : WinchEnabled → the Winch instead of InsideOfSphere
                 active = if *winch { 1 << 1 } else { 1 };
             }
             Class::Spring { damping, free_length, max_force, max_length, min_length, stiffness, limits } => {
                 if let Kind::Spring(s) = &mut self.conns[0].kind {
                     s.p_a = a.pos;
                     s.p_b = b.pos;
-                    s.k = *stiffness; // slot 0 (Studio)
+                    s.k = *stiffness; // slot 0
                     s.d = *damping;
                     s.free_len = *free_length; // slot 1
                     s.max_force = clamp_f(*max_force); // slot 3
@@ -872,8 +872,8 @@ impl Inst {
                 active = 1;
             }
             Class::LinearVelocity { mode, relative_to, force_limit_mode, limits, max_force, max_axes_force, vector_velocity, line_direction, line_velocity, reaction, plane_velocity, max_planar_axes_force, primary_tangent, secondary_tangent } => {
-                // [J2] apply table Studio: slot 0 ForceLimitMode (Studio → Plane Studio,
-                // Vector Studio), slot 1 ForceLimitsEnabled (Studio → bit 0 of each wrapper's
+                // [J2] apply table: slot 0 ForceLimitMode (Studio → Plane Studio,
+                // Vector), slot 1 ForceLimitsEnabled (maps to bit 0 of each wrapper's
                 // connector), slot 2 LineDirection (Studio: world axis , only RelativeTo World),
                 // slot 3 LineVelocity (Studio: stored NEGATED in ), slot 4 MaxAxesForce,
                 // slot 5 MaxForce (clampF), slot 9 RelativeTo (frame Studio: 0/1/2 = A/B/world;
@@ -916,11 +916,11 @@ impl Inst {
                     m.p_b = b.pos;
                 }
                 if let Kind::DoubleLinVel(m) = &mut self.conns[1].kind {
-                    // [J3] the Plane wrapper (), JOINT I.13 [J3]:
+                    // [J3] the Plane wrapper , JOINT I.13 [J3]:
                     // ForceLimitMode / MaxForce / MaxPlanarAxesForce (Studio / ec620 / ec630):
                     // Magnitude → = = clampF(MaxForce), bit 1 set; PerAxis →
                     // clampF(MaxPlanarAxesForce.x / .y), bit 1 clear. ForceLimitsEnabled → bit 0
-                    // (Studio). PlaneVelocity → / as is (Studio).
+                    // . PlaneVelocity → / as is .
                     let mut bits = if *limits { 1 } else { 0 };
                     if *force_limit_mode == 0 {
                         m.max_force = [clamp_f(*max_force); 2];
@@ -932,8 +932,8 @@ impl Inst {
                     m.target = *plane_velocity;
                     // the world tangents (wrapper / ): Studio / Studio
                     m.set_world_tangents(*primary_tangent, *secondary_tangent);
-                    // RelativeTo (Studio): conn = Studio(v); the attachment writer
-                    // Studio (main vtable slot 90 → Studio): conn = CF0.p, wrapper /
+                    // RelativeTo : conn = Studio(v); the attachment writer
+                    // Studio : conn = CF0.p, wrapper /
                     //  = CF0 X / Y; conn = CF1.p, wrapper / = CF1 X / Y; then
                     // Studio writes the axes of the current frame, normalised, to /
                     m.frame = frame;
@@ -988,7 +988,7 @@ impl Inst {
                 }
             }
             Class::BodyForce { force } => {
-                // world force at the centre of mass, on the body's own solve tick (Studio)
+                // world force at the centre of mass, on the body's own solve tick
                 self.force = Some(Force::Linear { p_a: Vec3::ZERO, p_b: Vec3::ZERO, force: *force, magnitude: 0.0, max_force: 0.0, at_com: true, line: false, inverse_square: false, frame: 2, reaction: false });
             }
             Class::BodyThrust { force, location } => {
@@ -1189,15 +1189,15 @@ fn world_end(e: &End, body: &dyn Fn(rp::RigidBodyHandle) -> Option<(Mat3, Vec3)>
     }
 }
 
-/// Studio = 1e-6, Studio = 1e-12 (squared lengths), Studio = 1e-4 (squared
-/// distances), Studio = 0.01 (studs), Studio = 0.1 (degrees).
+/// default 1e-6, default 1e-12 (squared lengths), default 1e-4 (squared
+/// distances), default 0.01 (studs), default 0.1 (degrees).
 const EPS: f32 = 1e-6;
 const EPS2: f32 = 1e-12;
 const POS2: f32 = 1e-4;
 const LIN: f32 = 0.01;
 const DEG: f32 = 0.1;
 
-/// rad → deg as Studio does (·180 / π, .rdata Studio / Studio).
+/// rad → deg as Studio does (·180 / π, / Studio).
 fn deg(x: f32) -> f32 {
     x * 180.0 / std::f32::consts::PI
 }
@@ -1208,7 +1208,7 @@ fn angle(a: Vec3, b: Vec3) -> f32 {
 }
 
 /// The servo test of Hinge Studio / Cylindrical Studio: θ = atan2((a × b)·axis, a·b);
-/// the target (degrees) wrapped to [−π, π) by floorf((t + π) / 2π) (.rdata Studio = 2π);
+/// the target (degrees) wrapped to [−π, π) by floorf((t + π) / 2π) ;
 /// not at target when |deg(θ − t')| > 0.1.
 fn servo_off(a: Vec3, b: Vec3, axis: Vec3, target_deg: f32) -> bool {
     let th = a.cross(b).dot(axis).atan2(a.dot(b));
@@ -1218,8 +1218,8 @@ fn servo_off(a: Vec3, b: Vec3, axis: Vec3, target_deg: f32) -> bool {
 }
 
 impl Inst {
-    /// SLEEP §2.1 [S2]: the joint edge's vtable slot 15 (Studio calls `e.vtbl[0x78]`).
-    /// A constraint's edge is its kernel joint KJ (Inst, ctor Studio, vtable
+    /// SLEEP §2.1 [S2]: the joint edge's .
+    /// A constraint's edge is its kernel joint KJ (Inst, constructor, state dispatch
     /// Studio) whose slot 15 Studio forwards to KJ = Inst (set by
     /// Studio from Studio) → that sub-object's slot 1, one per class; a legacy
     /// mover's edge is its sub-object, slot 15 its own. True = "actuated and not at
@@ -1239,8 +1239,8 @@ impl Inst {
                     2 if nz(*ang_speed) && nz(*servo_max_torque) && nz(*ang_resp) => {
                         let (r0, _) = world_end(&self.a, body);
                         let (r1, _) = world_end(&self.b, body);
-                        // a, b = the attachments' secondary axes (Studio → Studio),
-                        // axis = Attachment0's primary (Studio → Studio)
+                        // a, b = the attachments' secondary axes ,
+                        // axis = Attachment0's primary
                         servo_off(r0.y_axis, r1.y_axis, r0.x_axis, *target)
                     }
                     _ => false,
@@ -1311,7 +1311,7 @@ impl Inst {
                 };
                 let tx = deg(angle(r0.x_axis, xg)).abs();
                 if *align_type == 3 || (*primary_only && *align_type == 1) {
-                    // 90° (.rdata Studio)
+                    // 90°
                     return (tx - 90.0).abs() > DEG;
                 }
                 if tx > DEG {
@@ -1344,7 +1344,7 @@ impl Inst {
                 ((p0 - p1).length() - *winch_target).abs() > LIN
             }
             // Legacy movers, edge = mover; `a` = the part's frame in its body.
-            // BodyGyro Studio: MaxTorque (), P (); u = R_partᵀ·(goal Y),
+            // BodyGyro Studio: MaxTorque , P ; u = R_partᵀ·(goal Y),
             // θ1 = atan2(√(ux² + uz²), uy); then v = R_partᵀ·(−goal Z), θ2 = atan2(√(vx² + vy²), −vz).
             Class::BodyGyro { cframe, max_torque, p, .. } => {
                 if max_torque.length_squared() < EPS2 || *p < EPS {
@@ -1358,7 +1358,7 @@ impl Inst {
                 let v = r.transpose() * -cframe.z_axis;
                 deg(Vec3::new(v.x, v.y, 0.0).length().atan2(-v.z)).abs() > DEG
             }
-            // BodyPosition Studio: MaxForce (), P (); |p_part − Position|² > 1e-4.
+            // BodyPosition Studio: MaxForce , P ; |p_part − Position|² > 1e-4.
             Class::BodyPosition { position, max_force, p, .. } => {
                 if max_force.length_squared() < EPS2 || *p < EPS {
                     return false;

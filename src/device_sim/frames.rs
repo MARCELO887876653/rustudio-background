@@ -1,6 +1,6 @@
 //! The device frame round the simulated screen, drawn by Rustudio from the
 //! measurements in `devices::frame_art` (Studio's own frame images are
-//! Roblox's art and aren't used), and the letterbox round it.
+//! Roblox's art and aren't ), and the letterbox round it.
 
 use egui::{epaint::Mesh, pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape};
 use rustudio_core::devices::{FrameArt, FrameFamily, Orientation};

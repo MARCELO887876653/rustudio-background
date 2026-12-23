@@ -1066,6 +1066,7 @@ pub struct RigCache {
     pub compatible_place_anims: Vec<PlaceAnimEntry>,
     pub has_humanoid: bool,
     pub humanoid_walkspeed: Option<f32>,
+    pub humanoid_hip_height: Option<f32>,
     pub validation_issues: Vec<RigValidationIssue>,
 }
 
