@@ -1,0 +1,86 @@
+name: V39 three-way migration to official 0.11.4
+on:
+  push:
+    branches: [v39-upstream-0.11.4]
+    paths:
+      - '.github/workflows/v39-migrate.yml'
+      - 'tools/migration/v39/**'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: v39-migration
+  cancel-in-progress: false
+jobs:
+  merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BRANCH: v39-upstream-0.11.4
+      V38: 6f33aa14d0f8fef02b6f79a1759938e1ef18f445
+      BASE: bf65533fee50b2aa4f6a172b92237b16b1100588
+      UPSTREAM: db1f50fe04122b291e009fc3f898bcf535b52cac
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Reconcile upstream and custom trees
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          CUSTOM="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor "$V38" "$CUSTOM"
+          mkdir -p "$RUNNER_TEMP/v39"
+          git remote add upstream https://github.com/rustudio-org/rustudio.git
+          git fetch --no-tags upstream refs/tags/v0.11.4:refs/tags/upstream-v0.11.4
+          test "$(git rev-parse 'refs/tags/upstream-v0.11.4^{commit}')" = "$UPSTREAM"
+          if ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            git fetch --no-tags upstream "$BASE"
+          fi
+          git show "$BASE:Cargo.toml" | grep -F 'version = "0.11.2"'
+          git show "$UPSTREAM:Cargo.toml" | grep -F 'version = "0.11.4"'
+          # The V34 migration recorded this precise old official commit.
+          # Give both snapshots that exact common ancestor even if upstream history was rewritten.
+          OURS="$(git commit-tree "$(git rev-parse "$CUSTOM^{tree}")" -p "$BASE" -m 'V38 custom snapshot')"
+          THEIRS="$(git commit-tree "$(git rev-parse "$UPSTREAM^{tree}")" -p "$BASE" -m 'Official 0.11.4 snapshot')"
+          git checkout --detach "$OURS"
+          test "$(git merge-base "$OURS" "$THEIRS")" = "$BASE"
+          git -c merge.conflictStyle=diff3 merge --no-commit --no-ff "$THEIRS" || true
+          test -f "$(git rev-parse --git-path MERGE_HEAD)"
+          # Own CI/signing workflows remain isolated from the official project's workflows.
+          git restore --source="$CUSTOM" --staged --worktree -- .github
+          if test -f tools/migration/v39/resolve.py; then
+            python3 tools/migration/v39/resolve.py
+          fi
+          git diff --name-only --diff-filter=U | tee "$RUNNER_TEMP/v39/conflicts.txt"
+          if test -s "$RUNNER_TEMP/v39/conflicts.txt"; then
+            git diff --cc > "$RUNNER_TEMP/v39/conflicts.diff"
+            git ls-files -u > "$RUNNER_TEMP/v39/conflict-index.txt"
+            cat "$RUNNER_TEMP/v39/conflicts.txt"
+            sed -n '1,2000p' "$RUNNER_TEMP/v39/conflicts.diff"
+            exit 1
+          fi
+          git diff --cached --check
+          git diff --cached --stat > "$RUNNER_TEMP/v39/upstream-merged-stat.txt"
+          grep -F 'version = "0.11.4"' Cargo.toml
+          grep -F 'android:screenOrientation="landscape"' tools/android/AndroidManifest.xml
+          grep -F SCREEN_ORIENTATION_LANDSCAPE tools/android/java/io/github/rippelz/rustudio/RustudioActivity.java
+          # Refuse to lose files introduced by our fork.
+          git diff --name-only --diff-filter=A "$BASE" "$V38" | while IFS= read -r file; do
+            git ls-files --error-unmatch "$file" >/dev/null || { echo "Missing custom file: $file"; exit 1; }
+          done
+          printf 'Upstream repository: https://github.com/rustudio-org/rustudio\nUpstream release: v0.11.4\nUpstream commit: %s\nPrevious recorded upstream: %s\nV38 source: %s\nAndroid custom versionCode: 1104020\n' "$UPSTREAM" "$BASE" "$V38" > UPSTREAM-VERSION.txt
+          git add UPSTREAM-VERSION.txt
+          TREE="$(git write-tree)"
+          SHA="$(git commit-tree "$TREE" -p "$CUSTOM" -p "$UPSTREAM" -m 'V39: merge official RuStudio 0.11.4 with the V38 custom tree')"
+          git reset --hard "$SHA"
+          git push origin "$SHA:refs/heads/$BRANCH"
+          echo "Merged source: $SHA" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: v39-migration-diagnostics
+          path: ${{ runner.temp }}/v39/
+          if-no-files-found: warn
